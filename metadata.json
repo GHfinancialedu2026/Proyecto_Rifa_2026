@@ -1,0 +1,6 @@
+{
+  "name": "Proyecto Rifa",
+  "description": "Plataforma integral de gestión de rifas, ventas POS con teclado numérico integrado, riesgo óptico 00-99, contabilidad, caja, nómina RRHH, multi-tenant SaaS y proyecciones financieras con IA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

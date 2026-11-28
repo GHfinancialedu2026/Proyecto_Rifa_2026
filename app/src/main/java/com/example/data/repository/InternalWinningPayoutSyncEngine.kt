@@ -1,0 +1,274 @@
+package com.example.data.repository
+
+import com.example.data.local.*
+import com.example.security.SecurityConstants
+import java.util.TimeZone
+
+/**
+ * Pure, deterministic synchronization engine executed whenever Owner or Management assigns
+ * or modifies an official winning number for a finished Internal System draw on a specific date.
+ *
+ * Responsibilities:
+ * 1. Strictly filters Internal System sales (`tenantId == TENANT_INTERNAL`, non-external booths/users)
+ *    matching BOTH the target draw AND the exact target date (`targetDateKey`).
+ * 2. Updates ALL matching internal `TicketSaleEntity` sales records:
+ *    - Winning number lines: sets `declaredWinningNumber`, `prizeAmount`, and `prizePayoutStatus = PENDING_PAYOUT`
+ *      ("Pendiente de Pago"), preserving `PAID` only if already paid for the exact same winning number.
+ *    - Non-winning lines: sets `declaredWinningNumber`, clears `prizeAmount = 0.0`, and marks `NO_WINNER`
+ *      (cleanly reverting any previously pending winners when the winning number is modified).
+ * 3. Creates or modifies a dedicated `WinningNumberSaleEntity` record in "Pendiente de Pago" for EVERY
+ *    matching internal winning number sale line (and flags obsolete records from a superseded winning number
+ *    for removal).
+ * 4. Builds/updates the persistent `ExecutiveWinningDrawSummaryEntity` for Owner & Management capturing:
+ *    - Quantity of winning tickets (distinct winning folios) by date & draw
+ *    - Total prize sum
+ *    - Quantity of Internal booths that sold the winning number
+ *    - Total quantity of Internal booths
+ */
+object InternalWinningPayoutSyncEngine {
+
+    data class SyncPlan(
+        val updatedTickets: List<TicketSaleEntity>,
+        val winningNumberSalesToUpsert: List<WinningNumberSaleEntity>,
+        val obsoleteWinningSaleIdsToDelete: List<String>,
+        val executiveSummary: ExecutiveWinningDrawSummaryEntity,
+        val matchedInternalSalesCount: Int,
+        val winningTicketCount: Int,
+        val pendingPayoutTicketCount: Int,
+        val totalPrizeAmount: Double,
+        val internalBoothsWithWinnerCount: Int,
+        val totalInternalBoothsCount: Int
+    )
+
+    fun summaryIdFor(drawId: String, drawDateKey: String): String = "${drawId}_$drawDateKey"
+
+    fun winningSaleRecordIdFor(drawId: String, drawDateKey: String, ticketSaleId: String): String =
+        "${drawId}_${drawDateKey}_$ticketSaleId"
+
+    fun isInternalBooth(booth: BoothEntity): Boolean =
+        booth.tenantId == SecurityConstants.TENANT_INTERNAL && !booth.isExternalRental
+
+    private fun normalizeTwoDigitNumber(raw: String): String =
+        raw.filter { it.isDigit() }.padStart(2, '0').takeLast(2)
+
+    fun buildSyncPlan(
+        actor: UserEntity,
+        declaredDraw: DrawEntity,
+        dailyIdentifier: String,
+        winningNumber: String,
+        targetDateKey: String,
+        targetDateMillis: Long,
+        allDraws: List<DrawEntity>,
+        allBooths: List<BoothEntity>,
+        allUsers: List<UserEntity>,
+        allTickets: List<TicketSaleEntity>,
+        existingWinningSalesForDrawAndDate: List<WinningNumberSaleEntity>,
+        existingSummary: ExecutiveWinningDrawSummaryEntity?,
+        serverNowMillis: Long,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): SyncPlan {
+        val cleanWinner = normalizeTwoDigitNumber(winningNumber)
+        val safeMultiplier = declaredDraw.payoutMultiplier.coerceAtLeast(1.0)
+        val drawById = allDraws.associateBy { it.id }
+        val boothById = allBooths.associateBy { it.id }
+        val userById = allUsers.associateBy { it.id }
+
+        val internalBooths = allBooths.filter { isInternalBooth(it) }
+        val totalInternalBoothsCount = internalBooths.size
+
+        fun matchesInternalDraw(ticketDrawId: String): Boolean {
+            if (ticketDrawId == declaredDraw.id) return true
+            val ticketDraw = drawById[ticketDrawId] ?: return false
+            return ticketDraw.tenantId == SecurityConstants.TENANT_INTERNAL &&
+                ticketDraw.name.trim().equals(declaredDraw.name.trim(), ignoreCase = true)
+        }
+
+        fun isInternalValidSale(ticket: TicketSaleEntity): Boolean {
+            if (ticket.isVoided || ticket.amount <= 0.0) return false
+            if (ticket.tenantId != SecurityConstants.TENANT_INTERNAL) return false
+            val booth = boothById[ticket.boothId]
+            if (booth != null && booth.isExternalRental) return false
+            val seller = userById[ticket.sellerId]
+            if (seller != null && seller.isExternalRental) return false
+            return true
+        }
+
+        // 1. All internal non-voided sales records matching this EXACT draw AND date
+        val matchingInternalTickets = allTickets.filter { ticket ->
+            isInternalValidSale(ticket) &&
+                matchesInternalDraw(ticket.drawId) &&
+                DailyDrawRegistryBuilder.dayKeyOf(ticket.createdAt, timeZone) == targetDateKey
+        }
+
+        val existingWinningById = existingWinningSalesForDrawAndDate.associateBy { it.id }
+        val updatedTickets = mutableListOf<TicketSaleEntity>()
+        val winningSalesToUpsert = mutableListOf<WinningNumberSaleEntity>()
+        val winningFolios = LinkedHashSet<String>()
+        val pendingPayoutFolios = LinkedHashSet<String>()
+        val boothsWithWinner = LinkedHashSet<String>()
+        var totalWinningBet = 0.0
+        var totalPrizeSum = 0.0
+        var winningPlayLinesCount = 0
+
+        matchingInternalTickets.forEach { ticket ->
+            val normalizedTicketNum = normalizeTwoDigitNumber(ticket.number)
+            val isWinnerLine = normalizedTicketNum == cleanWinner
+
+            if (isWinnerLine) {
+                val linePrize = ticket.amount * safeMultiplier
+                val alreadyPaidSameWinner = ticket.isPrizePaid &&
+                    ticket.declaredWinningNumber?.let { normalizeTwoDigitNumber(it) } == cleanWinner
+                val targetStatus = if (alreadyPaidSameWinner) {
+                    PrizePayoutStatus.PAID.name
+                } else {
+                    PrizePayoutStatus.PENDING_PAYOUT.name
+                }
+
+                val updatedTicket = ticket.copy(
+                    declaredWinningNumber = cleanWinner,
+                    prizeAmount = linePrize,
+                    prizePaidAmount = if (alreadyPaidSameWinner) {
+                        if (ticket.prizePaidAmount > 0.0) ticket.prizePaidAmount else linePrize
+                    } else {
+                        0.0
+                    },
+                    prizePaidByUserId = if (alreadyPaidSameWinner) ticket.prizePaidByUserId else "",
+                    prizePaidByName = if (alreadyPaidSameWinner) ticket.prizePaidByName else "",
+                    prizePaidByRole = if (alreadyPaidSameWinner) ticket.prizePaidByRole else "",
+                    prizePaidNote = if (alreadyPaidSameWinner) ticket.prizePaidNote else "",
+                    prizePayoutStatus = targetStatus,
+                    isPrizePaid = alreadyPaidSameWinner,
+                    prizePaidAt = if (alreadyPaidSameWinner) ticket.prizePaidAt else null
+                )
+                updatedTickets.add(updatedTicket)
+
+                val booth = boothById[ticket.boothId]
+                val seller = userById[ticket.sellerId]
+                val recordId = winningSaleRecordIdFor(declaredDraw.id, targetDateKey, ticket.id)
+                val existingWinSale = existingWinningById[recordId]
+
+                winningSalesToUpsert.add(
+                    WinningNumberSaleEntity(
+                        id = recordId,
+                        tenantId = SecurityConstants.TENANT_INTERNAL,
+                        ticketSaleId = ticket.id,
+                        ticketFolioUuid = ticket.ticketFolioUuid,
+                        qrCodeHash = ticket.qrCodeHash,
+                        drawId = declaredDraw.id,
+                        drawName = declaredDraw.name,
+                        drawDateKey = targetDateKey,
+                        drawDateMillis = targetDateMillis,
+                        boothId = ticket.boothId,
+                        boothCode = ticket.boothCode.ifBlank { booth?.displayBoothCode.orEmpty() },
+                        boothName = ticket.boothName.ifBlank { booth?.name ?: "Puesto" },
+                        sellerId = ticket.sellerId,
+                        sellerName = seller?.fullName ?: "Vendedor",
+                        sellerRole = seller?.role ?: UserRole.SELLER.name,
+                        winningNumber = cleanWinner,
+                        betAmount = ticket.amount,
+                        payoutMultiplier = safeMultiplier,
+                        prizeAmount = linePrize,
+                        payoutStatus = targetStatus,
+                        paidAt = if (alreadyPaidSameWinner) (ticket.prizePaidAt ?: existingWinSale?.paidAt) else null,
+                        paidByUserId = if (alreadyPaidSameWinner) {
+                            ticket.prizePaidByUserId.ifBlank { existingWinSale?.paidByUserId.orEmpty() }
+                        } else {
+                            ""
+                        },
+                        paidByName = if (alreadyPaidSameWinner) {
+                            ticket.prizePaidByName.ifBlank { existingWinSale?.paidByName.orEmpty() }
+                        } else {
+                            ""
+                        },
+                        paidByRole = if (alreadyPaidSameWinner) {
+                            ticket.prizePaidByRole.ifBlank { existingWinSale?.paidByRole.orEmpty() }
+                        } else {
+                            ""
+                        },
+                        paidNote = if (alreadyPaidSameWinner) {
+                            ticket.prizePaidNote.ifBlank { existingWinSale?.paidNote.orEmpty() }
+                        } else {
+                            ""
+                        },
+                        saleCreatedAt = ticket.createdAt,
+                        updatedAt = serverNowMillis
+                    )
+                )
+
+                winningPlayLinesCount++
+                totalWinningBet += ticket.amount
+                totalPrizeSum += linePrize
+                winningFolios += ticket.ticketFolioUuid
+                if (targetStatus == PrizePayoutStatus.PENDING_PAYOUT.name) {
+                    pendingPayoutFolios += ticket.ticketFolioUuid
+                }
+                if (ticket.boothId.isNotBlank() && (booth == null || isInternalBooth(booth))) {
+                    boothsWithWinner += ticket.boothId
+                }
+            } else {
+                // Non-winning line for this draw & date: update declaredWinningNumber and clear any stale winning/pending state
+                val updatedTicket = ticket.copy(
+                    declaredWinningNumber = cleanWinner,
+                    prizeAmount = 0.0,
+                    prizePaidAmount = 0.0,
+                    prizePaidByUserId = "",
+                    prizePaidByName = "",
+                    prizePaidByRole = "",
+                    prizePaidNote = "",
+                    prizePayoutStatus = PrizePayoutStatus.NO_WINNER.name,
+                    isPrizePaid = false,
+                    prizePaidAt = null
+                )
+                updatedTickets.add(updatedTicket)
+            }
+        }
+
+        val activeWinningRecordIds = winningSalesToUpsert.map { it.id }.toSet()
+        val obsoleteIdsToDelete = existingWinningSalesForDrawAndDate
+            .filter { it.id !in activeWinningRecordIds }
+            .map { it.id }
+
+        val summary = ExecutiveWinningDrawSummaryEntity(
+            id = summaryIdFor(declaredDraw.id, targetDateKey),
+            tenantId = SecurityConstants.TENANT_INTERNAL,
+            dailyIdentifier = dailyIdentifier.ifBlank {
+                existingSummary?.dailyIdentifier.orEmpty().ifBlank {
+                    DailyDrawRegistryBuilder.generateDailyIdentifier(declaredDraw.id, targetDateKey)
+                }
+            },
+            drawId = declaredDraw.id,
+            drawName = declaredDraw.name,
+            drawColorHex = declaredDraw.colorHex,
+            cutoffTime = declaredDraw.cutoffTime,
+            drawDateKey = targetDateKey,
+            drawDateMillis = targetDateMillis,
+            winningNumber = cleanWinner,
+            payoutMultiplier = safeMultiplier,
+            winningTicketCount = winningFolios.size,
+            winningPlayLinesCount = winningPlayLinesCount,
+            pendingPayoutTicketCount = pendingPayoutFolios.size,
+            totalWinningBetAmount = totalWinningBet,
+            totalPrizeAmount = totalPrizeSum,
+            internalBoothsWithWinnerCount = boothsWithWinner.size,
+            totalInternalBoothsCount = totalInternalBoothsCount,
+            updatedByUserId = actor.id,
+            updatedByName = actor.fullName,
+            updatedByRole = actor.role,
+            createdAt = existingSummary?.createdAt ?: serverNowMillis,
+            updatedAt = serverNowMillis
+        )
+
+        return SyncPlan(
+            updatedTickets = updatedTickets,
+            winningNumberSalesToUpsert = winningSalesToUpsert,
+            obsoleteWinningSaleIdsToDelete = obsoleteIdsToDelete,
+            executiveSummary = summary,
+            matchedInternalSalesCount = updatedTickets.size,
+            winningTicketCount = winningFolios.size,
+            pendingPayoutTicketCount = pendingPayoutFolios.size,
+            totalPrizeAmount = totalPrizeSum,
+            internalBoothsWithWinnerCount = boothsWithWinner.size,
+            totalInternalBoothsCount = totalInternalBoothsCount
+        )
+    }
+}
