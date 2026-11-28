@@ -1679,6 +1679,11 @@ private fun SellerWinnerDetailPayoutDialog(
                                         color = DeepInkText
                                     )
                                 }
+                                Text(
+                                    text = "Regla general: el estado de este número ganador es definitivo y no puede modificarse porque ya no está en 'Pendiente de Pago'.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = DeepInkText.copy(alpha = 0.85f)
+                                )
                                 if (ticket.belongsToCurrentBooth) {
                                     Spacer(Modifier.height(4.dp))
                                     if (!isEditingPaidNote) {
@@ -1739,6 +1744,29 @@ private fun SellerWinnerDetailPayoutDialog(
                                         }
                                     }
                                 }
+                            }
+                        }
+                    } else if (!ticket.canChangeStatus) {
+                        Surface(
+                            color = RiskRedContainer,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, RiskRed),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("winner_status_locked_notice")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.Lock, contentDescription = null, tint = RiskRed, modifier = Modifier.size(18.dp))
+                                Text(
+                                    text = "Regla general: Solo se puede cambiar el estado de un número ganador si su estado actual es 'Pendiente de Pago' (estado actual: ${ticket.prizePayoutStatus.labelEs}).",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = DeepInkText
+                                )
                             }
                         }
                     } else {
@@ -2063,7 +2091,7 @@ private fun SellerWinnerDetailPayoutDialog(
                                 }
                                 onConfirmMarkPaid(payoutNote, winningNumberIdInput.trim())
                             },
-                            enabled = ticket.belongsToCurrentBooth && isInternetConnected,
+                            enabled = ticket.canChangeStatus && ticket.belongsToCurrentBooth && isInternetConnected,
                             colors = ButtonDefaults.buttonColors(containerColor = RiskGreen),
                             modifier = Modifier
                                 .fillMaxWidth()

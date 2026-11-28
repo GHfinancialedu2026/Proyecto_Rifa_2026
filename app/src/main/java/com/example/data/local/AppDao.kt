@@ -200,7 +200,11 @@ interface AppDao {
     @Query("UPDATE ticket_sales SET originalPrinted = 0, lastPrintError = :errorMsg, printAttemptCount = printAttemptCount + 1 WHERE ticketFolioUuid = :folioUuid")
     suspend fun recordOriginalTicketPrintFailure(folioUuid: String, errorMsg: String)
 
-    @Query("UPDATE ticket_sales SET isPrizePaid = 1, prizePaidAt = :paidAt, prizePayoutStatus = 'PAID' WHERE ticketFolioUuid = :folioUuid")
+    @Query(
+        "UPDATE ticket_sales " +
+            "SET isPrizePaid = 1, prizePaidAt = :paidAt, prizePayoutStatus = 'PAID' " +
+            "WHERE ticketFolioUuid = :folioUuid AND isVoided = 0 AND isPrizePaid = 0 AND prizePayoutStatus = 'PENDING_PAYOUT'"
+    )
     suspend fun markPrizePaid(folioUuid: String, paidAt: Long)
 
     @Query("UPDATE ticket_sales SET prizePaidNote = :note WHERE ticketFolioUuid = :folioUuid")
@@ -400,17 +404,17 @@ interface AppDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertWinningNumberSales(records: List<WinningNumberSaleEntity>)
 
-    @Query("DELETE FROM winning_number_sales WHERE id IN (:ids)")
+    @Query("DELETE FROM winning_number_sales WHERE id IN (:ids) AND payoutStatus = 'PENDING_PAYOUT'")
     suspend fun deleteWinningNumberSalesByIds(ids: List<String>)
 
-    @Query("UPDATE winning_number_sales SET payoutStatus = 'PAID', paidAt = :paidAt, updatedAt = :updatedAt WHERE ticketFolioUuid = :folioUuid")
+    @Query("UPDATE winning_number_sales SET payoutStatus = 'PAID', paidAt = :paidAt, updatedAt = :updatedAt WHERE ticketFolioUuid = :folioUuid AND payoutStatus = 'PENDING_PAYOUT'")
     suspend fun markWinningNumberSalesPaidByFolio(folioUuid: String, paidAt: Long, updatedAt: Long)
 
     @Query(
         "UPDATE winning_number_sales " +
             "SET payoutStatus = 'PAID', paidAt = :paidAt, paidByUserId = :paidByUserId, " +
             "paidByName = :paidByName, paidByRole = :paidByRole, paidNote = :paidNote, updatedAt = :updatedAt " +
-            "WHERE ticketFolioUuid = :folioUuid"
+            "WHERE ticketFolioUuid = :folioUuid AND payoutStatus = 'PENDING_PAYOUT'"
     )
     suspend fun markWinningNumberSalesPaidWithDetailsByFolio(
         folioUuid: String,

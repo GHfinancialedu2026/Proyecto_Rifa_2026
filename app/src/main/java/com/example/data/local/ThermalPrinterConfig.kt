@@ -283,3 +283,48 @@ data class DiscoveredPrinterDevice(
     val port: Int = 9100,
     val detail: String = ""
 )
+
+/**
+ * System-locked, immutable QR printing specification for physical tickets.
+ * Guarantees crisp, reliably scannable medium QR output with fixed physical size, fixed module
+ * thickness, fixed pure B&W threshold, and a dedicated monospace caption font that CANNOT be
+ * modified by any user print-style, typography, font-size, paper-roll-size, or print-density setting.
+ */
+object ImmutableQrPrintSpec {
+    /** Fixed native thermal size in 203-DPI dots (+10% over 240 -> 264 dots ≈ 33mm including quiet zone; ~29-31mm QR matrix). */
+    const val LOCKED_THERMAL_DOTS_SIZE: Int = 264
+
+    /** Fixed ESC/POS native QR module thickness (+10% over 6 -> 7 dots per module) — non-modifiable by any user. */
+    const val LOCKED_ESC_POS_MODULE_SIZE: Int = 7
+
+    /** Fixed QR quiet zone border in modules for reliable optical scanner detection. */
+    const val LOCKED_QUIET_ZONE_MODULES: Int = 2
+
+    /** Fixed binary luminance midpoint so PrinterDensity (LIGHT/NORMAL/DARK) never bloats or thins QR modules. */
+    const val LOCKED_RASTER_LUMINANCE_THRESHOLD: Double = 128.0
+
+    /** Fixed physical height in 203-DPI thermal dots for the dedicated QR verification caption text. */
+    const val LOCKED_CAPTION_HEIGHT_DOTS: Float = 26f
+
+    /** Dedicated immutable font key used exclusively for the printed QR verification caption. */
+    const val LOCKED_QR_FONT_KEY: String = "MONO"
+
+    /**
+     * Exact canvas pixel size on a receipt bitmap that maps to [LOCKED_THERMAL_DOTS_SIZE] on a
+     * 203-DPI thermal head, keeping the physical QR size identical across 58/76/80/112mm rolls.
+     */
+    fun lockedBitmapQrSizePx(rollSize: ThermalRollSize): Int {
+        val ratioOfRoll = LOCKED_THERMAL_DOTS_SIZE.toFloat() / rollSize.thermalHeadDotsWidth.toFloat()
+        return (rollSize.bitmapWidthPx * ratioOfRoll).toInt().coerceIn(220, rollSize.bitmapWidthPx - 48)
+    }
+
+    /**
+     * Exact canvas pixel font size for the dedicated QR caption so its physical printed size stays
+     * identical regardless of user font family, font size, style, density, or paper roll width.
+     */
+    fun lockedBitmapCaptionSizePx(rollSize: ThermalRollSize): Float {
+        val ratioOfRoll = LOCKED_CAPTION_HEIGHT_DOTS / rollSize.thermalHeadDotsWidth.toFloat()
+        return (rollSize.bitmapWidthPx * ratioOfRoll).coerceIn(22f, 38f)
+    }
+}
+

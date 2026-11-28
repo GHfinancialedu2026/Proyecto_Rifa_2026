@@ -3,8 +3,12 @@ package com.example.ui.components
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
+import android.graphics.Paint
+import android.graphics.RectF
 import android.net.Uri
+import com.example.data.local.ImmutableQrPrintSpec
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -12,6 +16,7 @@ import com.google.zxing.EncodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.BitMatrix
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
@@ -31,6 +36,119 @@ object QrCodeUtility {
         DecodeHintType.TRY_HARDER to true,
         DecodeHintType.CHARACTER_SET to "UTF-8"
     )
+
+    /**
+     * Encodes the raw 1-cell-per-module ZXing QR BitMatrix with locked quiet zone and optimal
+     * error-correction level so every module has exact uniform geometry.
+     */
+    fun encodeQrBitMatrix(
+        content: String,
+        quietZoneModules: Int = ImmutableQrPrintSpec.LOCKED_QUIET_ZONE_MODULES,
+        errorCorrectionLevel: ErrorCorrectionLevel = if (content.length > 100) {
+            ErrorCorrectionLevel.L
+        } else {
+            ErrorCorrectionLevel.M
+        }
+    ): BitMatrix? {
+        if (content.isBlank()) return null
+        return runCatching {
+            val hints = mapOf(
+                EncodeHintType.CHARACTER_SET to "UTF-8",
+                EncodeHintType.ERROR_CORRECTION to errorCorrectionLevel,
+                EncodeHintType.MARGIN to quietZoneModules.coerceIn(2, 4)
+            )
+            QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, 0, 0, hints)
+        }.getOrNull()
+    }
+
+    /**
+     * Generates a system-locked, pixel-exact pure black-on-white QR Bitmap for physical ticket
+     * printing. Each QR module is drawn with an identical integer pixel thickness (zero anti-aliasing,
+     * zero gray bleed, zero fractional scaling) centered inside [targetSizePx] x [targetSizePx].
+     */
+    fun generateImmutablePrintQrBitmap(
+        content: String,
+        targetSizePx: Int = ImmutableQrPrintSpec.LOCKED_THERMAL_DOTS_SIZE
+    ): Bitmap? {
+        if (content.isBlank() || targetSizePx <= 0) return null
+        val matrix = encodeQrBitMatrix(
+            content = content,
+            quietZoneModules = ImmutableQrPrintSpec.LOCKED_QUIET_ZONE_MODULES
+        ) ?: return null
+        return runCatching {
+            val mW = matrix.width.coerceAtLeast(1)
+            val mH = matrix.height.coerceAtLeast(1)
+            val modulePx = (targetSizePx / maxOf(mW, mH)).coerceAtLeast(1)
+            val renderedW = mW * modulePx
+            val renderedH = mH * modulePx
+            val outSize = maxOf(targetSizePx, renderedW, renderedH)
+            val offsetX = (outSize - renderedW) / 2
+            val offsetY = (outSize - renderedH) / 2
+
+            val pixels = IntArray(outSize * outSize) { AndroidColor.WHITE }
+            for (my in 0 until mH) {
+                val baseY = offsetY + my * modulePx
+                for (mx in 0 until mW) {
+                    if (matrix.get(mx, my)) {
+                        val baseX = offsetX + mx * modulePx
+                        for (dy in 0 until modulePx) {
+                            val rowOffset = (baseY + dy) * outSize + baseX
+                            for (dx in 0 until modulePx) {
+                                pixels[rowOffset + dx] = AndroidColor.BLACK
+                            }
+                        }
+                    }
+                }
+            }
+            Bitmap.createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888).apply {
+                setPixels(pixels, 0, outSize, 0, 0, outSize, outSize)
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Draws a razor-sharp pure-vector QR code directly onto a Canvas (ideal for Android PdfDocument
+     * System Print) with immutable pure black modules on pure white background.
+     */
+    fun drawVectorQrOnCanvas(
+        canvas: Canvas,
+        content: String,
+        destRect: RectF
+    ): Boolean {
+        val matrix = encodeQrBitMatrix(
+            content = content,
+            quietZoneModules = ImmutableQrPrintSpec.LOCKED_QUIET_ZONE_MODULES
+        ) ?: return false
+        val mW = matrix.width.coerceAtLeast(1)
+        val mH = matrix.height.coerceAtLeast(1)
+        val bgPaint = Paint().apply {
+            color = AndroidColor.WHITE
+            style = Paint.Style.FILL
+            isAntiAlias = false
+        }
+        val fgPaint = Paint().apply {
+            color = AndroidColor.BLACK
+            style = Paint.Style.FILL
+            isAntiAlias = false
+        }
+        canvas.drawRect(destRect, bgPaint)
+        val cellSize = minOf(destRect.width() / mW.toFloat(), destRect.height() / mH.toFloat())
+        val totalW = cellSize * mW
+        val totalH = cellSize * mH
+        val startX = destRect.left + (destRect.width() - totalW) / 2f
+        val startY = destRect.top + (destRect.height() - totalH) / 2f
+        for (my in 0 until mH) {
+            val top = startY + my * cellSize
+            val bottom = top + cellSize
+            for (mx in 0 until mW) {
+                if (matrix.get(mx, my)) {
+                    val left = startX + mx * cellSize
+                    canvas.drawRect(left, top, left + cellSize, bottom, fgPaint)
+                }
+            }
+        }
+        return true
+    }
 
     fun generateQrBitmap(
         content: String,

@@ -36,7 +36,9 @@ data class TicketReceiptResult(
     val royaltyCode: String = "",
     val isLoyaltyFreeTicket: Boolean = false,
     val reprintCount: Int = 0,
-    val timestamp: Long
+    val timestamp: Long,
+    val drawDateKey: String = "",
+    val drawDateDisplay: String = ""
 ) {
     /**
      * Scannable QR payload that carries both the ticket verification code (`PR1-...`) and
@@ -1554,6 +1556,12 @@ class Prueba2Repository(
                 serverNowMillis = serverNowMillis
             )
         } else {
+            syncExternalTenantWinningTicketStatuses(
+                declaredDraw = updatedDraw,
+                winningNumber = cleanNum,
+                targetDateKey = targetDayKey,
+                allTickets = allTickets
+            )
             null
         }
 
@@ -1627,6 +1635,50 @@ class Prueba2Repository(
         }
         dao.upsertExecutiveWinningDrawSummary(plan.executiveSummary)
         return plan
+    }
+
+    /**
+     * Synchronizes matching non-internal (External Rental) ticket sales for `(declaredDraw, targetDateKey)`:
+     * - Winning number lines enter `PENDING_PAYOUT` ("Pendiente de Pago") unless already `PAID`.
+     * - Non-winning lines become `NO_WINNER` ONLY if they are not already `PAID` (Regla General).
+     */
+    private suspend fun syncExternalTenantWinningTicketStatuses(
+        declaredDraw: DrawEntity,
+        winningNumber: String,
+        targetDateKey: String,
+        allTickets: List<TicketSaleEntity>
+    ) {
+        val cleanWin = winningNumber.filter { it.isDigit() }.padStart(2, '0').takeLast(2)
+        val safeMult = declaredDraw.payoutMultiplier.coerceAtLeast(1.0)
+        val toUpdate = allTickets.mapNotNull { ticket ->
+            if (ticket.isVoided || ticket.amount <= 0.0) return@mapNotNull null
+            if (ticket.tenantId != declaredDraw.tenantId || ticket.drawId != declaredDraw.id) return@mapNotNull null
+            if (DailyDrawRegistryBuilder.dayKeyOf(ticket.createdAt) != targetDateKey) return@mapNotNull null
+            // Regla General: un número ganador ya Pagado (≠ Pendiente de Pago) jamás cambia de estado
+            if (ticket.isPrizePaid || ticket.prizePayoutStatusEnum == PrizePayoutStatus.PAID) return@mapNotNull null
+
+            val normalizedNum = ticket.number.filter { it.isDigit() }.padStart(2, '0').takeLast(2)
+            if (normalizedNum == cleanWin) {
+                ticket.copy(
+                    declaredWinningNumber = cleanWin,
+                    prizeAmount = ticket.amount * safeMult,
+                    prizePayoutStatus = PrizePayoutStatus.PENDING_PAYOUT.name,
+                    isPrizePaid = false,
+                    prizePaidAt = null
+                )
+            } else {
+                ticket.copy(
+                    declaredWinningNumber = cleanWin,
+                    prizeAmount = 0.0,
+                    prizePayoutStatus = PrizePayoutStatus.NO_WINNER.name,
+                    isPrizePaid = false,
+                    prizePaidAt = null
+                )
+            }
+        }
+        if (toUpdate.isNotEmpty()) {
+            dao.updateTickets(toUpdate)
+        }
     }
 
     /**
@@ -1825,6 +1877,12 @@ class Prueba2Repository(
                 serverNowMillis = serverNowMillis
             )
         } else {
+            syncExternalTenantWinningTicketStatuses(
+                declaredDraw = updatedDraw,
+                winningNumber = cleanNum,
+                targetDateKey = targetDayKey,
+                allTickets = allTickets
+            )
             null
         }
 
@@ -2005,6 +2063,12 @@ class Prueba2Repository(
                 serverNowMillis = serverNowMillis
             )
         } else {
+            syncExternalTenantWinningTicketStatuses(
+                declaredDraw = targetDraw,
+                winningNumber = cleanNum,
+                targetDateKey = entry.drawDateKey,
+                allTickets = allTickets
+            )
             null
         }
 
@@ -2927,7 +2991,8 @@ class Prueba2Repository(
         currency: CurrencyCode = CurrencyCode.NIO,
         useLoyaltyFreeTicket: Boolean = false,
         serverNowMillis: Long = System.currentTimeMillis(),
-        timeZone: TimeZone = TimeZone.getDefault()
+        timeZone: TimeZone = TimeZone.getDefault(),
+        targetDrawDateMillis: Long? = null
     ): Result<TicketReceiptResult> {
         val sysPrefs = prefs.preferencesFlow.first()
         if (!seller.roleEnum.isStandardSeller) {
@@ -2942,7 +3007,22 @@ class Prueba2Repository(
         if (draw.isAutoBlocked) {
             return Result.failure(IllegalStateException("Sorteo bloqueado automáticamente por Límite Máximo de Riesgo Total. Requiere desbloqueo 2FA del Dueño."))
         }
-        if (!RestrictedNumberValidator.isDrawSellingOpen(draw, serverNowMillis, timeZone)) {
+        val todayKey = DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis, timeZone)
+        val effectiveSaleMillis = if (targetDrawDateMillis != null) {
+            TicketReplicationEvaluator.resolveEffectiveSaleTimestampForDate(
+                targetDateMillis = targetDrawDateMillis,
+                serverNowMillis = serverNowMillis,
+                timeZone = timeZone
+            )
+        } else {
+            serverNowMillis
+        }
+        val effectiveDateKey = DailyDrawRegistryBuilder.dayKeyOf(effectiveSaleMillis, timeZone)
+        val effectiveDateDisplay = DailyDrawRegistryBuilder.displayDateOf(effectiveSaleMillis, timeZone)
+        if (effectiveDateKey < todayKey) {
+            return Result.failure(IllegalStateException("No se permiten ventas para una fecha pasada ($effectiveDateDisplay)."))
+        }
+        if (effectiveDateKey == todayKey && !RestrictedNumberValidator.isDrawSellingOpen(draw, serverNowMillis, timeZone)) {
             recordAudit(
                 actor = seller,
                 tenantId = draw.tenantId,
@@ -2987,7 +3067,11 @@ class Prueba2Repository(
             .associateBy { it.number }
 
         val existingTickets = dao.observeTicketsByTenant(draw.tenantId).first()
-            .filter { it.drawId == draw.id && !it.isVoided }
+            .filter {
+                it.drawId == draw.id &&
+                    !it.isVoided &&
+                    DailyDrawRegistryBuilder.dayKeyOf(it.createdAt, timeZone) == effectiveDateKey
+            }
 
         // P0 CRITICAL PROFITABILITY ENGINE: Exact Restricted Numbers Rules (0)-(5) & Permitted-First Order
         val regime = assignedBooth.salesRegimeEnum
@@ -3154,7 +3238,7 @@ class Prueba2Repository(
                 isOfflineQueued = seller.isOfflineMode,
                 royaltyCode = royaltyCode,
                 isLoyaltyFreeTicket = useLoyaltyFreeTicket,
-                createdAt = serverNowMillis
+                createdAt = effectiveSaleMillis
             )
         }
         dao.insertTickets(entities)
@@ -3267,7 +3351,9 @@ class Prueba2Repository(
                 royaltyCode = royaltyCode,
                 isLoyaltyFreeTicket = useLoyaltyFreeTicket,
                 reprintCount = 0,
-                timestamp = now
+                timestamp = effectiveSaleMillis,
+                drawDateKey = effectiveDateKey,
+                drawDateDisplay = effectiveDateDisplay
             )
         )
     }
@@ -3361,15 +3447,54 @@ class Prueba2Repository(
     }
 
     /**
-     * Atomically validates and executes replicating [sourceTicket] across one or more
-     * currently active draws of today's date, strictly enforcing the seller's booth configuration
-     * and global draw caps for every selected draw before persisting any sale.
+     * Backward-compatible overload replicating [sourceTicket] across one or more [targetDraws]
+     * on today's server date ([serverNowMillis]).
      */
+    @JvmName("executeMultiDrawReplicatedSaleForDraws")
     suspend fun executeMultiDrawReplicatedSale(
         seller: UserEntity,
         booth: BoothEntity?,
         sourceTicket: ScannedInternalTicket,
         targetDraws: List<DrawEntity>,
+        paymentMethod: PaymentMethod,
+        customer: CustomerEntity? = null,
+        customerName: String = "",
+        customerPhone: String = "",
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Result<MultiDrawSaleReceiptResult> {
+        val todayKey = DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis, timeZone)
+        return executeMultiDrawReplicatedSale(
+            seller = seller,
+            booth = booth,
+            sourceTicket = sourceTicket,
+            targetSelections = targetDraws.map { draw ->
+                DrawDateReplicationTarget(
+                    draw = draw,
+                    targetDateKey = todayKey,
+                    targetDateMillis = serverNowMillis
+                )
+            },
+            paymentMethod = paymentMethod,
+            customer = customer,
+            customerName = customerName,
+            customerPhone = customerPhone,
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone
+        )
+    }
+
+    /**
+     * Atomically validates and executes replicating [sourceTicket] across one or more
+     * selected (draw, date) combinations, strictly enforcing the seller's booth configuration
+     * and global draw caps for every selected draw and date before persisting any sale.
+     * Emits one independent sale/invoice (`TicketReceiptResult`) per selected draw and date.
+     */
+    suspend fun executeMultiDrawReplicatedSale(
+        seller: UserEntity,
+        booth: BoothEntity?,
+        sourceTicket: ScannedInternalTicket,
+        targetSelections: List<DrawDateReplicationTarget>,
         paymentMethod: PaymentMethod,
         customer: CustomerEntity? = null,
         customerName: String = "",
@@ -3384,9 +3509,15 @@ class Prueba2Repository(
         if (sysPrefs.globalOperationsPaused) {
             return Result.failure(IllegalStateException("Operaciones globales pausadas por el Dueño."))
         }
-        val distinctDraws = targetDraws.distinctBy { it.id }
-        if (distinctDraws.isEmpty()) {
-            return Result.failure(IllegalArgumentException("Seleccione al menos un sorteo activo disponible hoy para replicar la venta."))
+        val distinctTargets = targetSelections
+            .distinctBy { it.selectionKey }
+            .sortedWith(
+                compareBy<DrawDateReplicationTarget> { it.targetDateKey }
+                    .thenBy { it.draw.cutoffTime }
+                    .thenBy { it.draw.name }
+            )
+        if (distinctTargets.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Seleccione al menos un sorteo y fecha disponible para replicar la venta."))
         }
 
         val tenantBooths = dao.observeBoothsByTenant(seller.tenantId).first()
@@ -3405,37 +3536,44 @@ class Prueba2Repository(
         val allRules = dao.observeNumberRulesByTenant(seller.tenantId).first()
         val allTickets = dao.observeTicketsByTenant(seller.tenantId).first()
         val dailyRegistry = dao.getDailyDrawRegistryByTenant(seller.tenantId)
-        val todayKey = DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis, timeZone)
-        val todayDisplay = DailyDrawRegistryBuilder.displayDateOf(serverNowMillis, timeZone)
-        val todayRegistryByDrawId = dailyRegistry
-            .filter { it.drawDateKey == todayKey }
-            .associateBy { it.drawId }
+        val registryByDrawAndDate = dailyRegistry.associateBy { "${it.drawId}|${it.drawDateKey}" }
 
-        // Phase 1: Upfront validation of ALL selected draws so we never issue partial tickets on failure
+        // Phase 1: Upfront validation of ALL selected (draw, date) pairs so we never issue partial tickets on failure
         val evaluatedSelections = mutableListOf<ActiveDrawReplicationCandidate>()
-        for (draw in distinctDraws) {
-            val freshDraw = dao.getDrawById(draw.id) ?: draw
+        for (target in distinctTargets) {
+            val freshDraw = dao.getDrawById(target.draw.id) ?: target.draw
+            val effectiveTargetMillis = TicketReplicationEvaluator.resolveEffectiveSaleTimestampForDate(
+                targetDateMillis = target.targetDateMillis,
+                serverNowMillis = serverNowMillis,
+                timeZone = timeZone
+            )
+            val targetKey = DailyDrawRegistryBuilder.dayKeyOf(effectiveTargetMillis, timeZone)
             val eval = TicketReplicationEvaluator.evaluateCandidateDraw(
                 draw = freshDraw,
                 booth = assignedBooth,
                 items = sourceTicket.items,
                 rulesForDraw = allRules.filter { it.drawId == freshDraw.id },
-                existingActiveTicketsForDraw = allTickets.filter { it.drawId == freshDraw.id && !it.isVoided },
-                todayRegistryEntry = todayRegistryByDrawId[freshDraw.id],
+                existingActiveTicketsForDraw = allTickets.filter {
+                    it.drawId == freshDraw.id &&
+                        !it.isVoided &&
+                        DailyDrawRegistryBuilder.dayKeyOf(it.createdAt, timeZone) == targetKey
+                },
+                todayRegistryEntry = registryByDrawAndDate["${freshDraw.id}|$targetKey"],
                 serverNowMillis = serverNowMillis,
                 globalOperationsPaused = sysPrefs.globalOperationsPaused,
                 customer = customer,
-                timeZone = timeZone
+                timeZone = timeZone,
+                targetDateMillis = effectiveTargetMillis
             )
             if (!eval.isEligible) {
                 return Result.failure(
-                    IllegalStateException("${freshDraw.name}: ${eval.validationMessage}")
+                    IllegalStateException("${freshDraw.name} (${eval.drawDateDisplay}): ${eval.validationMessage}")
                 )
             }
             evaluatedSelections.add(eval)
         }
 
-        // Phase 2: Execute each validated draw sale
+        // Phase 2: Execute each validated (draw, date) sale as a completely independent invoice
         val emittedReceipts = mutableListOf<TicketReceiptResult>()
         for (candidate in evaluatedSelections) {
             val res = executeTicketSale(
@@ -3450,7 +3588,8 @@ class Prueba2Repository(
                 currency = CurrencyCode.NIO,
                 useLoyaltyFreeTicket = false,
                 serverNowMillis = serverNowMillis,
-                timeZone = timeZone
+                timeZone = timeZone,
+                targetDrawDateMillis = candidate.targetDateMillis
             )
             val receipt = res.getOrElse { err ->
                 return Result.failure(err)
@@ -3459,8 +3598,16 @@ class Prueba2Repository(
         }
 
         val grandTotal = emittedReceipts.sumOf { it.totalAmount }
-        val drawNamesSummary = emittedReceipts.joinToString(", ") { it.drawName }
+        val drawDateSummary = emittedReceipts.joinToString(", ") { rec ->
+            if (rec.drawDateDisplay.isNotBlank()) "${rec.drawName} (${rec.drawDateDisplay})" else rec.drawName
+        }
         val foliosSummary = emittedReceipts.joinToString(", ") { it.folioUuid.take(8).uppercase() }
+        val distinctDates = emittedReceipts.mapNotNull { it.drawDateDisplay.takeIf { d -> d.isNotBlank() } }.distinct()
+        val dateSummaryDisplay = when {
+            distinctDates.isEmpty() -> DailyDrawRegistryBuilder.displayDateOf(serverNowMillis, timeZone)
+            distinctDates.size == 1 -> distinctDates.first()
+            else -> distinctDates.joinToString(" • ")
+        }
 
         recordAudit(
             actor = seller,
@@ -3468,7 +3615,7 @@ class Prueba2Repository(
             action = if (emittedReceipts.size > 1) "TICKET_REPLICATED_QR_MULTI_DRAW" else "TICKET_REPLICATED_QR",
             entityType = "TICKET",
             entityId = sourceTicket.folioUuid,
-            plainDetails = "Boleto QR ${sourceTicket.qrCodeHash} (orig. ${sourceTicket.originalSellerName}) replicado en ${emittedReceipts.size} sorteo(s) [$drawNamesSummary] fecha $todayDisplay • Total cobrado C$ ${"%.2f".format(grandTotal)} (${paymentMethod.labelEs}) • Folios emitidos: $foliosSummary"
+            plainDetails = "Boleto QR ${sourceTicket.qrCodeHash} (orig. ${sourceTicket.originalSellerName}) replicado en ${emittedReceipts.size} factura(s) independiente(s) [$drawDateSummary] • Total cobrado C$ ${"%.2f".format(grandTotal)} (${paymentMethod.labelEs}) • #Fac emitidos: $foliosSummary"
         )
 
         return Result.success(
@@ -3477,7 +3624,7 @@ class Prueba2Repository(
                 sourceQrCode = sourceTicket.qrCodeHash,
                 receipts = emittedReceipts,
                 grandTotalCharged = grandTotal,
-                dateDisplay = todayDisplay,
+                dateDisplay = dateSummaryDisplay,
                 timestamp = System.currentTimeMillis()
             )
         )

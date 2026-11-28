@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import com.example.data.local.*
+import java.util.Calendar
 import java.util.TimeZone
 import kotlin.math.round
 
@@ -27,9 +28,22 @@ data class ScannedInternalTicket(
 )
 
 /**
- * Evaluation of replicating a scanned ticket into one specific active draw of the current day/date,
- * respecting the seller's booth configuration (SalesRegime, salesLimit, localSalesCapForDraw,
- * permittedDrawIds) and global draw risk caps.
+ * Represents a single independent (draw + date) selection target when replicating a scanned QR ticket.
+ * Each target generates its own independent sale, folio (#Fac), QR code, and physical invoice.
+ */
+data class DrawDateReplicationTarget(
+    val draw: DrawEntity,
+    val targetDateKey: String,
+    val targetDateMillis: Long
+) {
+    val selectionKey: String
+        get() = "${draw.id}|$targetDateKey"
+}
+
+/**
+ * Evaluation of replicating a scanned ticket into one specific available draw on a selected date
+ * (today or a future available date), respecting the seller's booth configuration (SalesRegime,
+ * salesLimit, localSalesCapForDraw, permittedDrawIds) and global draw risk caps.
  */
 data class ActiveDrawReplicationCandidate(
     val draw: DrawEntity,
@@ -43,8 +57,18 @@ data class ActiveDrawReplicationCandidate(
     val normalizedItems: List<CartLineItem>,
     val validationMessage: String,
     val appliedRuleLabel: String = "",
-    val restrictedNumbersInCart: List<String> = emptyList()
-)
+    val restrictedNumbersInCart: List<String> = emptyList(),
+    val targetDateMillis: Long = 0L
+) {
+    val selectionKey: String
+        get() = "${draw.id}|$drawDateKey"
+
+    fun toTarget(fallbackMillis: Long): DrawDateReplicationTarget = DrawDateReplicationTarget(
+        draw = draw,
+        targetDateKey = drawDateKey,
+        targetDateMillis = if (targetDateMillis > 0L) targetDateMillis else fallbackMillis
+    )
+}
 
 /**
  * Complete charge breakdown presented to the seller before confirming single or multi-draw replication.
@@ -114,8 +138,34 @@ object TicketReplicationEvaluator {
     }
 
     /**
-     * Evaluates whether [items] can be sold on [draw] today ([serverNowMillis]) under [booth]'s
-     * active configuration and current accumulated tickets/caps.
+     * Resolves the effective sale timestamp for a selected [targetDateMillis]:
+     * - If [targetDateMillis] is today (same yyyy-MM-dd as [serverNowMillis]), returns [serverNowMillis].
+     * - If [targetDateMillis] is a future date, maps the current time-of-day onto that calendar date
+     *   in [timeZone] so `dayKeyOf(result, timeZone)` matches the selected date cleanly.
+     */
+    fun resolveEffectiveSaleTimestampForDate(
+        targetDateMillis: Long,
+        serverNowMillis: Long,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Long {
+        val todayKey = DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis, timeZone)
+        val targetKey = DailyDrawRegistryBuilder.dayKeyOf(targetDateMillis, timeZone)
+        if (targetKey == todayKey) return serverNowMillis
+
+        val nowCal = Calendar.getInstance(timeZone).apply { timeInMillis = serverNowMillis }
+        val targetCal = Calendar.getInstance(timeZone).apply {
+            timeInMillis = DailyDrawRegistryBuilder.startOfDayMillis(targetDateMillis, timeZone)
+            set(Calendar.HOUR_OF_DAY, nowCal.get(Calendar.HOUR_OF_DAY))
+            set(Calendar.MINUTE, nowCal.get(Calendar.MINUTE))
+            set(Calendar.SECOND, nowCal.get(Calendar.SECOND))
+            set(Calendar.MILLISECOND, nowCal.get(Calendar.MILLISECOND))
+        }
+        return targetCal.timeInMillis
+    }
+
+    /**
+     * Evaluates whether [items] can be sold on [draw] for the selected date ([targetDateMillis])
+     * under [booth]'s active configuration and accumulated tickets/caps for that draw and date.
      */
     fun evaluateCandidateDraw(
         draw: DrawEntity,
@@ -127,14 +177,41 @@ object TicketReplicationEvaluator {
         serverNowMillis: Long,
         globalOperationsPaused: Boolean = false,
         customer: CustomerEntity? = null,
-        timeZone: TimeZone = TimeZone.getDefault()
+        timeZone: TimeZone = TimeZone.getDefault(),
+        targetDateMillis: Long = serverNowMillis
     ): ActiveDrawReplicationCandidate {
         val todayKey = DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis, timeZone)
-        val todayDisplay = DailyDrawRegistryBuilder.displayDateOf(serverNowMillis, timeZone)
-        val dailyId = todayRegistryEntry?.dailyIdentifier?.takeIf { it.isNotBlank() }
-            ?: DailyDrawRegistryBuilder.generateDailyIdentifier(draw.id, todayKey)
-        val remainingMs = RestrictedNumberValidator.remainingMillisUntilCutoff(draw, serverNowMillis, timeZone)
-            ?.coerceAtLeast(0L) ?: 0L
+        val effectiveTargetMillis = resolveEffectiveSaleTimestampForDate(targetDateMillis, serverNowMillis, timeZone)
+        val targetDateKey = DailyDrawRegistryBuilder.dayKeyOf(effectiveTargetMillis, timeZone)
+        val targetDateDisplay = DailyDrawRegistryBuilder.displayDateOf(effectiveTargetMillis, timeZone)
+        val isToday = targetDateKey == todayKey
+        val isPastDate = targetDateKey < todayKey
+
+        val dailyId = todayRegistryEntry
+            ?.takeIf { it.drawId == draw.id && it.drawDateKey == targetDateKey }
+            ?.dailyIdentifier
+            ?.takeIf { it.isNotBlank() }
+            ?: DailyDrawRegistryBuilder.generateDailyIdentifier(draw.id, targetDateKey)
+
+        val remainingMs = if (isToday) {
+            RestrictedNumberValidator.remainingMillisUntilCutoff(draw, serverNowMillis, timeZone)
+                ?.coerceAtLeast(0L) ?: 0L
+        } else if (!isPastDate) {
+            val hm = RestrictedNumberValidator.parseCutoffHourMinute(draw.cutoffTime)
+            if (hm != null) {
+                val cutoffCal = Calendar.getInstance(timeZone).apply {
+                    timeInMillis = DailyDrawRegistryBuilder.startOfDayMillis(effectiveTargetMillis, timeZone)
+                    set(Calendar.HOUR_OF_DAY, hm.first)
+                    set(Calendar.MINUTE, hm.second)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }
+                (cutoffCal.timeInMillis - serverNowMillis).coerceAtLeast(0L)
+            } else 0L
+        } else {
+            0L
+        }
+
         val localCap = booth.localSalesCapForDraw(draw.id)
         val rulesMap = rulesForDraw.associateBy { it.number }
         val regime = booth.salesRegimeEnum
@@ -148,15 +225,16 @@ object TicketReplicationEvaluator {
         fun fail(reason: String): ActiveDrawReplicationCandidate = ActiveDrawReplicationCandidate(
             draw = draw,
             dailyIdentifier = dailyId,
-            drawDateKey = todayKey,
-            drawDateDisplay = todayDisplay,
+            drawDateKey = targetDateKey,
+            drawDateDisplay = targetDateDisplay,
             cutoffTime = draw.cutoffTime,
             remainingMillis = remainingMs,
             localDrawPrizeCap = localCap,
             isEligible = false,
             normalizedItems = normalizedItems,
             validationMessage = reason,
-            restrictedNumbersInCart = restrictedInCart
+            restrictedNumbersInCart = restrictedInCart,
+            targetDateMillis = effectiveTargetMillis
         )
 
         if (globalOperationsPaused) {
@@ -168,21 +246,41 @@ object TicketReplicationEvaluator {
         if (booth.permittedDrawIds.isNotEmpty() && draw.id !in booth.permittedDrawIds) {
             return fail("El puesto '${booth.name}' no tiene habilitado el sorteo '${draw.name}'.")
         }
-        if (draw.isClosed || draw.isAutoBlocked || !RestrictedNumberValidator.isDrawSellingOpen(draw, serverNowMillis, timeZone)) {
-            return fail("El sorteo '${draw.name}' ya cerró o está bloqueado.")
+        if (isPastDate) {
+            return fail("La fecha $targetDateDisplay ya pasó y no admite ventas.")
         }
-        if (!DailyDrawRegistryBuilder.isDrawActiveOnCurrentDate(
-                draw = draw,
-                serverNowMillis = serverNowMillis,
-                targetDateKey = todayKey,
-                timeZone = timeZone,
-                todayRegistryEntry = todayRegistryEntry
-            )
-        ) {
-            return fail("El sorteo '${draw.name}' no está activo para la fecha actual ($todayDisplay).")
+        if (draw.isClosed || draw.isAutoBlocked) {
+            return fail("El sorteo '${draw.name}' está cerrado o bloqueado.")
+        }
+        if (isToday) {
+            if (!RestrictedNumberValidator.isDrawSellingOpen(draw, serverNowMillis, timeZone)) {
+                return fail("El sorteo '${draw.name}' ya cerró o superó su hora límite (${draw.cutoffTime}).")
+            }
+            if (!DailyDrawRegistryBuilder.isDrawActiveOnCurrentDate(
+                    draw = draw,
+                    serverNowMillis = serverNowMillis,
+                    targetDateKey = targetDateKey,
+                    timeZone = timeZone,
+                    todayRegistryEntry = todayRegistryEntry
+                )
+            ) {
+                return fail("El sorteo '${draw.name}' no está activo para la fecha actual ($targetDateDisplay).")
+            }
+        } else {
+            val matchingRegistry = todayRegistryEntry?.takeIf {
+                it.drawId == draw.id && it.drawDateKey == targetDateKey
+            }
+            if (matchingRegistry != null && !matchingRegistry.winningNumber.isNullOrBlank()) {
+                return fail("El sorteo '${draw.name}' ya tiene ganador declarado para el $targetDateDisplay.")
+            }
         }
         if (normalizedItems.isEmpty()) {
             return fail("El boleto no contiene líneas válidas para replicar.")
+        }
+
+        // Scope accumulated ticket volume strictly to the selected date (and draw)
+        val dateScopedTickets = existingActiveTicketsForDraw.filter {
+            DailyDrawRegistryBuilder.dayKeyOf(it.createdAt, timeZone) == targetDateKey
         }
 
         // 1. Booth Sales Regime: P0 Restricted Number Bundling Rules (0)-(5)
@@ -202,7 +300,7 @@ object TicketReplicationEvaluator {
                     .filter { rulesMap[it.number]?.isRestricted == true }
                     .sumOf { it.amount }
                 if (cartRestrictedAmt > 0.0) {
-                    val buyerPrevRestricted = existingActiveTicketsForDraw
+                    val buyerPrevRestricted = dateScopedTickets
                         .filter { it.customerId == customer.id && rulesMap[it.number]?.isRestricted == true }
                         .sumOf { it.amount }
                     if (buyerPrevRestricted + cartRestrictedAmt > draw.maxRestrictedPerBuyer + 0.0001) {
@@ -216,7 +314,7 @@ object TicketReplicationEvaluator {
         }
 
         // 2. Booth Per-Number Single-Ticket Limit, Custom Optical Matrix Cap, & Booth Local Prize Cap
-        val volumeByNumber = existingActiveTicketsForDraw
+        val volumeByNumber = dateScopedTickets
             .groupBy { it.number }
             .mapValues { e -> e.value.sumOf { it.amount } }
             .toMutableMap()
@@ -246,7 +344,7 @@ object TicketReplicationEvaluator {
 
             // Per-draw local prize cap assigned to this booth
             val boothVolumeByNumber = mutableMapOf<String, Double>()
-            existingActiveTicketsForDraw
+            dateScopedTickets
                 .filter { it.boothId == booth.id }
                 .forEach { t ->
                     boothVolumeByNumber[t.number] = (boothVolumeByNumber[t.number] ?: 0.0) + t.amount
@@ -295,8 +393,8 @@ object TicketReplicationEvaluator {
         return ActiveDrawReplicationCandidate(
             draw = draw,
             dailyIdentifier = dailyId,
-            drawDateKey = todayKey,
-            drawDateDisplay = todayDisplay,
+            drawDateKey = targetDateKey,
+            drawDateDisplay = targetDateDisplay,
             cutoffTime = draw.cutoffTime,
             remainingMillis = remainingMs,
             localDrawPrizeCap = localCap,
@@ -304,14 +402,87 @@ object TicketReplicationEvaluator {
             normalizedItems = normalizedItems,
             validationMessage = okMsg,
             appliedRuleLabel = appliedRule,
-            restrictedNumbersInCart = restrictedInCart
+            restrictedNumbersInCart = restrictedInCart,
+            targetDateMillis = effectiveTargetMillis
         )
     }
 
     /**
-     * Returns all draws permitted for [booth] that are currently AVAILABLE & ACTIVE
-     * on today's date ([serverNowMillis]), sorted by cutoff ascending, with live booth
-     * validation status for replicating [items].
+     * Returns all draws permitted for [booth] that are AVAILABLE for [targetDateMillis]
+     * (today's active open draws, or future dates' open draws), sorted by cutoff ascending.
+     */
+    fun buildAvailableDrawCandidatesForDate(
+        booth: BoothEntity,
+        tenantDraws: List<DrawEntity>,
+        items: List<CartLineItem>,
+        allTenantNumberRules: List<NumberRuleEntity>,
+        allTenantTickets: List<TicketSaleEntity>,
+        dailyRegistryEntries: List<DailyDrawRegistryEntity>,
+        serverNowMillis: Long,
+        targetDateMillis: Long = serverNowMillis,
+        globalOperationsPaused: Boolean = false,
+        customer: CustomerEntity? = null,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): List<ActiveDrawReplicationCandidate> {
+        val todayKey = DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis, timeZone)
+        val effectiveTargetMillis = resolveEffectiveSaleTimestampForDate(targetDateMillis, serverNowMillis, timeZone)
+        val targetDateKey = DailyDrawRegistryBuilder.dayKeyOf(effectiveTargetMillis, timeZone)
+        if (targetDateKey < todayKey) return emptyList()
+
+        val targetRegistryByDrawId = dailyRegistryEntries
+            .filter { it.drawDateKey == targetDateKey }
+            .associateBy { it.drawId }
+
+        val permitted = if (booth.permittedDrawIds.isNotEmpty()) {
+            tenantDraws.filter { it.id in booth.permittedDrawIds }
+        } else {
+            tenantDraws
+        }
+
+        val isToday = targetDateKey == todayKey
+        val availableDraws = RestrictedNumberValidator.sortDrawsByCutoffAscending(permitted)
+            .filter { draw ->
+                if (draw.isClosed || draw.isAutoBlocked) return@filter false
+                if (isToday) {
+                    RestrictedNumberValidator.isDrawSellingOpen(draw, serverNowMillis, timeZone) &&
+                        DailyDrawRegistryBuilder.isDrawActiveOnCurrentDate(
+                            draw = draw,
+                            serverNowMillis = serverNowMillis,
+                            targetDateKey = targetDateKey,
+                            timeZone = timeZone,
+                            todayRegistryEntry = targetRegistryByDrawId[draw.id]
+                        )
+                } else {
+                    val reg = targetRegistryByDrawId[draw.id]
+                    reg == null || reg.winningNumber.isNullOrBlank()
+                }
+            }
+
+        val rulesByDraw = allTenantNumberRules.groupBy { it.drawId }
+        val activeTicketsByDraw = allTenantTickets
+            .filter { !it.isVoided && DailyDrawRegistryBuilder.dayKeyOf(it.createdAt, timeZone) == targetDateKey }
+            .groupBy { it.drawId }
+
+        return availableDraws.map { draw ->
+            evaluateCandidateDraw(
+                draw = draw,
+                booth = booth,
+                items = items,
+                rulesForDraw = rulesByDraw[draw.id].orEmpty(),
+                existingActiveTicketsForDraw = activeTicketsByDraw[draw.id].orEmpty(),
+                todayRegistryEntry = targetRegistryByDrawId[draw.id],
+                serverNowMillis = serverNowMillis,
+                globalOperationsPaused = globalOperationsPaused,
+                customer = customer,
+                timeZone = timeZone,
+                targetDateMillis = effectiveTargetMillis
+            )
+        }
+    }
+
+    /**
+     * Backward-compatible wrapper returning all draws permitted for [booth] that are currently
+     * AVAILABLE & ACTIVE on today's date ([serverNowMillis]).
      */
     fun buildActiveDrawCandidatesForToday(
         booth: BoothEntity,
@@ -324,55 +495,23 @@ object TicketReplicationEvaluator {
         globalOperationsPaused: Boolean = false,
         customer: CustomerEntity? = null,
         timeZone: TimeZone = TimeZone.getDefault()
-    ): List<ActiveDrawReplicationCandidate> {
-        val todayKey = DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis, timeZone)
-        val todayRegistryByDrawId = dailyRegistryEntries
-            .filter { it.drawDateKey == todayKey }
-            .associateBy { it.drawId }
-
-        val permitted = if (booth.permittedDrawIds.isNotEmpty()) {
-            tenantDraws.filter { it.id in booth.permittedDrawIds }
-        } else {
-            tenantDraws
-        }
-
-        val activeTodayDraws = RestrictedNumberValidator.sortDrawsByCutoffAscending(permitted)
-            .filter { draw ->
-                !draw.isClosed &&
-                    !draw.isAutoBlocked &&
-                    RestrictedNumberValidator.isDrawSellingOpen(draw, serverNowMillis, timeZone) &&
-                    DailyDrawRegistryBuilder.isDrawActiveOnCurrentDate(
-                        draw = draw,
-                        serverNowMillis = serverNowMillis,
-                        targetDateKey = todayKey,
-                        timeZone = timeZone,
-                        todayRegistryEntry = todayRegistryByDrawId[draw.id]
-                    )
-            }
-
-        val rulesByDraw = allTenantNumberRules.groupBy { it.drawId }
-        val activeTicketsByDraw = allTenantTickets
-            .filter { !it.isVoided }
-            .groupBy { it.drawId }
-
-        return activeTodayDraws.map { draw ->
-            evaluateCandidateDraw(
-                draw = draw,
-                booth = booth,
-                items = items,
-                rulesForDraw = rulesByDraw[draw.id].orEmpty(),
-                existingActiveTicketsForDraw = activeTicketsByDraw[draw.id].orEmpty(),
-                todayRegistryEntry = todayRegistryByDrawId[draw.id],
-                serverNowMillis = serverNowMillis,
-                globalOperationsPaused = globalOperationsPaused,
-                customer = customer,
-                timeZone = timeZone
-            )
-        }
-    }
+    ): List<ActiveDrawReplicationCandidate> = buildAvailableDrawCandidatesForDate(
+        booth = booth,
+        tenantDraws = tenantDraws,
+        items = items,
+        allTenantNumberRules = allTenantNumberRules,
+        allTenantTickets = allTenantTickets,
+        dailyRegistryEntries = dailyRegistryEntries,
+        serverNowMillis = serverNowMillis,
+        targetDateMillis = serverNowMillis,
+        globalOperationsPaused = globalOperationsPaused,
+        customer = customer,
+        timeZone = timeZone
+    )
 
     /**
-     * Computes the complete charge breakdown for the selected active draws.
+     * Computes the complete charge breakdown for all selected (draw, date) targets,
+     * sorted chronologically so independent invoices are emitted in clean date/cutoff order.
      */
     fun buildChargeSummary(
         sourceTicket: ScannedInternalTicket,
@@ -381,14 +520,25 @@ object TicketReplicationEvaluator {
         serverNowMillis: Long,
         timeZone: TimeZone = TimeZone.getDefault()
     ): MultiDrawChargeSummary {
+        val ordered = selectedCandidates.sortedWith(
+            compareBy<ActiveDrawReplicationCandidate> { it.drawDateKey }
+                .thenBy { it.cutoffTime }
+                .thenBy { it.draw.name }
+        )
         val unitTotal = round(sourceTicket.items.sumOf { it.amount } * 100.0) / 100.0
-        val count = selectedCandidates.size
+        val count = ordered.size
         val grandTotal = round(unitTotal * count * 100.0) / 100.0
+        val distinctDates = ordered.map { it.drawDateDisplay }.distinct()
+        val dateSummary = when {
+            distinctDates.isEmpty() -> DailyDrawRegistryBuilder.displayDateOf(serverNowMillis, timeZone)
+            distinctDates.size == 1 -> distinctDates.first()
+            else -> distinctDates.joinToString(" • ")
+        }
         return MultiDrawChargeSummary(
-            dateDisplay = DailyDrawRegistryBuilder.displayDateOf(serverNowMillis, timeZone),
+            dateDisplay = dateSummary,
             unitTicketTotal = unitTotal,
             linesPerTicket = sourceTicket.items.size,
-            selectedDraws = selectedCandidates,
+            selectedDraws = ordered,
             totalDrawsCount = count,
             grandTotalToCharge = grandTotal,
             boothName = booth.name,

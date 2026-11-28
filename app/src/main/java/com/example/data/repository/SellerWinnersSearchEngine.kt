@@ -52,8 +52,13 @@ data class WinningTicketGroup(
      * Internal authoritative TicketSaleEntity.id values for the winning number line(s).
      * SECURITY: Never display these IDs (or their formatted NUM-XXXX-XXXX codes) in digital UI.
      */
-    val winningLineSaleIds: List<String> = emptyList()
-)
+    val winningLineSaleIds: List<String> = emptyList(),
+    val prizePayoutStatus: PrizePayoutStatus = if (isPrizePaid) PrizePayoutStatus.PAID else PrizePayoutStatus.PENDING_PAYOUT
+) {
+    /** Regla General: solo se puede cambiar el estado de un número ganador si está en Pendiente de Pago. */
+    val canChangeStatus: Boolean
+        get() = !isPrizePaid && prizePayoutStatus == PrizePayoutStatus.PENDING_PAYOUT
+}
 
 data class QrWinnerLookupResult(
     val ticket: WinningTicketGroup,
@@ -853,7 +858,13 @@ object SellerWinnersSearchEngine {
         val sellerName = sellerUser?.fullName ?: "Usuario del Puesto"
         val safeMult = draw.payoutMultiplier.coerceAtLeast(1.0)
         val winningBetTotal = winningLines.sumOf { it.amount }
-        val isPaid = sortedLines.any { it.isPrizePaid || it.prizePayoutStatusEnum == PrizePayoutStatus.PAID }
+        val isPaid = winningLines.any { it.isPrizePaid || it.prizePayoutStatusEnum == PrizePayoutStatus.PAID }
+        val effectiveStatus = when {
+            isPaid -> PrizePayoutStatus.PAID
+            winningLines.all { it.prizePayoutStatusEnum == PrizePayoutStatus.PENDING_PAYOUT } -> PrizePayoutStatus.PENDING_PAYOUT
+            winningLines.any { it.prizePayoutStatusEnum == PrizePayoutStatus.PENDING_PAYOUT } -> PrizePayoutStatus.PENDING_PAYOUT
+            else -> winningLines.first().prizePayoutStatusEnum
+        }
         val persistedPaidSum = sortedLines.sumOf { it.prizePaidAmount }
         val persistedPrizeSum = winningLines.sumOf { it.prizeAmount }
         val prizeAmount = when {
@@ -905,7 +916,8 @@ object SellerWinnersSearchEngine {
             prizePaidNote = paidLineMeta.prizePaidNote,
             createdAt = first.createdAt,
             belongsToCurrentBooth = matchesCurrentBooth,
-            winningLineSaleIds = winningLines.map { it.id }
+            winningLineSaleIds = winningLines.map { it.id },
+            prizePayoutStatus = effectiveStatus
         )
     }
 }

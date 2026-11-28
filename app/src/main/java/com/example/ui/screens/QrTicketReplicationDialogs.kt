@@ -54,6 +54,7 @@ import com.example.ui.theme.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Calendar
 import java.util.TimeZone
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -576,6 +577,7 @@ private fun QrCameraViewfinderBox(
  * date against the seller's active booth configuration, lets the seller select 1 or multiple active
  * draws to replicate the ticket into, and presents the complete charge breakdown before emitting.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReplicatedTicketCheckoutPopup(
     sourceTicket: ScannedInternalTicket,
@@ -592,14 +594,48 @@ fun ReplicatedTicketCheckoutPopup(
     selectedCustomer: CustomerEntity?,
     initialPaymentMethod: PaymentMethod,
     onLoadIntoPosCart: (draw: DrawEntity, normalizedItems: List<CartLineItem>) -> Unit,
-    onConfirmMultiDrawSale: (targetDraws: List<DrawEntity>, paymentMethod: PaymentMethod) -> Unit,
+    onConfirmMultiDrawSale: (targetSelections: List<DrawDateReplicationTarget>, paymentMethod: PaymentMethod) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val todayDisplay = remember(serverNowMillis / 60_000L, timeZone.id) {
-        DailyDrawRegistryBuilder.displayDateOf(serverNowMillis, timeZone)
+    val todayStartMillis = remember(serverNowMillis / 60_000L, timeZone.id) {
+        DailyDrawRegistryBuilder.startOfDayMillis(serverNowMillis, timeZone)
+    }
+    val tomorrowStartMillis = remember(todayStartMillis, timeZone.id) {
+        Calendar.getInstance(timeZone).apply {
+            timeInMillis = todayStartMillis
+            add(Calendar.DAY_OF_YEAR, 1)
+        }.timeInMillis
+    }
+    val todayKey = remember(todayStartMillis, timeZone.id) {
+        DailyDrawRegistryBuilder.dayKeyOf(todayStartMillis, timeZone)
+    }
+    val todayDisplay = remember(todayStartMillis, timeZone.id) {
+        DailyDrawRegistryBuilder.displayDateOf(todayStartMillis, timeZone)
+    }
+    val tomorrowKey = remember(tomorrowStartMillis, timeZone.id) {
+        DailyDrawRegistryBuilder.dayKeyOf(tomorrowStartMillis, timeZone)
+    }
+    val tomorrowDisplay = remember(tomorrowStartMillis, timeZone.id) {
+        DailyDrawRegistryBuilder.displayDateOf(tomorrowStartMillis, timeZone)
     }
 
-    val candidates = remember(
+    var activeDateMillis by remember(sourceTicket.folioUuid, booth.id) {
+        mutableStateOf(todayStartMillis)
+    }
+    var customDateMillis by remember(sourceTicket.folioUuid, booth.id) {
+        mutableStateOf<Long?>(null)
+    }
+    var showDatePicker by remember { mutableStateOf(false) }
+
+    val activeDateKey = remember(activeDateMillis, timeZone.id) {
+        DailyDrawRegistryBuilder.dayKeyOf(activeDateMillis, timeZone)
+    }
+    val activeDateDisplay = remember(activeDateMillis, timeZone.id) {
+        DailyDrawRegistryBuilder.displayDateOf(activeDateMillis, timeZone)
+    }
+    val isViewingToday = activeDateKey == todayKey
+
+    val todayCandidates = remember(
         sourceTicket,
         booth,
         tenantDraws,
@@ -611,7 +647,7 @@ fun ReplicatedTicketCheckoutPopup(
         globalOperationsPaused,
         selectedCustomer?.id
     ) {
-        TicketReplicationEvaluator.buildActiveDrawCandidatesForToday(
+        TicketReplicationEvaluator.buildAvailableDrawCandidatesForDate(
             booth = booth,
             tenantDraws = tenantDraws,
             items = sourceTicket.items,
@@ -619,41 +655,103 @@ fun ReplicatedTicketCheckoutPopup(
             allTenantTickets = tenantTickets,
             dailyRegistryEntries = dailyRegistryEntries,
             serverNowMillis = serverNowMillis,
+            targetDateMillis = todayStartMillis,
             globalOperationsPaused = globalOperationsPaused,
             customer = selectedCustomer,
             timeZone = timeZone
         )
     }
 
-    val eligibleCandidates = remember(candidates) { candidates.filter { it.isEligible } }
-
-    // Pre-select the seller's currently selected active draw if eligible, else the nearest eligible active draw
-    var selectedDrawIds by remember(sourceTicket.folioUuid, booth.id) {
-        val defaultId = eligibleCandidates.firstOrNull { it.draw.id == currentSelectedDrawId }?.draw?.id
-            ?: eligibleCandidates.firstOrNull()?.draw?.id
-        mutableStateOf(if (defaultId != null) setOf(defaultId) else emptySet())
+    val candidates = remember(
+        sourceTicket,
+        booth,
+        tenantDraws,
+        tenantNumberRules,
+        tenantTickets,
+        dailyRegistryEntries,
+        serverNowMillis / 1_000L,
+        activeDateMillis,
+        timeZone.id,
+        globalOperationsPaused,
+        selectedCustomer?.id
+    ) {
+        if (activeDateKey == todayKey) {
+            todayCandidates
+        } else {
+            TicketReplicationEvaluator.buildAvailableDrawCandidatesForDate(
+                booth = booth,
+                tenantDraws = tenantDraws,
+                items = sourceTicket.items,
+                allTenantNumberRules = tenantNumberRules,
+                allTenantTickets = tenantTickets,
+                dailyRegistryEntries = dailyRegistryEntries,
+                serverNowMillis = serverNowMillis,
+                targetDateMillis = activeDateMillis,
+                globalOperationsPaused = globalOperationsPaused,
+                customer = selectedCustomer,
+                timeZone = timeZone
+            )
+        }
     }
 
-    // Automatically prune any draw that closed or became ineligible while the popup was open
-    LaunchedEffect(eligibleCandidates) {
-        val eligibleIds = eligibleCandidates.map { it.draw.id }.toSet()
-        val pruned = selectedDrawIds.intersect(eligibleIds)
-        if (pruned != selectedDrawIds) {
-            selectedDrawIds = pruned
+    val eligibleCandidates = remember(candidates) { candidates.filter { it.isEligible } }
+
+    // Pre-select the seller's currently selected active draw for today if eligible, else nearest eligible draw today
+    var selectedTargetsByKey by remember(sourceTicket.folioUuid, booth.id) {
+        val eligibleToday = todayCandidates.filter { it.isEligible }
+        val defaultCandidate = eligibleToday.firstOrNull { it.draw.id == currentSelectedDrawId }
+            ?: eligibleToday.firstOrNull()
+        mutableStateOf(
+            if (defaultCandidate != null) mapOf(defaultCandidate.selectionKey to defaultCandidate) else emptyMap()
+        )
+    }
+
+    // Keep selections on the currently viewed date fresh & prune any draw that closed/became ineligible
+    LaunchedEffect(candidates, activeDateKey) {
+        val freshEligibleByKey = candidates.filter { it.isEligible }.associateBy { it.selectionKey }
+        val updated = LinkedHashMap<String, ActiveDrawReplicationCandidate>()
+        selectedTargetsByKey.forEach { (key, existing) ->
+            if (existing.drawDateKey == activeDateKey) {
+                freshEligibleByKey[key]?.let { updated[key] = it }
+            } else {
+                updated[key] = existing
+            }
+        }
+        if (updated.keys != selectedTargetsByKey.keys || updated.values.toList() != selectedTargetsByKey.values.toList()) {
+            selectedTargetsByKey = updated
         }
     }
 
     var paymentMethod by remember(sourceTicket.folioUuid) { mutableStateOf(initialPaymentMethod) }
 
-    val selectedCandidates = remember(candidates, selectedDrawIds) {
-        candidates.filter { it.isEligible && it.draw.id in selectedDrawIds }
+    val selectedCandidates = remember(selectedTargetsByKey) {
+        selectedTargetsByKey.values.sortedWith(
+            compareBy<ActiveDrawReplicationCandidate> { it.drawDateKey }
+                .thenBy { it.cutoffTime }
+                .thenBy { it.draw.name }
+        )
     }
-    val chargeSummary = remember(sourceTicket, selectedCandidates, booth, serverNowMillis / 60_000L) {
+    val selectedCountToday = remember(selectedTargetsByKey, todayKey) {
+        selectedTargetsByKey.values.count { it.drawDateKey == todayKey }
+    }
+    val selectedCountTomorrow = remember(selectedTargetsByKey, tomorrowKey) {
+        selectedTargetsByKey.values.count { it.drawDateKey == tomorrowKey }
+    }
+    val selectedCountCustom = remember(selectedTargetsByKey, customDateMillis, timeZone.id) {
+        val cKey = customDateMillis?.let { DailyDrawRegistryBuilder.dayKeyOf(it, timeZone) }
+        if (cKey != null) selectedTargetsByKey.values.count { it.drawDateKey == cKey } else 0
+    }
+    val selectedOnActiveDateCount = remember(selectedTargetsByKey, activeDateKey) {
+        selectedTargetsByKey.values.count { it.drawDateKey == activeDateKey }
+    }
+
+    val chargeSummary = remember(sourceTicket, selectedCandidates, booth, serverNowMillis / 60_000L, timeZone.id) {
         TicketReplicationEvaluator.buildChargeSummary(
             sourceTicket = sourceTicket,
             selectedCandidates = selectedCandidates,
             booth = booth,
-            serverNowMillis = serverNowMillis
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone
         )
     }
 
@@ -663,7 +761,8 @@ fun ReplicatedTicketCheckoutPopup(
         SalesRegime.FREE_CAPPED -> InfoBlue
         SalesRegime.FREE_UNLIMITED -> RiskGreen
     }
-    val allEligibleSelected = eligibleCandidates.isNotEmpty() && selectedCandidates.size == eligibleCandidates.size
+    val allEligibleOnActiveDateSelected =
+        eligibleCandidates.isNotEmpty() && selectedOnActiveDateCount == eligibleCandidates.size
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -915,7 +1014,7 @@ fun ReplicatedTicketCheckoutPopup(
                         }
                     }
 
-                    // 3. Multi-Draw Selector for Active Draws of Today's Date
+                    // 3. Multi-Draw & Date Selector (Hoy, Mañana, or Custom Date -> 1 independent invoice per draw & date)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -923,12 +1022,12 @@ fun ReplicatedTicketCheckoutPopup(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = stringResource(R.string.pos_replicate_multi_draw_section),
+                                text = "Sorteos y Fechas Disponibles",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "Fecha actual: $todayDisplay (${candidates.size} disponibles, ${eligibleCandidates.size} aptos)",
+                                text = "Fecha vista: $activeDateDisplay (${candidates.size} disponibles, ${eligibleCandidates.size} aptos)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -936,13 +1035,19 @@ fun ReplicatedTicketCheckoutPopup(
                         if (eligibleCandidates.size > 1) {
                             FilledTonalButton(
                                 onClick = {
-                                    selectedDrawIds = if (allEligibleSelected) {
-                                        val singleId = eligibleCandidates.firstOrNull { it.draw.id == currentSelectedDrawId }?.draw?.id
-                                            ?: eligibleCandidates.first().draw.id
-                                        setOf(singleId)
+                                    val nextMap = LinkedHashMap(selectedTargetsByKey)
+                                    if (allEligibleOnActiveDateSelected) {
+                                        // Keep only 1 draw on this active date
+                                        eligibleCandidates.forEach { nextMap.remove(it.selectionKey) }
+                                        val keepOne = eligibleCandidates.firstOrNull { it.draw.id == currentSelectedDrawId }
+                                            ?: eligibleCandidates.first()
+                                        nextMap[keepOne.selectionKey] = keepOne
                                     } else {
-                                        eligibleCandidates.map { it.draw.id }.toSet()
+                                        eligibleCandidates.forEach { cand ->
+                                            nextMap[cand.selectionKey] = cand
+                                        }
                                     }
+                                    selectedTargetsByKey = nextMap
                                 },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                 modifier = Modifier
@@ -950,16 +1055,138 @@ fun ReplicatedTicketCheckoutPopup(
                                     .testTag("qr_replicate_select_all_draws_btn")
                             ) {
                                 Icon(
-                                    imageVector = if (allEligibleSelected) Icons.Default.Deselect else Icons.Default.DoneAll,
+                                    imageVector = if (allEligibleOnActiveDateSelected) Icons.Default.Deselect else Icons.Default.DoneAll,
                                     contentDescription = null,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(Modifier.width(4.dp))
                                 Text(
-                                    text = if (allEligibleSelected) "Solo 1" else "Todos (${eligibleCandidates.size})",
+                                    text = if (allEligibleOnActiveDateSelected) "Solo 1" else "Todos (${eligibleCandidates.size})",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold
                                 )
+                            }
+                        }
+                    }
+
+                    // Date Selector Row (Hoy / Mañana / Otra Fecha)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilterChip(
+                            selected = activeDateKey == todayKey,
+                            onClick = { activeDateMillis = todayStartMillis },
+                            label = {
+                                Text(
+                                    text = if (selectedCountToday > 0) "Hoy ($selectedCountToday)" else "Hoy",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("qr_replicate_date_today_chip")
+                        )
+                        FilterChip(
+                            selected = activeDateKey == tomorrowKey,
+                            onClick = { activeDateMillis = tomorrowStartMillis },
+                            label = {
+                                Text(
+                                    text = if (selectedCountTomorrow > 0) "Mañana ($selectedCountTomorrow)" else "Mañana",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("qr_replicate_date_tomorrow_chip")
+                        )
+                        val customLabel = remember(customDateMillis, selectedCountCustom, timeZone.id) {
+                            val d = customDateMillis?.let { DailyDrawRegistryBuilder.displayDateOf(it, timeZone).take(5) }
+                            when {
+                                d != null && selectedCountCustom > 0 -> "$d ($selectedCountCustom)"
+                                d != null -> d
+                                else -> "Fecha"
+                            }
+                        }
+                        val isCustomActive = customDateMillis != null &&
+                            activeDateKey != todayKey &&
+                            activeDateKey != tomorrowKey
+                        FilterChip(
+                            selected = isCustomActive,
+                            onClick = { showDatePicker = true },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.CalendarMonth,
+                                    contentDescription = "Seleccionar otra fecha",
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = customLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("qr_replicate_date_custom_chip")
+                        )
+                    }
+
+                    // Show active selections from other dates so seller never loses sight of multi-date choices
+                    val otherDateSelections = remember(selectedCandidates, activeDateKey) {
+                        selectedCandidates.filter { it.drawDateKey != activeDateKey }
+                    }
+                    if (otherDateSelections.isNotEmpty()) {
+                        Surface(
+                            color = ImperialTeal.copy(alpha = 0.08f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, ImperialTeal.copy(alpha = 0.35f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Seleccionados en otras fechas (${otherDateSelections.size}):",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = ImperialTeal
+                                )
+                                otherDateSelections.forEach { sel ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "• ${sel.draw.name} • ${sel.drawDateDisplay}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        TextButton(
+                                            onClick = {
+                                                selectedTargetsByKey = selectedTargetsByKey - sel.selectionKey
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                            modifier = Modifier.heightIn(min = 32.dp)
+                                        ) {
+                                            Text("Quitar", style = MaterialTheme.typography.labelSmall, color = RiskRed)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -978,7 +1205,7 @@ fun ReplicatedTicketCheckoutPopup(
                             ) {
                                 Icon(Icons.Default.TimerOff, contentDescription = null, tint = RiskRed)
                                 Text(
-                                    text = "No hay sorteos activos habilitados para este puesto en el día y fecha actual ($todayDisplay).",
+                                    text = "No hay sorteos disponibles habilitados para este puesto en la fecha $activeDateDisplay.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = DeepInkText
                                 )
@@ -988,7 +1215,7 @@ fun ReplicatedTicketCheckoutPopup(
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             candidates.forEach { candidate ->
                                 val drawColor = Color(candidate.draw.colorHex)
-                                val isChecked = candidate.isEligible && candidate.draw.id in selectedDrawIds
+                                val isChecked = candidate.isEligible && candidate.selectionKey in selectedTargetsByKey
                                 val countdownLabel = RestrictedNumberValidator.formatCountdownHms(candidate.remainingMillis)
 
                                 Surface(
@@ -1010,13 +1237,13 @@ fun ReplicatedTicketCheckoutPopup(
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(12.dp))
                                         .clickable(enabled = candidate.isEligible) {
-                                            selectedDrawIds = if (isChecked) {
-                                                selectedDrawIds - candidate.draw.id
+                                            selectedTargetsByKey = if (isChecked) {
+                                                selectedTargetsByKey - candidate.selectionKey
                                             } else {
-                                                selectedDrawIds + candidate.draw.id
+                                                selectedTargetsByKey + (candidate.selectionKey to candidate)
                                             }
                                         }
-                                        .testTag("qr_replicate_draw_option_${candidate.draw.id}")
+                                        .testTag("qr_replicate_draw_option_${candidate.draw.id}_${candidate.drawDateKey}")
                                 ) {
                                     Row(
                                         modifier = Modifier
@@ -1029,10 +1256,10 @@ fun ReplicatedTicketCheckoutPopup(
                                             checked = isChecked,
                                             enabled = candidate.isEligible,
                                             onCheckedChange = { checked ->
-                                                selectedDrawIds = if (checked) {
-                                                    selectedDrawIds + candidate.draw.id
+                                                selectedTargetsByKey = if (checked) {
+                                                    selectedTargetsByKey + (candidate.selectionKey to candidate)
                                                 } else {
-                                                    selectedDrawIds - candidate.draw.id
+                                                    selectedTargetsByKey - candidate.selectionKey
                                                 }
                                             }
                                         )
@@ -1065,11 +1292,17 @@ fun ReplicatedTicketCheckoutPopup(
                                                     )
                                                 }
                                                 Surface(
-                                                    color = if (candidate.isEligible) CountdownVibrantOrange else RiskRed,
+                                                    color = if (candidate.isEligible) {
+                                                        if (isViewingToday) CountdownVibrantOrange else ImperialTeal
+                                                    } else RiskRed,
                                                     shape = RoundedCornerShape(6.dp)
                                                 ) {
                                                     Text(
-                                                        text = "${candidate.cutoffTime} • $countdownLabel",
+                                                        text = if (isViewingToday) {
+                                                            "${candidate.cutoffTime} • $countdownLabel"
+                                                        } else {
+                                                            "${candidate.drawDateDisplay.take(5)} • ${candidate.cutoffTime}"
+                                                        },
                                                         style = MaterialTheme.typography.labelSmall.copy(
                                                             fontFamily = JetBrainsMonoFontFamily,
                                                             fontSize = 10.sp,
@@ -1081,7 +1314,7 @@ fun ReplicatedTicketCheckoutPopup(
                                                 }
                                             }
                                             Text(
-                                                text = "ID: ${candidate.dailyIdentifier} • Tope Local: ${formatMoney(candidate.localDrawPrizeCap)}",
+                                                text = "Fecha: ${candidate.drawDateDisplay} • ID: ${candidate.dailyIdentifier} • Tope Local: ${formatMoney(candidate.localDrawPrizeCap)}",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
@@ -1170,9 +1403,9 @@ fun ReplicatedTicketCheckoutPopup(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text("Sorteos Activos Seleccionados:", style = MaterialTheme.typography.bodySmall, color = DeepInkText)
+                                Text("Sorteos y Fechas Seleccionados:", style = MaterialTheme.typography.bodySmall, color = DeepInkText)
                                 Text(
-                                    "${chargeSummary.totalDrawsCount}",
+                                    "${chargeSummary.totalDrawsCount} factura(s)",
                                     style = MaterialTheme.typography.bodySmall.copy(
                                         fontFamily = JetBrainsMonoFontFamily,
                                         fontWeight = FontWeight.Bold
@@ -1190,7 +1423,7 @@ fun ReplicatedTicketCheckoutPopup(
                                             horizontalArrangement = Arrangement.SpaceBetween
                                         ) {
                                             Text(
-                                                text = "• ${sel.draw.name} (${sel.cutoffTime})",
+                                                text = "• ${sel.draw.name} • ${sel.drawDateDisplay} (${sel.cutoffTime})",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = DeepInkText,
                                                 modifier = Modifier.weight(1f),
@@ -1206,6 +1439,33 @@ fun ReplicatedTicketCheckoutPopup(
                                                 color = DeepInkText
                                             )
                                         }
+                                    }
+                                }
+                            }
+
+                            if (chargeSummary.totalDrawsCount > 1) {
+                                Surface(
+                                    color = ImperialTeal.copy(alpha = 0.12f),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Print,
+                                            contentDescription = null,
+                                            tint = ImperialTeal,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = "Al cobrar se imprimirán ${chargeSummary.totalDrawsCount} facturas independientes (1 por cada sorteo y fecha seleccionado).",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = DeepInkText
+                                        )
                                     }
                                 }
                             }
@@ -1226,7 +1486,7 @@ fun ReplicatedTicketCheckoutPopup(
                                     )
                                     Text(
                                         text = if (chargeSummary.totalDrawsCount > 1) {
-                                            "${chargeSummary.totalDrawsCount} boletos × ${formatMoney(chargeSummary.unitTicketTotal)}"
+                                            "${chargeSummary.totalDrawsCount} facturas independientes × ${formatMoney(chargeSummary.unitTicketTotal)}"
                                         } else {
                                             "Moneda oficial Córdobas (C$)"
                                         },
@@ -1313,7 +1573,7 @@ fun ReplicatedTicketCheckoutPopup(
                         enabled = canEmit,
                         onClick = {
                             onConfirmMultiDrawSale(
-                                selectedCandidates.map { it.draw },
+                                selectedCandidates.map { it.toTarget(serverNowMillis) },
                                 paymentMethod
                             )
                         },
@@ -1335,7 +1595,7 @@ fun ReplicatedTicketCheckoutPopup(
                             text = when {
                                 !isInternetConnected -> "Venta Bloqueada (Sin Internet)"
                                 selectedCandidates.size > 1 ->
-                                    "Cobrar y Emitir ${selectedCandidates.size} Boletos (${formatMoney(chargeSummary.grandTotalToCharge)})"
+                                    "Cobrar e Imprimir ${selectedCandidates.size} Facturas (${formatMoney(chargeSummary.grandTotalToCharge)})"
                                 else ->
                                     "Cobrar y Emitir (${formatMoney(chargeSummary.grandTotalToCharge)})"
                             },
@@ -1347,7 +1607,8 @@ fun ReplicatedTicketCheckoutPopup(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        val loadTarget = selectedCandidates.firstOrNull() ?: eligibleCandidates.firstOrNull()
+                        val loadTarget = selectedCandidates.firstOrNull { it.drawDateKey == todayKey }
+                            ?: eligibleCandidates.firstOrNull { it.drawDateKey == todayKey }
                         FilledTonalButton(
                             enabled = loadTarget != null,
                             onClick = {
@@ -1377,22 +1638,75 @@ fun ReplicatedTicketCheckoutPopup(
             }
         }
     }
+
+    if (showDatePicker) {
+        val todayUtcMillis = remember(todayStartMillis) {
+            SellerFinishedDrawsEngine.localMillisToUtcPickerMillis(todayStartMillis)
+        }
+        val datePickerState = rememberDatePickerState(
+            initialSelectedDateMillis = SellerFinishedDrawsEngine.localMillisToUtcPickerMillis(
+                customDateMillis ?: tomorrowStartMillis
+            ),
+            selectableDates = object : SelectableDates {
+                override fun isSelectableDate(utcTimeMillis: Long): Boolean {
+                    return utcTimeMillis >= todayUtcMillis
+                }
+            }
+        )
+        DatePickerDialog(
+            onDismissRequest = { showDatePicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        datePickerState.selectedDateMillis?.let { utcMs ->
+                            val pickedLocal = SellerFinishedDrawsEngine.utcPickerMillisToLocalDayStart(utcMs)
+                            val pickedKey = DailyDrawRegistryBuilder.dayKeyOf(pickedLocal, timeZone)
+                            if (pickedKey >= todayKey) {
+                                if (pickedKey != todayKey && pickedKey != tomorrowKey) {
+                                    customDateMillis = pickedLocal
+                                }
+                                activeDateMillis = pickedLocal
+                            }
+                        }
+                        showDatePicker = false
+                    },
+                    modifier = Modifier.testTag("qr_replicate_date_picker_ok")
+                ) {
+                    Text("Aceptar")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDatePicker = false }) {
+                    Text("Cancelar")
+                }
+            }
+        ) {
+            DatePicker(
+                state = datePickerState,
+                title = {
+                    Text(
+                        "Seleccionar Fecha de Sorteo",
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            )
+        }
+    }
 }
 
 /**
  * Multi-draw confirmation receipt modal displayed after successfully replicating and selling
- * a ticket across 2 or more active draws of today's date.
+ * independent invoices across 1 or more selected (draw, date) combinations.
+ * Strictly read-only: physical print buttons are intentionally omitted so the seller cannot
+ * print more than one valid original ticket from this confirmation popup.
  */
 @Composable
 fun MultiDrawSaleReceiptDialog(
     result: MultiDrawSaleReceiptResult,
     prefs: SystemPreferences,
-    onReprintFolio: (String) -> Unit,
-    onPrintPhysicalTicket: ((com.example.data.repository.TicketReceiptResult) -> Unit)? = null,
+    liveTickets: List<TicketSaleEntity> = emptyList(),
     onDismiss: () -> Unit
 ) {
-    val context = LocalContext.current
-
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -1418,7 +1732,11 @@ fun MultiDrawSaleReceiptDialog(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Venta Multi-Sorteo Emitida (${result.receipts.size} Boletos)",
+                                text = if (result.receipts.size == 1) {
+                                    "Detalle de Venta Emitida (1 Boleto)"
+                                } else {
+                                    "Venta Multi-Sorteo Emitida (${result.receipts.size} Boletos)"
+                                },
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = Color.White
@@ -1429,8 +1747,13 @@ fun MultiDrawSaleReceiptDialog(
                                 color = Color.White.copy(alpha = 0.92f)
                             )
                         }
-                        IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
-                            Icon(Icons.Default.Close, contentDescription = "Cerrar resumen", tint = Color.White)
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("multi_draw_receipt_close_btn")
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Cerrar detalle de venta", tint = Color.White)
                         }
                     }
                 }
@@ -1471,7 +1794,12 @@ fun MultiDrawSaleReceiptDialog(
                         }
                     }
 
-                    result.receipts.forEach { receipt ->
+                    result.receipts.forEachIndexed { idx, receipt ->
+                        val liveFolioRow = liveTickets.firstOrNull { it.ticketFolioUuid == receipt.folioUuid }
+                        val isOriginalPrintedNow = liveFolioRow?.originalPrinted ?: false
+                        val livePrintErr = liveFolioRow?.lastPrintError.orEmpty()
+                        val displayDrawDate = receipt.drawDateDisplay.ifBlank { result.dateDisplay }
+
                         OutlinedCard(
                             border = BorderStroke(1.dp, ImperialTeal.copy(alpha = 0.4f)),
                             modifier = Modifier.fillMaxWidth()
@@ -1488,13 +1816,13 @@ fun MultiDrawSaleReceiptDialog(
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = receipt.drawName,
+                                            text = "Factura ${idx + 1}/${result.receipts.size} • ${receipt.drawName}",
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.Bold,
                                             color = ImperialTeal
                                         )
                                         Text(
-                                            text = "Folio ${receipt.folioUuid.take(8).uppercase()} • ${receipt.boothName}",
+                                            text = "Fecha: $displayDrawDate • #Fac ${receipt.folioUuid.take(8).uppercase()} • ${receipt.boothName}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -1507,6 +1835,35 @@ fun MultiDrawSaleReceiptDialog(
                                         ),
                                         color = RiskGreen
                                     )
+                                }
+
+                                Surface(
+                                    color = if (isOriginalPrintedNow) RiskGreenContainer else RiskAmberContainer,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isOriginalPrintedNow) Icons.Default.CheckCircle else Icons.Default.PrintDisabled,
+                                            contentDescription = null,
+                                            tint = if (isOriginalPrintedNow) RiskGreen else DeepInkText,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Text(
+                                            text = if (isOriginalPrintedNow) {
+                                                "Factura original impresa (${prefs.printerConfig.displayName})."
+                                            } else {
+                                                "Original pendiente${if (livePrintErr.isNotBlank()) ": $livePrintErr" else ""} • Guardada en 'No Impresas'."
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = DeepInkText
+                                        )
+                                    }
                                 }
 
                                 QrCodeVerificationBox(
@@ -1524,61 +1881,6 @@ fun MultiDrawSaleReceiptDialog(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    FilledTonalButton(
-                                        onClick = {
-                                            if (onPrintPhysicalTicket != null) {
-                                                onPrintPhysicalTicket(receipt)
-                                            } else {
-                                                ReceiptImageHelper.printPhysicalTicket(context, receipt, prefs)
-                                                    .onFailure { err ->
-                                                        android.widget.Toast.makeText(
-                                                            context,
-                                                            err.message ?: "No se pudo iniciar la impresión física.",
-                                                            android.widget.Toast.LENGTH_SHORT
-                                                        ).show()
-                                                    }
-                                            }
-                                        },
-                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                                    ) {
-                                        Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(stringResource(R.string.ticket_print_physical_action), maxLines = 1)
-                                    }
-                                    Button(
-                                        onClick = {
-                                            ReceiptImageHelper.shareReceiptAsPngScreenshot(context, receipt, prefs)
-                                                .onFailure {
-                                                    val shareText = "Boleto ${prefs.customBrandName} • ${receipt.drawName} • Folio ${receipt.folioUuid.take(8)} • QR ${receipt.qrVerificationCode}"
-                                                    context.startActivity(
-                                                        Intent.createChooser(
-                                                            Intent(Intent.ACTION_SEND).apply {
-                                                                type = "text/plain"
-                                                                putExtra(Intent.EXTRA_TEXT, shareText)
-                                                            },
-                                                            "Compartir Comprobante"
-                                                        )
-                                                    )
-                                                }
-                                        },
-                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                                    ) {
-                                        Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("WhatsApp PNG", maxLines = 1)
-                                    }
-                                }
-                                OutlinedButton(
-                                    onClick = { onReprintFolio(receipt.folioUuid) },
-                                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)
-                                ) {
-                                    Text("Reimprimir (Estado Único)")
-                                }
                             }
                         }
                     }
@@ -1594,9 +1896,11 @@ fun MultiDrawSaleReceiptDialog(
                     Button(
                         onClick = onDismiss,
                         colors = ButtonDefaults.buttonColors(containerColor = MidnightNavy),
-                        modifier = Modifier.heightIn(min = 48.dp)
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("multi_draw_receipt_done_btn")
                     ) {
-                        Text("Listo")
+                        Text("Listo", fontWeight = FontWeight.Bold)
                     }
                 }
             }

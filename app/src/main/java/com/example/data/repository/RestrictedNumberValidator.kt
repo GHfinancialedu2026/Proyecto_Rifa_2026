@@ -1,8 +1,13 @@
 package com.example.data.repository
 
+import com.example.data.local.BoothEntity
+import com.example.data.local.CustomerEntity
 import com.example.data.local.DrawEntity
 import com.example.data.local.NumberRuleEntity
+import com.example.data.local.SalesRegime
+import com.example.data.local.TicketSaleEntity
 import java.util.Calendar
+import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.abs
 
@@ -11,6 +16,27 @@ data class RestrictedValidationResult(
     val message: String,
     val appliedRuleLabel: String = ""
 )
+
+data class CartEntryRejection(
+    val number: String,
+    val amount: Double,
+    val reason: String
+)
+
+data class CartEntryBatchValidationResult(
+    val updatedCart: List<CartLineItem>,
+    val addedItems: List<CartLineItem>,
+    val rejectedItems: List<CartEntryRejection>
+) {
+    val hasRejections: Boolean get() = rejectedItems.isNotEmpty()
+
+    val rejectionSummaryMessage: String?
+        get() = when {
+            rejectedItems.isEmpty() -> null
+            rejectedItems.size == 1 -> rejectedItems.first().reason
+            else -> rejectedItems.joinToString("\n") { "• Nº ${it.number}: ${it.reason}" }
+        }
+}
 
 enum class DrawLiveStatus(val labelEs: String) {
     ACTIVE("Activo • Ventas Abiertas"),
@@ -173,6 +199,247 @@ object RestrictedNumberValidator {
         } else {
             true to null
         }
+    }
+
+    /**
+     * Pre-Invoice Entry Validator (runs BEFORE adding a number + amount to the POS cart):
+     * Mirrors every validation enforced at checkout (`executeTicketSale`) so no invalid number
+     * ever enters the invoice and the seller immediately receives the exact rejection reason:
+     * 1. Draw/Booth availability & server cutoff time.
+     * 2. Restricted Number Directives (Permitted-First + Rules 0–5 + Per-Buyer Restricted Limit).
+     * 3. Single-ticket per-number limit (`booth.salesLimit`) & manual custom cap (`customCap`).
+     * 4. Booth local per-draw prize cap (`booth.localSalesCapForDraw(draw.id)`).
+     * 5. System-wide maximum shift risk/loss cap (`draw.maxTotalRiskCap`).
+     */
+    fun validateCandidateEntryForCart(
+        currentCart: List<CartLineItem>,
+        candidate: CartLineItem,
+        draw: DrawEntity?,
+        booth: BoothEntity?,
+        rulesMap: Map<String, NumberRuleEntity>,
+        existingDrawShiftTickets: List<TicketSaleEntity>,
+        selectedCustomer: CustomerEntity? = null,
+        globalOperationsPaused: Boolean = false,
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): RestrictedValidationResult {
+        val cleanNum = candidate.number.filter(Char::isDigit).padStart(2, '0').takeLast(2)
+        val amount = candidate.amount
+        if (cleanNum.length != 2 || cleanNum.toIntOrNull() !in 0..99 || amount <= 0.0) {
+            return RestrictedValidationResult(
+                isValid = false,
+                message = "Ingrese un número válido (00-99) y un monto mayor a C$ 0.00."
+            )
+        }
+        if (globalOperationsPaused) {
+            return RestrictedValidationResult(
+                isValid = false,
+                message = "No se puede agregar Nº $cleanNum: operaciones globales pausadas por el Dueño."
+            )
+        }
+        if (booth == null) {
+            return RestrictedValidationResult(
+                isValid = false,
+                message = "No se puede agregar Nº $cleanNum: no tienes un puesto asignado."
+            )
+        }
+        if (booth.isSuspended) {
+            return RestrictedValidationResult(
+                isValid = false,
+                message = "No se puede agregar Nº $cleanNum: el puesto '${booth.name}' se encuentra suspendido."
+            )
+        }
+        if (draw == null) {
+            return RestrictedValidationResult(
+                isValid = false,
+                message = "No se puede agregar Nº $cleanNum: seleccione un sorteo activo."
+            )
+        }
+        if (draw.isClosed) {
+            return RestrictedValidationResult(
+                isValid = false,
+                message = "No se puede agregar Nº $cleanNum: el sorteo '${draw.name}' ya cerró."
+            )
+        }
+        if (draw.isAutoBlocked) {
+            return RestrictedValidationResult(
+                isValid = false,
+                message = "No se puede agregar Nº $cleanNum: el sorteo '${draw.name}' está bloqueado automáticamente por límite máximo de riesgo."
+            )
+        }
+        if (!isDrawSellingOpen(draw, serverNowMillis, timeZone)) {
+            return RestrictedValidationResult(
+                isValid = false,
+                message = "No se puede agregar Nº $cleanNum: el sorteo '${draw.name}' (cierre ${draw.cutoffTime}) superó la hora límite permitida."
+            )
+        }
+        if (booth.permittedDrawIds.isNotEmpty() && draw.id !in booth.permittedDrawIds) {
+            return RestrictedValidationResult(
+                isValid = false,
+                message = "No se puede agregar Nº $cleanNum: el puesto '${booth.name}' no está autorizado para vender en '${draw.name}'."
+            )
+        }
+
+        val normalizedCandidate = CartLineItem(number = cleanNum, amount = amount)
+        val candidateCart = currentCart + normalizedCandidate
+        val regime = booth.salesRegimeEnum
+        val isCandidateRestricted = rulesMap[cleanNum]?.isRestricted == true
+
+        // 1. Restricted Number Directives (Permitted-First + Exact Rules 0–5 + Per-Buyer Limit)
+        if (regime == SalesRegime.CONDITIONAL) {
+            val (orderOk, orderErr) = canAddNumberNext(currentCart, cleanNum, rulesMap)
+            if (!orderOk) {
+                return RestrictedValidationResult(
+                    isValid = false,
+                    message = orderErr ?: "Bloqueo P0: El Nº $cleanNum está restringido. Ingrese primero números permitidos."
+                )
+            }
+
+            val hasRestrictedInCandidateCart = isCandidateRestricted ||
+                currentCart.any { rulesMap[it.number]?.isRestricted == true }
+            if (hasRestrictedInCandidateCart) {
+                val ruleResult = validateCart(candidateCart, rulesMap)
+                if (!ruleResult.isValid) {
+                    return RestrictedValidationResult(
+                        isValid = false,
+                        message = "Nº $cleanNum no agregado: ${ruleResult.message}"
+                    )
+                }
+            }
+
+            if (selectedCustomer != null && isCandidateRestricted) {
+                val buyerPrevRestricted = existingDrawShiftTickets
+                    .filter { !it.isVoided && it.customerId == selectedCustomer.id && rulesMap[it.number]?.isRestricted == true }
+                    .sumOf { it.amount }
+                val currentCartRestricted = currentCart
+                    .filter { rulesMap[it.number]?.isRestricted == true }
+                    .sumOf { it.amount }
+                val projectedBuyerRestricted = buyerPrevRestricted + currentCartRestricted + amount
+                if (projectedBuyerRestricted > draw.maxRestrictedPerBuyer + 0.0001) {
+                    val available = (draw.maxRestrictedPerBuyer - (buyerPrevRestricted + currentCartRestricted)).coerceAtLeast(0.0)
+                    return RestrictedValidationResult(
+                        isValid = false,
+                        message = "Nº $cleanNum no agregado: supera el límite por comprador (${selectedCustomer.uniqueCode}) en números restringidos (C$ ${"%.2f".format(Locale.US, projectedBuyerRestricted)} / máx. C$ ${"%.2f".format(Locale.US, draw.maxRestrictedPerBuyer)}; disponible C$ ${"%.2f".format(Locale.US, available)})."
+                    )
+                }
+            }
+        }
+
+        val safeMult = draw.payoutMultiplier.coerceAtLeast(1.0)
+        val alreadyInCartForNum = currentCart.filter { it.number == cleanNum }.sumOf { it.amount }
+        val projectedInTicket = alreadyInCartForNum + amount
+        val existingTenantSoldForNum = existingDrawShiftTickets
+            .filter { !it.isVoided && it.number == cleanNum }
+            .sumOf { it.amount }
+        val projectedTenantSoldForNum = existingTenantSoldForNum + projectedInTicket
+
+        // 2. Single-Ticket Limit, Manual Custom Cap & Booth Local Shift Cap
+        if (regime != SalesRegime.FREE_UNLIMITED) {
+            if (projectedInTicket > booth.salesLimit + 0.0001) {
+                val availableTicket = (booth.salesLimit - alreadyInCartForNum).coerceAtLeast(0.0)
+                return RestrictedValidationResult(
+                    isValid = false,
+                    message = "Nº $cleanNum no agregado: excede el límite por número en un solo boleto en '${booth.name}' (C$ ${"%.2f".format(Locale.US, projectedInTicket)} / máx. C$ ${"%.2f".format(Locale.US, booth.salesLimit)}; disponible C$ ${"%.2f".format(Locale.US, availableTicket)})."
+                )
+            }
+
+            val customCap = rulesMap[cleanNum]?.customCap
+            if (customCap != null && customCap > 0.0 && projectedTenantSoldForNum > customCap + 0.0001) {
+                val availableCustom = (customCap - (existingTenantSoldForNum + alreadyInCartForNum)).coerceAtLeast(0.0)
+                return RestrictedValidationResult(
+                    isValid = false,
+                    message = "Nº $cleanNum no agregado: excede el tope manual del turno (acumulado C$ ${"%.2f".format(Locale.US, projectedTenantSoldForNum)} / máx. C$ ${"%.2f".format(Locale.US, customCap)}; disponible C$ ${"%.2f".format(Locale.US, availableCustom)})."
+                )
+            }
+
+            val localDrawPrizeCap = booth.localSalesCapForDraw(draw.id)
+            val existingBoothSoldForNum = existingDrawShiftTickets
+                .filter { !it.isVoided && it.boothId == booth.id && it.number == cleanNum }
+                .sumOf { it.amount }
+            val projectedBoothSoldForNum = existingBoothSoldForNum + projectedInTicket
+            val projectedBoothEqPrize = projectedBoothSoldForNum * safeMult
+            if (projectedBoothEqPrize > localDrawPrizeCap + 0.0001) {
+                val maxLocalSale = localDrawPrizeCap / safeMult
+                val availableLocalSale = (maxLocalSale - (existingBoothSoldForNum + alreadyInCartForNum)).coerceAtLeast(0.0)
+                return RestrictedValidationResult(
+                    isValid = false,
+                    message = "Nº $cleanNum no agregado: excede el tope máximo local del puesto '${booth.name}' en '${draw.name}' (premio C$ ${"%.2f".format(Locale.US, projectedBoothEqPrize)} / tope C$ ${"%.2f".format(Locale.US, localDrawPrizeCap)}; disponible para este número: C$ ${"%.2f".format(Locale.US, availableLocalSale)})."
+                )
+            }
+        }
+
+        // 3. System-Wide Maximum Shift Risk/Loss Cap (applies to ALL booth regimes)
+        val projectedShiftEqPrize = projectedTenantSoldForNum * safeMult
+        if (projectedShiftEqPrize > draw.maxTotalRiskCap + 0.0001) {
+            val maxShiftSale = draw.maxTotalRiskCap / safeMult
+            val availableShiftSale = (maxShiftSale - (existingTenantSoldForNum + alreadyInCartForNum)).coerceAtLeast(0.0)
+            return RestrictedValidationResult(
+                isValid = false,
+                message = "Nº $cleanNum no agregado: excede el tope máximo del turno en '${draw.name}' (premio acumulado C$ ${"%.2f".format(Locale.US, projectedShiftEqPrize)} / tope C$ ${"%.2f".format(Locale.US, draw.maxTotalRiskCap)}; disponible para este número: C$ ${"%.2f".format(Locale.US, availableShiftSale)})."
+            )
+        }
+
+        return RestrictedValidationResult(
+            isValid = true,
+            message = "Nº $cleanNum válido para agregar a la factura."
+        )
+    }
+
+    /**
+     * Sequentially validates and filters a batch of candidate entries (single, comma list, range, voice, or QR),
+     * adding ONLY entries that pass all shift caps and restricted number directives and reporting exact reasons
+     * for every rejected number.
+     */
+    fun filterAndValidateEntriesForCart(
+        currentCart: List<CartLineItem>,
+        candidates: List<CartLineItem>,
+        draw: DrawEntity?,
+        booth: BoothEntity?,
+        rulesMap: Map<String, NumberRuleEntity>,
+        existingDrawShiftTickets: List<TicketSaleEntity>,
+        selectedCustomer: CustomerEntity? = null,
+        globalOperationsPaused: Boolean = false,
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): CartEntryBatchValidationResult {
+        var workingCart = currentCart
+        val added = mutableListOf<CartLineItem>()
+        val rejected = mutableListOf<CartEntryRejection>()
+
+        for (candidate in candidates) {
+            val cleanNum = candidate.number.filter(Char::isDigit).padStart(2, '0').takeLast(2)
+            val check = validateCandidateEntryForCart(
+                currentCart = workingCart,
+                candidate = candidate.copy(number = cleanNum),
+                draw = draw,
+                booth = booth,
+                rulesMap = rulesMap,
+                existingDrawShiftTickets = existingDrawShiftTickets,
+                selectedCustomer = selectedCustomer,
+                globalOperationsPaused = globalOperationsPaused,
+                serverNowMillis = serverNowMillis,
+                timeZone = timeZone
+            )
+            if (check.isValid) {
+                val acceptedItem = CartLineItem(number = cleanNum, amount = candidate.amount)
+                workingCart = workingCart + acceptedItem
+                added.add(acceptedItem)
+            } else {
+                rejected.add(
+                    CartEntryRejection(
+                        number = cleanNum,
+                        amount = candidate.amount,
+                        reason = check.message
+                    )
+                )
+            }
+        }
+
+        return CartEntryBatchValidationResult(
+            updatedCart = workingCart,
+            addedItems = added,
+            rejectedItems = rejected
+        )
     }
 
     /**

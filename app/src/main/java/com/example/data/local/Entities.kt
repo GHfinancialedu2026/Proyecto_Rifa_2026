@@ -73,7 +73,14 @@ enum class PrizePayoutStatus(val labelEs: String) {
     NONE("Sin Definir"),
     NO_WINNER("Sin Premio"),
     PENDING_PAYOUT("Pendiente de Pago"),
-    PAID("Pagado")
+    PAID("Pagado");
+
+    /**
+     * Regla General:
+     * Solo se puede cambiar el estado de un número ganador si su estado actual es
+     * [PENDING_PAYOUT] ("Pendiente de Pago").
+     */
+    fun canChangeWinningNumberStatus(): Boolean = this == PENDING_PAYOUT
 }
 
 enum class BoothReceiptIcon(val labelEs: String, val badgeSymbol: String) {
@@ -314,6 +321,10 @@ data class TicketSaleEntity(
     val prizePayoutStatusEnum: PrizePayoutStatus
         get() = PrizePayoutStatus.entries.firstOrNull { it.name == prizePayoutStatus }
             ?: if (isPrizePaid) PrizePayoutStatus.PAID else PrizePayoutStatus.NONE
+
+    /** Regla General: solo se puede cambiar el estado si el número ganador está en Pendiente de Pago. */
+    val canChangeWinningPayoutStatus: Boolean
+        get() = !isVoided && !isPrizePaid && prizePayoutStatusEnum.canChangeWinningNumberStatus()
 }
 
 @Entity(tableName = "cash_handovers")
@@ -744,6 +755,10 @@ data class WinningNumberSaleEntity(
 ) {
     val payoutStatusEnum: PrizePayoutStatus
         get() = PrizePayoutStatus.entries.firstOrNull { it.name == payoutStatus } ?: PrizePayoutStatus.PENDING_PAYOUT
+
+    /** Regla General: solo se puede cambiar el estado si el número ganador está en Pendiente de Pago. */
+    val canChangePayoutStatus: Boolean
+        get() = payoutStatusEnum.canChangeWinningNumberStatus()
 }
 
 /**

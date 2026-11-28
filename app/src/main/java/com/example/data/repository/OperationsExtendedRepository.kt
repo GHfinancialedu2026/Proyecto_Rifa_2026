@@ -74,6 +74,13 @@ class OperationsExtendedRepository(
         if (tickets.isEmpty()) return Result.failure(IllegalArgumentException("Boleto no encontrado."))
         val first = tickets.first()
         if (first.isVoided) return Result.failure(IllegalStateException("Este boleto ya fue eliminado/anulado."))
+        if (tickets.any { it.isPrizePaid || it.prizePayoutStatusEnum == PrizePayoutStatus.PAID }) {
+            return Result.failure(
+                IllegalStateException(
+                    "Regla general: Solo se puede cambiar el estado de un número ganador si se encuentra en 'Pendiente de Pago'. Este boleto contiene un premio ya pagado y no puede modificarse."
+                )
+            )
+        }
 
         val draw = dao.getDrawById(first.drawId)
         val ticketDateKey = SellerTicketsSearchEngine.dayKeyOf(first.createdAt, timeZone)
@@ -208,7 +215,9 @@ class OperationsExtendedRepository(
                 royaltyCode = first.royaltyCode,
                 isLoyaltyFreeTicket = first.isLoyaltyFreeTicket,
                 reprintCount = newReprintCount,
-                timestamp = first.createdAt
+                timestamp = first.createdAt,
+                drawDateKey = DailyDrawRegistryBuilder.dayKeyOf(first.createdAt),
+                drawDateDisplay = DailyDrawRegistryBuilder.displayDateOf(first.createdAt)
             )
         )
     }
@@ -254,7 +263,9 @@ class OperationsExtendedRepository(
                 royaltyCode = first.royaltyCode,
                 isLoyaltyFreeTicket = first.isLoyaltyFreeTicket,
                 reprintCount = 0,
-                timestamp = first.createdAt
+                timestamp = first.createdAt,
+                drawDateKey = DailyDrawRegistryBuilder.dayKeyOf(first.createdAt),
+                drawDateDisplay = DailyDrawRegistryBuilder.displayDateOf(first.createdAt)
             )
         )
     }
@@ -507,31 +518,32 @@ class OperationsExtendedRepository(
         val prizeAmount = winningLines.sumOf { line ->
             if (line.prizeAmount > 0.0) line.prizeAmount else line.amount * safeMult
         }
-        val alreadyPaid = activeLines.any { it.isPrizePaid || it.prizePayoutStatusEnum == PrizePayoutStatus.PAID }
-        if (alreadyPaid) {
-            return Result.success(
-                PrizeValidationResult(
-                    isWinner = true,
-                    alreadyPaid = true,
-                    prizeAmount = prizeAmount,
-                    drawName = draw.name,
-                    winningNumber = winNum,
-                    folioUuid = first.ticketFolioUuid,
-                    message = "PREMIO YA PAGADO: Este boleto ganador (C$ ${"%.2f".format(prizeAmount)}) ya fue liquidado anteriormente."
-                )
-            )
-        }
+        val alreadyPaid = winningLines.any { it.isPrizePaid || it.prizePayoutStatusEnum == PrizePayoutStatus.PAID }
 
         if (markAsPaid) {
+            val existingWinningSales = dao.getWinningNumberSalesByDrawAndDate(first.drawId, ticketDayKey)
+            val statusGuard = InternalWinningPayoutSyncEngine.validateWinningLinesStatusChange(
+                winningLines = winningLines,
+                existingWinningSales = existingWinningSales
+            )
+            if (statusGuard.isFailure) {
+                val reason = statusGuard.exceptionOrNull()?.message
+                    ?: "Regla general: Solo se puede cambiar el estado de un número ganador si su estado actual es 'Pendiente de Pago'."
+                baseRepo.recordAudit(
+                    actor = actor,
+                    tenantId = first.tenantId,
+                    action = "WINNING_STATUS_CHANGE_BLOCKED_NOT_PENDING",
+                    entityType = "TICKET",
+                    entityId = first.ticketFolioUuid,
+                    plainDetails = "Cambio de estado bloqueado para boleto ${SellerTicketsSearchEngine.formatShortTicketId(first.ticketFolioUuid)} (Nº $winNum): $reason"
+                )
+                return Result.failure(IllegalStateException(reason))
+            }
+
             val paidNow = serverNowMillis
             val cleanNote = payoutNote.trim()
-            val updatedTicketLines = activeLines.map { line ->
-                val isWinningLine = line.number.trim().padStart(2, '0') == winNum
-                val linePrize = if (isWinningLine) {
-                    if (line.prizeAmount > 0.0) line.prizeAmount else line.amount * safeMult
-                } else {
-                    0.0
-                }
+            val updatedTicketLines = winningLines.map { line ->
+                val linePrize = if (line.prizeAmount > 0.0) line.prizeAmount else line.amount * safeMult
                 line.copy(
                     isPrizePaid = true,
                     prizePaidAt = paidNow,
@@ -547,8 +559,7 @@ class OperationsExtendedRepository(
             }
             dao.updateTickets(updatedTicketLines)
 
-            // Sync winning_number_sales records (update existing OR upsert if absent)
-            val existingWinningSales = dao.getWinningNumberSalesByDrawAndDate(first.drawId, ticketDayKey)
+            // Sync winning_number_sales records (update existing PENDING_PAYOUT OR upsert if absent)
             val existingByTicketId = existingWinningSales.associateBy { it.ticketSaleId }
             val booth = allBooths.firstOrNull { it.id == first.boothId }
             val sellerUser = allUsers.firstOrNull { it.id == first.sellerId }
@@ -649,6 +660,21 @@ class OperationsExtendedRepository(
             )
         }
 
+        if (alreadyPaid) {
+            return Result.success(
+                PrizeValidationResult(
+                    isWinner = true,
+                    alreadyPaid = true,
+                    prizeAmount = prizeAmount,
+                    drawName = draw.name,
+                    winningNumber = winNum,
+                    folioUuid = first.ticketFolioUuid,
+                    message = "PREMIO YA PAGADO: Este boleto ganador (C$ ${"%.2f".format(prizeAmount)}) ya fue liquidado. Regla general: no se puede cambiar su estado porque ya no está en 'Pendiente de Pago'."
+                )
+            )
+        }
+
+        val allPending = winningLines.all { it.canChangeWinningPayoutStatus }
         return Result.success(
             PrizeValidationResult(
                 isWinner = true,
@@ -657,7 +683,12 @@ class OperationsExtendedRepository(
                 drawName = draw.name,
                 winningNumber = winNum,
                 folioUuid = first.ticketFolioUuid,
-                message = "BOLETO GANADOR VERIFICADO (PENDIENTE DE PAGO): Premio C$ ${"%.2f".format(prizeAmount)} por Nº $winNum."
+                message = if (allPending) {
+                    "BOLETO GANADOR VERIFICADO (PENDIENTE DE PAGO): Premio C$ ${"%.2f".format(prizeAmount)} por Nº $winNum."
+                } else {
+                    val statusLabel = winningLines.first().prizePayoutStatusEnum.labelEs
+                    "BOLETO GANADOR VERIFICADO (ESTADO: $statusLabel): Premio C$ ${"%.2f".format(prizeAmount)} por Nº $winNum. Solo puede cambiar de estado si está en 'Pendiente de Pago'."
+                }
             )
         )
     }

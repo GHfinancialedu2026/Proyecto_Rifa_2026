@@ -215,4 +215,160 @@ class InternalWinningPayoutSyncEngineTest {
         assertEquals(1, s2Summary.internalBoothsWithWinnerCount) // b3
         assertEquals(3, s2Summary.totalInternalBoothsCount) // b1, b2, b3
     }
+
+    @Test
+    fun generalRule_winningNumberStatusCanOnlyChangeWhenStatusIsPendingPayout() {
+        val now = epochUtc(2026, Calendar.NOVEMBER, 27, 12)
+        val baseLine = sampleTicket("t_win", "folio_win", "draw_am", "b1", "s1", "42", 10.0, now)
+
+        val pendingLine = baseLine.copy(
+            declaredWinningNumber = "42",
+            prizeAmount = 800.0,
+            prizePayoutStatus = PrizePayoutStatus.PENDING_PAYOUT.name,
+            isPrizePaid = false
+        )
+        val paidLine = pendingLine.copy(
+            prizePayoutStatus = PrizePayoutStatus.PAID.name,
+            isPrizePaid = true,
+            prizePaidAt = now + 60_000L
+        )
+        val noWinnerLine = baseLine.copy(prizePayoutStatus = PrizePayoutStatus.NO_WINNER.name)
+        val noneLine = baseLine.copy(prizePayoutStatus = PrizePayoutStatus.NONE.name)
+        val voidedPendingLine = pendingLine.copy(isVoided = true)
+
+        // Only PENDING_PAYOUT is allowed to change status
+        assertTrue(InternalWinningPayoutSyncEngine.validateWinningLinesStatusChange(listOf(pendingLine)).isSuccess)
+        assertTrue(InternalWinningPayoutSyncEngine.validateWinningLinesStatusChange(listOf(paidLine)).isFailure)
+        assertTrue(InternalWinningPayoutSyncEngine.validateWinningLinesStatusChange(listOf(noWinnerLine)).isFailure)
+        assertTrue(InternalWinningPayoutSyncEngine.validateWinningLinesStatusChange(listOf(noneLine)).isFailure)
+        assertTrue(InternalWinningPayoutSyncEngine.validateWinningLinesStatusChange(listOf(voidedPendingLine)).isFailure)
+
+        // Even if TicketSaleEntity looks pending, a PAID WinningNumberSaleEntity must block any status change
+        val paidWinningSaleRecord = WinningNumberSaleEntity(
+            id = InternalWinningPayoutSyncEngine.winningSaleRecordIdFor("draw_am", "2026-11-27", pendingLine.id),
+            tenantId = SecurityConstants.TENANT_INTERNAL,
+            ticketSaleId = pendingLine.id,
+            ticketFolioUuid = pendingLine.ticketFolioUuid,
+            qrCodeHash = pendingLine.qrCodeHash,
+            drawId = "draw_am",
+            drawName = "Mañana",
+            drawDateKey = "2026-11-27",
+            drawDateMillis = now,
+            boothId = "b1",
+            boothCode = "PST-001",
+            boothName = "Puesto PST-001",
+            sellerId = "s1",
+            sellerName = "User s1",
+            sellerRole = UserRole.SELLER.name,
+            winningNumber = "42",
+            betAmount = 10.0,
+            payoutMultiplier = 80.0,
+            prizeAmount = 800.0,
+            payoutStatus = PrizePayoutStatus.PAID.name,
+            paidAt = now + 60_000L,
+            saleCreatedAt = now
+        )
+        assertTrue(
+            InternalWinningPayoutSyncEngine.validateWinningLinesStatusChange(
+                winningLines = listOf(pendingLine),
+                existingWinningSales = listOf(paidWinningSaleRecord)
+            ).isFailure
+        )
+    }
+
+    @Test
+    fun modifyWinningNumber_preservesAlreadyPaidWinningNumberAndOnlyChangesPendingOnes() {
+        val owner = sampleUser("owner1", UserRole.OWNER)
+        val s1 = sampleUser("s1", UserRole.SELLER)
+        val b1 = sampleBooth("b1", "PST-001", "s1")
+        val drawAm = DrawEntity(
+            id = "draw_am",
+            tenantId = SecurityConstants.TENANT_INTERNAL,
+            name = "Mañana",
+            colorHex = 0xFF00897B,
+            cutoffTime = "11:00",
+            payoutMultiplier = 80.0
+        )
+        val targetDayTs = epochUtc(2026, Calendar.NOVEMBER, 27, 10)
+        val targetDateKey = DailyDrawRegistryBuilder.dayKeyOf(targetDayTs, utc)
+        val targetStartMs = DailyDrawRegistryBuilder.startOfDayMillis(targetDayTs, utc)
+
+        // Two tickets won #42: t_paid is ALREADY PAID, t_pending is still PENDING_PAYOUT
+        val tPaid = sampleTicket("t_paid", "folio_paid", "draw_am", "b1", "s1", "42", 10.0, targetDayTs).copy(
+            declaredWinningNumber = "42",
+            prizeAmount = 800.0,
+            prizePaidAmount = 800.0,
+            isPrizePaid = true,
+            prizePaidAt = targetDayTs + 10_000L,
+            prizePayoutStatus = PrizePayoutStatus.PAID.name
+        )
+        val tPending = sampleTicket("t_pending", "folio_pending", "draw_am", "b1", "s1", "42", 5.0, targetDayTs).copy(
+            declaredWinningNumber = "42",
+            prizeAmount = 400.0,
+            isPrizePaid = false,
+            prizePayoutStatus = PrizePayoutStatus.PENDING_PAYOUT.name
+        )
+        val tNewWinner = sampleTicket("t_new", "folio_new", "draw_am", "b1", "s1", "99", 20.0, targetDayTs)
+
+        val paidWinRecord = WinningNumberSaleEntity(
+            id = InternalWinningPayoutSyncEngine.winningSaleRecordIdFor("draw_am", targetDateKey, "t_paid"),
+            tenantId = SecurityConstants.TENANT_INTERNAL,
+            ticketSaleId = "t_paid",
+            ticketFolioUuid = "folio_paid",
+            qrCodeHash = "QR-t_paid",
+            drawId = "draw_am",
+            drawName = "Mañana",
+            drawDateKey = targetDateKey,
+            drawDateMillis = targetStartMs,
+            boothId = "b1",
+            boothCode = "PST-001",
+            boothName = "Puesto PST-001",
+            sellerId = "s1",
+            sellerName = "User s1",
+            sellerRole = UserRole.SELLER.name,
+            winningNumber = "42",
+            betAmount = 10.0,
+            payoutMultiplier = 80.0,
+            prizeAmount = 800.0,
+            payoutStatus = PrizePayoutStatus.PAID.name,
+            paidAt = targetDayTs + 10_000L,
+            saleCreatedAt = targetDayTs
+        )
+        val pendingWinRecord = paidWinRecord.copy(
+            id = InternalWinningPayoutSyncEngine.winningSaleRecordIdFor("draw_am", targetDateKey, "t_pending"),
+            ticketSaleId = "t_pending",
+            ticketFolioUuid = "folio_pending",
+            qrCodeHash = "QR-t_pending",
+            betAmount = 5.0,
+            prizeAmount = 400.0,
+            payoutStatus = PrizePayoutStatus.PENDING_PAYOUT.name,
+            paidAt = null
+        )
+
+        val modifyPlan = InternalWinningPayoutSyncEngine.buildSyncPlan(
+            actor = owner,
+            declaredDraw = drawAm,
+            dailyIdentifier = "SRT-20261127-PAID",
+            winningNumber = "99",
+            targetDateKey = targetDateKey,
+            targetDateMillis = targetStartMs,
+            allDraws = listOf(drawAm),
+            allBooths = listOf(b1),
+            allUsers = listOf(owner, s1),
+            allTickets = listOf(tPaid, tPending, tNewWinner),
+            existingWinningSalesForDrawAndDate = listOf(paidWinRecord, pendingWinRecord),
+            existingSummary = null,
+            serverNowMillis = targetDayTs + 60_000L,
+            timeZone = utc
+        )
+
+        // Already PAID winning ticket must NOT be altered or reverted to NO_WINNER
+        assertTrue("Already PAID winning ticket must not be mutated in updatedTickets", modifyPlan.updatedTickets.none { it.id == "t_paid" })
+        // PENDING_PAYOUT winning ticket IS allowed to change to NO_WINNER
+        assertEquals(PrizePayoutStatus.NO_WINNER.name, modifyPlan.updatedTickets.first { it.id == "t_pending" }.prizePayoutStatus)
+        // New #99 winner enters PENDING_PAYOUT
+        assertEquals(PrizePayoutStatus.PENDING_PAYOUT.name, modifyPlan.updatedTickets.first { it.id == "t_new" }.prizePayoutStatus)
+        // Only the PENDING_PAYOUT obsolete record is flagged for deletion; PAID record is preserved
+        assertEquals(listOf(pendingWinRecord.id), modifyPlan.obsoleteWinningSaleIdsToDelete)
+    }
 }

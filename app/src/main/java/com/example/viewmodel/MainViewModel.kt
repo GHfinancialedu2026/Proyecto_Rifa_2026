@@ -16,6 +16,7 @@ import com.example.data.repository.ClockIntegrityState
 import com.example.data.repository.ClockTamperEvent
 import com.example.data.repository.ClockTamperMonitor
 import com.example.data.repository.ConnectivityStatus
+import com.example.data.repository.DrawDateReplicationTarget
 import com.example.data.repository.MultiDrawSaleReceiptResult
 import com.example.data.repository.NetworkConnectivityMonitor
 import com.example.data.repository.OperationsExtendedRepository
@@ -79,6 +80,7 @@ data class MainUiState(
     val scannedTicketForReplication: ScannedInternalTicket? = null,
     val qrLookupError: String? = null,
     val lastMultiDrawReceipt: MultiDrawSaleReceiptResult? = null,
+    val unprintedTicketsRedirectNotice: String? = null,
     val deviceId: String = "",
     val serverClock: ServerClockState = ServerClockState(),
     val isInternetConnected: Boolean = true,
@@ -450,6 +452,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _scannedTicketForReplication = MutableStateFlow<ScannedInternalTicket?>(null)
     private val _qrLookupError = MutableStateFlow<String?>(null)
     private val _lastMultiDrawReceipt = MutableStateFlow<MultiDrawSaleReceiptResult?>(null)
+    private val _unprintedTicketsRedirectNotice = MutableStateFlow<String?>(null)
     private val _serverClock = MutableStateFlow(
         ServerClockState(authoritativeTimeZoneId = clockTamperMonitor.baselineTimeZoneId)
     )
@@ -722,6 +725,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val scannedTicketForReplication: ScannedInternalTicket? = null,
         val qrLookupError: String? = null,
         val lastMultiDrawReceipt: MultiDrawSaleReceiptResult? = null,
+        val unprintedTicketsRedirectNotice: String? = null,
         val connectivity: ConnectivityStatus = ConnectivityStatus(),
         val clockIntegrity: ClockIntegrityState = ClockIntegrityState()
     )
@@ -820,6 +824,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             qrLookupError = qrErr,
             lastMultiDrawReceipt = multiRec
         )
+    }.combine(_unprintedTicketsRedirectNotice) { base, redirectNotice ->
+        base.copy(unprintedTicketsRedirectNotice = redirectNotice)
     }.combine(connectivityMonitor.status) { base, net ->
         base.copy(connectivity = net)
     }.combine(clockTamperMonitor.integrityState) { base, integrity ->
@@ -880,6 +886,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             scannedTicketForReplication = session.scannedTicketForReplication,
             qrLookupError = session.qrLookupError,
             lastMultiDrawReceipt = session.lastMultiDrawReceipt,
+            unprintedTicketsRedirectNotice = session.unprintedTicketsRedirectNotice,
             deviceId = cryptoVault.getBoundDeviceId(),
             serverClock = session.serverClock,
             isInternetConnected = session.connectivity.isConnected,
@@ -918,6 +925,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissLastMultiDrawReceipt() {
         _lastMultiDrawReceipt.value = null
+    }
+
+    fun consumeUnprintedTicketsRedirectNotice() {
+        _unprintedTicketsRedirectNotice.value = null
+    }
+
+    private fun triggerUnprintedTicketsRedirect(notice: String) {
+        _lastMultiDrawReceipt.value = null
+        _errorMsg.value = notice
+        _unprintedTicketsRedirectNotice.value = notice
     }
 
     fun registerUserInteraction() {
@@ -1047,6 +1064,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _scannedTicketForReplication.value = null
         _qrLookupError.value = null
         _lastMultiDrawReceipt.value = null
+        _unprintedTicketsRedirectNotice.value = null
         _sessionExpired.value = timedOut
         if (!timedOut) {
             _statusMsg.value = "Sesión cerrada de forma segura."
@@ -1761,9 +1779,124 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Automatically prints a batch of independent original invoices (1 per selected draw and date)
+     * using the device's configured printer. Each invoice is tracked independently so any unprinted
+     * invoice is saved in 'Facturas No Impresas' to print its original later.
+     */
+    private suspend fun autoPrintGeneratedOriginalsBatch(
+        actor: UserEntity,
+        receipts: List<TicketReceiptResult>,
+        printContext: Context,
+        grandTotalCharged: Double
+    ) {
+        if (receipts.isEmpty()) return
+        val prefs = repository.prefs.preferencesFlow.first()
+        val cfg = prefs.printerConfig
+        val totalCount = receipts.size
+        val summaryLabel = if (totalCount == 1) {
+            "1 boleto (C$ ${"%.2f".format(grandTotalCharged)})"
+        } else {
+            "$totalCount facturas independientes (C$ ${"%.2f".format(grandTotalCharged)})"
+        }
+
+        if (!cfg.autoPrintOnSale) {
+            receipts.forEach { rec ->
+                extRepository.recordOriginalTicketPrintFailure(
+                    actor = actor,
+                    folioUuid = rec.folioUuid,
+                    reason = "Impresión automática desactivada. Disponible en Facturas No Impresas."
+                )
+            }
+            val notice = if (totalCount == 1) {
+                "El boleto no se imprimió (impresión automática desactivada). Redirigiendo a 'No Impresas'."
+            } else {
+                "Los $totalCount boletos no se imprimieron (impresión automática desactivada). Redirigiendo a 'No Impresas'."
+            }
+            triggerUnprintedTicketsRedirect(notice)
+            return
+        }
+        if (!cfg.isConfigured) {
+            val reason = "Impresora no configurada en el dispositivo."
+            receipts.forEach { rec ->
+                extRepository.recordOriginalTicketPrintFailure(actor, rec.folioUuid, reason)
+            }
+            val notice = if (totalCount == 1) {
+                "El boleto no se imprimió porque no hay impresora configurada. Redirigiendo a 'No Impresas'."
+            } else {
+                "Los $totalCount boletos no se imprimieron porque no hay impresora configurada. Redirigiendo a 'No Impresas'."
+            }
+            triggerUnprintedTicketsRedirect(notice)
+            return
+        }
+
+        val outcome = ThermalPrinterManager.printMultipleIndependentTickets(
+            context = printContext,
+            receipts = receipts,
+            prefs = prefs,
+            isOriginal = true,
+            onTicketPrinted = { rec ->
+                viewModelScope.launch {
+                    extRepository.markOriginalTicketPrinted(actor, rec.folioUuid, cfg.displayName)
+                }
+            },
+            onTicketFailed = { rec, errReason ->
+                viewModelScope.launch {
+                    extRepository.recordOriginalTicketPrintFailure(actor, rec.folioUuid, errReason)
+                }
+            },
+            onSystemQueueCompleted = { printedCount, failedCount ->
+                viewModelScope.launch {
+                    if (failedCount == 0) {
+                        _statusMsg.value = if (printedCount == 1) {
+                            "Boleto original impreso correctamente (${cfg.displayName})."
+                        } else {
+                            "$printedCount facturas independientes impresas por sorteo y fecha (${cfg.displayName})."
+                        }
+                    } else {
+                        val notice = when {
+                            printedCount > 0 ->
+                                "$printedCount de $totalCount boleto(s) impresos. $failedCount no se imprimió y fue enviado a 'No Impresas'."
+                            totalCount == 1 ->
+                                "El boleto no se imprimió. Redirigiendo al menú de 'No Impresas'."
+                            else ->
+                                "No se imprimieron $failedCount boletos. Redirigiendo al menú de 'No Impresas'."
+                        }
+                        triggerUnprintedTicketsRedirect(notice)
+                    }
+                }
+            }
+        )
+
+        if (outcome.dispatchedToSystemQueue) {
+            _statusMsg.value = if (totalCount == 1) {
+                "Imprimiendo boleto original..."
+            } else {
+                "Imprimiendo $totalCount facturas independientes (1 por cada sorteo y fecha seleccionado)..."
+            }
+        } else if (outcome.failedFolios.isEmpty()) {
+            _statusMsg.value = if (totalCount == 1) {
+                "Boleto original impreso correctamente (${cfg.displayName})."
+            } else {
+                "$summaryLabel impresas correctamente (${cfg.displayName})."
+            }
+        } else if (outcome.printedFolios.isNotEmpty()) {
+            triggerUnprintedTicketsRedirect(
+                "${outcome.printedFolios.size} de $totalCount boleto(s) impresos. ${outcome.failedFolios.size} no se imprimió y fue enviado a 'No Impresas'."
+            )
+        } else {
+            val notice = if (totalCount == 1) {
+                "El boleto no se imprimió (impresora inaccesible). Redirigiendo al menú de 'No Impresas'."
+            } else {
+                "Los $totalCount boletos no se imprimieron (impresora inaccesible). Redirigiendo al menú de 'No Impresas'."
+            }
+            triggerUnprintedTicketsRedirect(notice)
+        }
+    }
+
     fun executeMultiDrawReplicatedSale(
         sourceTicket: ScannedInternalTicket,
-        targetDraws: List<DrawEntity>,
+        targetSelections: List<DrawDateReplicationTarget>,
         booth: BoothEntity?,
         paymentMethod: PaymentMethod = PaymentMethod.CASH,
         customer: CustomerEntity? = null,
@@ -1798,7 +1931,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 seller = seller,
                 booth = booth,
                 sourceTicket = sourceTicket,
-                targetDraws = targetDraws,
+                targetSelections = targetSelections,
                 paymentMethod = paymentMethod,
                 customer = customer,
                 customerName = customerName,
@@ -1808,26 +1941,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ).onSuccess { multiResult ->
                 _scannedTicketForReplication.value = null
                 _qrLookupError.value = null
-                if (multiResult.receipts.size == 1) {
-                    val onlyReceipt = multiResult.receipts.single()
-                    _lastReceipt.value = onlyReceipt
-                    autoPrintGeneratedOriginal(
-                        actor = seller,
-                        receipt = onlyReceipt,
-                        printContext = printContext ?: getApplication(),
-                        baseSaleLabel = "Boleto replicado C$ ${"%.2f".format(multiResult.grandTotalCharged)}"
-                    )
-                } else {
-                    _lastMultiDrawReceipt.value = multiResult
-                    multiResult.receipts.forEach { rec ->
-                        autoPrintGeneratedOriginal(
-                            actor = seller,
-                            receipt = rec,
-                            printContext = printContext ?: getApplication(),
-                            baseSaleLabel = "Boleto replicado (${rec.drawName})"
-                        )
-                    }
-                }
+                _lastMultiDrawReceipt.value = multiResult
+                autoPrintGeneratedOriginalsBatch(
+                    actor = seller,
+                    receipts = multiResult.receipts,
+                    printContext = printContext ?: getApplication(),
+                    grandTotalCharged = multiResult.grandTotalCharged
+                )
                 registerUserInteraction()
             }.onFailure { err ->
                 _errorMsg.value = err.message
@@ -2345,34 +2465,96 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _errorMsg.value = "Configure primero una impresora en el menú Impresora."
                 return@launch
             }
-            if (cfg.connectionType == PrinterConnectionType.SYSTEM_PRINT) {
-                // System print requires user confirmation per job; print the most recent pending one first.
-                printOriginalUnprintedTicket(printContext, folioUuids.first())
+            val receipts = folioUuids.mapNotNull { folio ->
+                extRepository.buildOriginalReceiptForFolio(actor, folio).getOrNull()
+            }
+            if (receipts.isEmpty()) return@launch
+            val outcome = ThermalPrinterManager.printMultipleIndependentTickets(
+                context = printContext,
+                receipts = receipts,
+                prefs = prefs,
+                isOriginal = true,
+                onTicketPrinted = { rec ->
+                    viewModelScope.launch {
+                        extRepository.markOriginalTicketPrinted(actor, rec.folioUuid, cfg.displayName)
+                    }
+                },
+                onTicketFailed = { rec, errReason ->
+                    viewModelScope.launch {
+                        extRepository.recordOriginalTicketPrintFailure(actor, rec.folioUuid, errReason)
+                    }
+                },
+                onSystemQueueCompleted = { printedCount, failedCount ->
+                    viewModelScope.launch {
+                        if (failedCount == 0) {
+                            _statusMsg.value = "$printedCount factura(s) original(es) impresas correctamente (${cfg.displayName})."
+                        } else {
+                            _errorMsg.value = "Impresas: $printedCount • Pendientes: $failedCount"
+                        }
+                    }
+                }
+            )
+            if (outcome.dispatchedToSystemQueue) {
+                _statusMsg.value = "Imprimiendo ${receipts.size} factura(s) original(es) independientes..."
+            } else if (outcome.failedFolios.isEmpty()) {
+                _statusMsg.value = "${outcome.printedFolios.size} factura(s) original(es) impresas correctamente en ${cfg.displayName}."
+            } else {
+                val firstErr = outcome.failedFolios.values.firstOrNull().orEmpty()
+                _errorMsg.value = "Impresas: ${outcome.printedFolios.size} • Pendientes por error: $firstErr"
+            }
+            registerUserInteraction()
+        }
+    }
+
+    fun printMultiDrawReceiptsWithDevicePrinter(
+        printContext: Context,
+        receipts: List<TicketReceiptResult>
+    ) {
+        val actor = uiState.value.currentUser ?: return
+        if (receipts.isEmpty()) return
+        viewModelScope.launch {
+            val prefs = repository.prefs.preferencesFlow.first()
+            val cfg = prefs.printerConfig
+            if (!cfg.isConfigured) {
+                _errorMsg.value = "Configure primero una impresora en el menú Impresora."
                 return@launch
             }
-            var printedOk = 0
-            var failed = 0
-            var lastErr = ""
-            for (folio in folioUuids) {
-                val receipt = extRepository.buildOriginalReceiptForFolio(actor, folio).getOrNull() ?: continue
-                when (val res = ThermalPrinterManager.printTicket(printContext, receipt, prefs, isOriginal = true)) {
-                    is PrintExecutionResult.Success -> {
-                        extRepository.markOriginalTicketPrinted(actor, folio, cfg.displayName)
-                        printedOk++
+            val outcome = ThermalPrinterManager.printMultipleIndependentTickets(
+                context = printContext,
+                receipts = receipts,
+                prefs = prefs,
+                isOriginal = true,
+                onTicketPrinted = { rec ->
+                    viewModelScope.launch {
+                        if (rec.reprintCount == 0) {
+                            extRepository.markOriginalTicketPrinted(actor, rec.folioUuid, cfg.displayName)
+                        }
                     }
-                    is PrintExecutionResult.Failure -> {
-                        extRepository.recordOriginalTicketPrintFailure(actor, folio, res.reason)
-                        failed++
-                        lastErr = res.reason
-                        break // Stop batch early if printer went offline/unreachable
+                },
+                onTicketFailed = { rec, errReason ->
+                    viewModelScope.launch {
+                        if (rec.reprintCount == 0) {
+                            extRepository.recordOriginalTicketPrintFailure(actor, rec.folioUuid, errReason)
+                        }
                     }
-                    is PrintExecutionResult.DispatchedToSystemDialog -> Unit
+                },
+                onSystemQueueCompleted = { printedCount, failedCount ->
+                    viewModelScope.launch {
+                        if (failedCount == 0) {
+                            _statusMsg.value = "$printedCount facturas independientes impresas correctamente (${cfg.displayName})."
+                        } else {
+                            _errorMsg.value = "Impresas: $printedCount • Pendientes en 'No Impresas': $failedCount"
+                        }
+                    }
                 }
-            }
-            if (failed == 0) {
-                _statusMsg.value = "$printedOk factura(s) original(es) impresas correctamente en ${cfg.displayName}."
+            )
+            if (outcome.dispatchedToSystemQueue) {
+                _statusMsg.value = "Imprimiendo ${receipts.size} facturas independientes (1 por sorteo y fecha)..."
+            } else if (outcome.failedFolios.isEmpty()) {
+                _statusMsg.value = "${outcome.printedFolios.size} facturas independientes impresas en ${cfg.displayName}."
             } else {
-                _errorMsg.value = "Impresas: $printedOk • Pendientes por error: $lastErr"
+                val firstErr = outcome.failedFolios.values.firstOrNull().orEmpty()
+                _errorMsg.value = "Impresas: ${outcome.printedFolios.size} de ${receipts.size} • Error: $firstErr"
             }
             registerUserInteraction()
         }
@@ -2386,10 +2568,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val prefs = repository.prefs.preferencesFlow.first()
             val cfg = prefs.printerConfig
-            val isOriginal = receipt.reprintCount == 0
+            val liveRow = uiState.value.tickets.firstOrNull { it.ticketFolioUuid == receipt.folioUuid }
+            val alreadyPrintedOriginal = liveRow?.originalPrinted == true
+            val isOriginal = !alreadyPrintedOriginal && receipt.reprintCount == 0
+            val effectiveReceipt = if (!isOriginal && receipt.reprintCount == 0) {
+                extRepository.reprintTicketFolio(actor, receipt.folioUuid).getOrElse {
+                    receipt.copy(reprintCount = (liveRow?.reprintCount ?: 0) + 1)
+                }
+            } else {
+                receipt
+            }
             val outcome = ThermalPrinterManager.printTicket(
                 context = printContext,
-                receipt = receipt,
+                receipt = effectiveReceipt,
                 prefs = prefs,
                 isOriginal = isOriginal,
                 onSystemPrintOutcome = { success, errMsg ->

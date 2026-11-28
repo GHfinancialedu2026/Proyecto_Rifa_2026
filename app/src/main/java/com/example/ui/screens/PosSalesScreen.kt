@@ -201,6 +201,7 @@ fun PosSalesScreen(
     var numberInput by remember { mutableStateOf("") } // Supports single "15", list "05,14", or range "10-15"
     var amountInput by remember { mutableStateOf("10") }
     var posInlineWarning by remember { mutableStateOf<String?>(null) }
+    var posInlineWarningIsError by remember { mutableStateOf(false) }
 
     // Optional Customer + Loyalty + Multi-Currency State
     var selectedCustomerId by remember { mutableStateOf<String?>(null) }
@@ -253,6 +254,35 @@ fun PosSalesScreen(
         }
     }
 
+    // Automatically notify seller and switch to 'No Impresas' (posSubTab = 8) when a ticket fails to print
+    LaunchedEffect(uiState.unprintedTicketsRedirectNotice) {
+        val notice = uiState.unprintedTicketsRedirectNotice
+        if (!notice.isNullOrBlank()) {
+            android.widget.Toast.makeText(context, notice, android.widget.Toast.LENGTH_LONG).show()
+            posSubTab = 8
+            viewModel.consumeUnprintedTicketsRedirectNotice()
+        }
+    }
+
+    val todayShiftDayKey = remember(serverNowMillis / 60_000L, effectiveTimeZone.id) {
+        DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis, effectiveTimeZone)
+    }
+    val existingDrawShiftTickets = remember(
+        uiState.tickets,
+        uiState.activeTenantId,
+        selectedDraw?.id,
+        todayShiftDayKey,
+        effectiveTimeZone.id
+    ) {
+        val drawId = selectedDraw?.id ?: return@remember emptyList()
+        uiState.tickets.filter { t ->
+            t.tenantId == uiState.activeTenantId &&
+                !t.isVoided &&
+                t.drawId == drawId &&
+                DailyDrawRegistryBuilder.dayKeyOf(t.createdAt, effectiveTimeZone) == todayShiftDayKey
+        }
+    }
+
     val regime = myBooth?.salesRegimeEnum ?: SalesRegime.CONDITIONAL
     val cartValidation = remember(cart, rulesMap, regime) {
         if (cart.isEmpty()) null
@@ -267,29 +297,34 @@ fun PosSalesScreen(
             val defaultAmt = amountInput.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 10.0
             val parsed = RestrictedNumberValidator.parseVoiceTicketCommand(spoken, defaultAmt)
             if (parsed.isEmpty()) {
+                posInlineWarningIsError = true
                 posInlineWarning = "Voz '$spoken' no reconocida. Ejemplo: '15 con 20' o '10 al 15 con 5'."
             } else {
-                var nextCart = cart
-                var blockedMsg: String? = null
-                for (item in parsed) {
-                    if (regime == SalesRegime.CONDITIONAL) {
-                        val (ok, err) = RestrictedNumberValidator.canAddNumberNext(nextCart, item.number, rulesMap)
-                        if (!ok) {
-                            blockedMsg = err
-                            break
-                        }
+                val batchResult = RestrictedNumberValidator.filterAndValidateEntriesForCart(
+                    currentCart = cart,
+                    candidates = parsed,
+                    draw = selectedDraw,
+                    booth = myBooth,
+                    rulesMap = rulesMap,
+                    existingDrawShiftTickets = existingDrawShiftTickets,
+                    selectedCustomer = selectedCustomer,
+                    globalOperationsPaused = uiState.systemPrefs.globalOperationsPaused,
+                    serverNowMillis = serverNowMillis,
+                    timeZone = effectiveTimeZone
+                )
+                cart = batchResult.updatedCart
+                if (batchResult.hasRejections) {
+                    posInlineWarningIsError = true
+                    val addedPrefix = if (batchResult.addedItems.isNotEmpty()) {
+                        "Agregados: ${batchResult.addedItems.size}. No agregados:\n"
+                    } else {
+                        ""
                     }
-                    if (regime != SalesRegime.FREE_UNLIMITED && myBooth != null) {
-                        val projectedInThisTicket = nextCart.filter { it.number == item.number }.sumOf { it.amount } + item.amount
-                        if (projectedInThisTicket > myBooth.salesLimit + 0.0001) {
-                            blockedMsg = "El Nº ${item.number} excede el límite máximo de ${formatMoney(myBooth.salesLimit)} por número en un solo boleto."
-                            break
-                        }
-                    }
-                    nextCart = nextCart + item
+                    posInlineWarning = addedPrefix + batchResult.rejectionSummaryMessage.orEmpty()
+                } else {
+                    posInlineWarningIsError = false
+                    posInlineWarning = "Voz agregada: '$spoken' (${batchResult.addedItems.size} líneas)."
                 }
-                cart = nextCart
-                posInlineWarning = blockedMsg ?: "Voz agregada: '${spoken}' (${parsed.size} líneas)."
             }
         }
     }
@@ -1543,32 +1578,40 @@ fun PosSalesScreen(
                         val amt = amountInput.toDoubleOrNull() ?: 0.0
                         val parsedNums = RestrictedNumberValidator.parseQuickEntryNumbers(numberInput)
                         if (parsedNums.isEmpty() || amt <= 0.0) {
+                            posInlineWarningIsError = true
                             posInlineWarning = "Ingrese uno o varios números (00-99 o rango 10-15) y un monto > 0."
                         } else {
-                            var nextCart = cart
-                            var blockedErr: String? = null
-                            for (num in parsedNums) {
-                                if (regime == SalesRegime.CONDITIONAL) {
-                                    val (ok, err) = RestrictedNumberValidator.canAddNumberNext(nextCart, num, rulesMap)
-                                    if (!ok) {
-                                        blockedErr = err
-                                        break
-                                    }
+                            val candidates = parsedNums.map { CartLineItem(it, amt) }
+                            val batchResult = RestrictedNumberValidator.filterAndValidateEntriesForCart(
+                                currentCart = cart,
+                                candidates = candidates,
+                                draw = selectedDraw,
+                                booth = myBooth,
+                                rulesMap = rulesMap,
+                                existingDrawShiftTickets = existingDrawShiftTickets,
+                                selectedCustomer = selectedCustomer,
+                                globalOperationsPaused = uiState.systemPrefs.globalOperationsPaused,
+                                serverNowMillis = serverNowMillis,
+                                timeZone = effectiveTimeZone
+                            )
+                            cart = batchResult.updatedCart
+                            if (batchResult.hasRejections) {
+                                posInlineWarningIsError = true
+                                val addedPrefix = if (batchResult.addedItems.isNotEmpty()) {
+                                    "Se agregaron ${batchResult.addedItems.size} número(s). No se agregaron:\n"
+                                } else {
+                                    ""
                                 }
-                                if (regime != SalesRegime.FREE_UNLIMITED && myBooth != null) {
-                                    val projectedInThisTicket = nextCart.filter { it.number == num }.sumOf { it.amount } + amt
-                                    if (projectedInThisTicket > myBooth.salesLimit + 0.0001) {
-                                        blockedErr = "El Nº $num excede el límite máximo de ${formatMoney(myBooth.salesLimit)} por número en un solo boleto."
-                                        break
-                                    }
-                                }
-                                nextCart = nextCart + CartLineItem(num, amt)
+                                posInlineWarning = addedPrefix + batchResult.rejectionSummaryMessage.orEmpty()
+                            } else {
+                                posInlineWarningIsError = false
+                                posInlineWarning = null
                             }
-                            cart = nextCart
-                            posInlineWarning = blockedErr
-                            numberInput = ""
-                            if (!quickModeLockAmount) amountInput = ""
-                            activeKeypadField = PosKeypadField.NUMBER
+                            if (batchResult.addedItems.isNotEmpty()) {
+                                numberInput = ""
+                                if (!quickModeLockAmount) amountInput = ""
+                                activeKeypadField = PosKeypadField.NUMBER
+                            }
                         }
                     }
 
@@ -1695,16 +1738,60 @@ fun PosSalesScreen(
 
                             if (posInlineWarning != null) {
                                 Surface(
-                                    color = RiskAmberContainer,
-                                    shape = RoundedCornerShape(8.dp),
-                                    modifier = Modifier.fillMaxWidth()
+                                    color = if (posInlineWarningIsError) RiskRedContainer else RiskAmberContainer,
+                                    border = if (posInlineWarningIsError) BorderStroke(1.2.dp, RiskRed) else null,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("pos_inline_validation_banner")
                                 ) {
-                                    Text(
-                                        text = posInlineWarning.orEmpty(),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = DeepInkText,
-                                        modifier = Modifier.padding(8.dp)
-                                    )
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.Top,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (posInlineWarningIsError) Icons.Default.Block else Icons.Default.Info,
+                                            contentDescription = null,
+                                            tint = if (posInlineWarningIsError) RiskRed else DeepInkText,
+                                            modifier = Modifier
+                                                .padding(top = 1.dp)
+                                                .size(18.dp)
+                                        )
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            if (posInlineWarningIsError) {
+                                                Text(
+                                                    text = "Número no agregado a la factura",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                    color = RiskRed
+                                                )
+                                            }
+                                            Text(
+                                                text = posInlineWarning.orEmpty(),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = if (posInlineWarningIsError) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = DeepInkText
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                posInlineWarning = null
+                                                posInlineWarningIsError = false
+                                            },
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Close,
+                                                contentDescription = "Cerrar aviso",
+                                                tint = DeepInkText,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2264,15 +2351,41 @@ fun PosSalesScreen(
             initialPaymentMethod = selectedPayment,
             onLoadIntoPosCart = { targetDraw, normalizedItems ->
                 selectedDrawId = targetDraw.id
-                cart = normalizedItems
-                posInlineWarning = "Boleto QR ${scannedTicket.qrCodeHash} cargado al carrito (${normalizedItems.size} líneas) para ${targetDraw.name}."
+                val targetRulesMap = uiState.scopedNumberRules
+                    .filter { it.drawId == targetDraw.id }
+                    .associateBy { it.number }
+                val targetShiftTickets = allTenantTickets.filter { t ->
+                    !t.isVoided &&
+                        t.drawId == targetDraw.id &&
+                        DailyDrawRegistryBuilder.dayKeyOf(t.createdAt, effectiveTimeZone) == todayShiftDayKey
+                }
+                val batchResult = RestrictedNumberValidator.filterAndValidateEntriesForCart(
+                    currentCart = emptyList(),
+                    candidates = normalizedItems,
+                    draw = targetDraw,
+                    booth = myBooth,
+                    rulesMap = targetRulesMap,
+                    existingDrawShiftTickets = targetShiftTickets,
+                    selectedCustomer = selectedCustomer,
+                    globalOperationsPaused = uiState.systemPrefs.globalOperationsPaused,
+                    serverNowMillis = serverNowMillis,
+                    timeZone = effectiveTimeZone
+                )
+                cart = batchResult.updatedCart
+                if (batchResult.hasRejections) {
+                    posInlineWarningIsError = true
+                    posInlineWarning = "Boleto QR ${scannedTicket.qrCodeHash} cargado parcialmente (${batchResult.addedItems.size}/${normalizedItems.size} líneas en ${targetDraw.name}). No agregados:\n${batchResult.rejectionSummaryMessage.orEmpty()}"
+                } else {
+                    posInlineWarningIsError = false
+                    posInlineWarning = "Boleto QR ${scannedTicket.qrCodeHash} cargado al carrito (${batchResult.addedItems.size} líneas) para ${targetDraw.name}."
+                }
                 viewModel.clearScannedTicketForReplication()
             },
-            onConfirmMultiDrawSale = { targetDraws, chosenPayment ->
+            onConfirmMultiDrawSale = { targetSelections, chosenPayment ->
                 selectedPayment = chosenPayment
                 viewModel.executeMultiDrawReplicatedSale(
                     sourceTicket = scannedTicket,
-                    targetDraws = targetDraws,
+                    targetSelections = targetSelections,
                     booth = myBooth,
                     paymentMethod = chosenPayment,
                     customer = selectedCustomer,
@@ -2285,15 +2398,29 @@ fun PosSalesScreen(
         )
     }
 
-    // Multi-Draw Emitted Tickets Confirmation Receipt Modal
+    // Multi-Draw Emitted Tickets Confirmation Receipt Modal (read-only sale detail; closes via 'Listo')
     val multiReceipt = uiState.lastMultiDrawReceipt
     if (multiReceipt != null) {
         MultiDrawSaleReceiptDialog(
             result = multiReceipt,
             prefs = uiState.systemPrefs,
-            onReprintFolio = { folio -> viewModel.reprintTicketFolioAndPrint(context, folio) },
-            onPrintPhysicalTicket = { rec -> viewModel.printReceiptWithDevicePrinter(context, rec) },
-            onDismiss = { viewModel.dismissLastMultiDrawReceipt() }
+            liveTickets = uiState.tickets,
+            onDismiss = {
+                val unprintedFailedCount = multiReceipt.receipts.count { rec ->
+                    val liveRow = uiState.tickets.firstOrNull { it.ticketFolioUuid == rec.folioUuid }
+                    liveRow != null && !liveRow.originalPrinted && liveRow.lastPrintError.isNotBlank()
+                }
+                viewModel.dismissLastMultiDrawReceipt()
+                if (unprintedFailedCount > 0) {
+                    val msg = if (unprintedFailedCount == 1) {
+                        "1 boleto no se imprimió. Redirigiendo al menú de 'No Impresas'."
+                    } else {
+                        "$unprintedFailedCount boletos no se imprimieron. Redirigiendo al menú de 'No Impresas'."
+                    }
+                    android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+                    posSubTab = 8
+                }
+            }
         )
     }
 
@@ -2534,38 +2661,15 @@ fun PosSalesScreen(
                             )
                             Text(
                                 text = if (isOriginalPrintedNow) {
-                                    "Original impreso (${prefs.printerConfig.displayName} • ${prefs.printerConfig.shortSpecSummary})."
+                                    "Impresión automática completada (${prefs.printerConfig.displayName} • ${prefs.printerConfig.shortSpecSummary})."
                                 } else {
-                                    "Original pendiente de impresión${if (livePrintErr.isNotBlank()) ": $livePrintErr" else ""}. Guardado en 'No Impresas'."
+                                    "Impresión automática pendiente${if (livePrintErr.isNotBlank()) ": $livePrintErr" else ""}. Guardado en 'No Impresas'."
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = DeepInkText
                             )
                         }
-                    }
-                    Spacer(Modifier.height(2.dp))
-                    Button(
-                        onClick = {
-                            viewModel.printReceiptWithDevicePrinter(context, receipt)
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = MidnightNavy, contentColor = BurnishedGoldLight),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("modal_print_physical_btn")
-                    ) {
-                        Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = if (isOriginalPrintedNow || receipt.reprintCount > 0) {
-                                "${stringResource(R.string.ticket_print_physical_action)} (${prefs.printerConfig.paperRollSize.widthMm}mm)"
-                            } else {
-                                "Imprimir Original (${prefs.printerConfig.paperRollSize.widthMm}mm)"
-                            },
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold
-                        )
                     }
                 }
             },

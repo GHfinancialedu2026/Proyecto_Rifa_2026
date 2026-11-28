@@ -544,11 +544,11 @@ class ThermalPrinterEngineTest {
         )
         val text = String(bytes, Charsets.UTF_8)
 
-        // 1. Only 1 empty line after subtitle (subtitle\n + \n before Sorteo)
+        // 1. No extra blank line below subtitle (subtitle\n directly followed by Sorteo)
         val afterSubtitle = text.substringAfter(subtitle).substringBefore("Sorteo")
         assertEquals(
-            "Expected strictly 1 empty line after subtitle",
-            2,
+            "Expected no extra blank line below subtitle",
+            1,
             afterSubtitle.count { it == '\n' }
         )
 
@@ -560,18 +560,353 @@ class ThermalPrinterEngineTest {
             afterLastItem.count { it == '\n' }
         )
 
-        // 3. 1 empty line between TOTAL line and QR command
+        // 3. No extra blank line above QR (only the newline ending the TOTAL line before GS ( k)
         val totalIdx = text.indexOf("TOTAL")
         val qrCmdIdx = text.indexOf("\u001D(k")
         assertTrue("TOTAL and QR must exist", totalIdx >= 0 && qrCmdIdx > totalIdx)
         val betweenTotalAndQr = text.substring(totalIdx, qrCmdIdx)
         assertEquals(
-            "Expected 1 empty line between TOTAL and QR code",
-            2,
+            "Expected no extra blank line above QR code",
+            1,
             betweenTotalAndQr.count { it == '\n' }
         )
     }
+
+    @Test
+    fun multiDrawAndDateReplicationGeneratesIndependentInvoicesPerDrawAndDate() {
+        val tz = java.util.TimeZone.getTimeZone("America/Managua")
+        val calToday = java.util.Calendar.getInstance(tz).apply {
+            set(2026, java.util.Calendar.NOVEMBER, 28, 10, 30, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val serverNow = calToday.timeInMillis
+        val calTomorrow = java.util.Calendar.getInstance(tz).apply {
+            timeInMillis = serverNow
+            add(java.util.Calendar.DAY_OF_YEAR, 1)
+        }
+        val tomorrowMillis = calTomorrow.timeInMillis
+        val calYesterday = java.util.Calendar.getInstance(tz).apply {
+            timeInMillis = serverNow
+            add(java.util.Calendar.DAY_OF_YEAR, -1)
+        }
+
+        val booth = BoothEntity(
+            id = "b1",
+            tenantId = "t1",
+            name = "Puesto Central",
+            location = "Centro",
+            adminId = "a1",
+            assignedSellerId = "s1",
+            salesRegime = SalesRegime.FREE_CAPPED.name,
+            salesLimit = 500.0,
+            baselineSalesLimit = 500.0,
+            permittedDrawIdsCsv = "d_morning,d_night",
+            drawSalesLimitsCsv = "d_morning:50000.0,d_night:50000.0"
+        )
+        val drawMorning = DrawEntity(
+            id = "d_morning",
+            tenantId = "t1",
+            name = "Sorteo Mañana",
+            colorHex = 0xFF0F766EL,
+            cutoffTime = "11:00",
+            payoutMultiplier = 70.0,
+            maxTotalRiskCap = 100000.0
+        )
+        val drawNight = DrawEntity(
+            id = "d_night",
+            tenantId = "t1",
+            name = "Sorteo Noche",
+            colorHex = 0xFF1D4ED8L,
+            cutoffTime = "21:00",
+            payoutMultiplier = 70.0,
+            maxTotalRiskCap = 100000.0
+        )
+        val items = listOf(CartLineItem("07", 25.0), CartLineItem("42", 25.0))
+
+        // Today candidates: both Morning and Night are available before 11:00
+        val todayCandidates = com.example.data.repository.TicketReplicationEvaluator.buildAvailableDrawCandidatesForDate(
+            booth = booth,
+            tenantDraws = listOf(drawMorning, drawNight),
+            items = items,
+            allTenantNumberRules = emptyList(),
+            allTenantTickets = emptyList(),
+            dailyRegistryEntries = emptyList(),
+            serverNowMillis = serverNow,
+            targetDateMillis = serverNow,
+            timeZone = tz
+        )
+        assertEquals(2, todayCandidates.size)
+        assertTrue(todayCandidates.all { it.isEligible && it.drawDateKey == "2026-11-28" })
+
+        // Tomorrow candidates: both draws available for 2026-11-29 even if today's cap were full
+        val tomorrowCandidates = com.example.data.repository.TicketReplicationEvaluator.buildAvailableDrawCandidatesForDate(
+            booth = booth,
+            tenantDraws = listOf(drawMorning, drawNight),
+            items = items,
+            allTenantNumberRules = emptyList(),
+            allTenantTickets = emptyList(),
+            dailyRegistryEntries = emptyList(),
+            serverNowMillis = serverNow,
+            targetDateMillis = tomorrowMillis,
+            timeZone = tz
+        )
+        assertEquals(2, tomorrowCandidates.size)
+        assertTrue(tomorrowCandidates.all { it.isEligible && it.drawDateKey == "2026-11-29" })
+
+        // Past date must return no available candidates
+        val pastCandidates = com.example.data.repository.TicketReplicationEvaluator.buildAvailableDrawCandidatesForDate(
+            booth = booth,
+            tenantDraws = listOf(drawMorning, drawNight),
+            items = items,
+            allTenantNumberRules = emptyList(),
+            allTenantTickets = emptyList(),
+            dailyRegistryEntries = emptyList(),
+            serverNowMillis = serverNow,
+            targetDateMillis = calYesterday.timeInMillis,
+            timeZone = tz
+        )
+        assertTrue("Past dates must not be selectable", pastCandidates.isEmpty())
+
+        // Charge summary across 3 selected (draw, date) combinations orders chronologically
+        val selected = listOf(tomorrowCandidates[0], todayCandidates[1], todayCandidates[0])
+        val sourceTicket = com.example.data.repository.ScannedInternalTicket(
+            folioUuid = "src-folio-0001",
+            qrCodeHash = "PR1-SRC-0001",
+            tenantId = "t1",
+            originalDrawId = "d_morning",
+            originalDrawName = "Sorteo Mañana",
+            originalBoothId = "b1",
+            originalBoothName = "Puesto Central",
+            originalSellerId = "s1",
+            originalSellerName = "María",
+            originalSellerRoleLabel = "Vendedor",
+            originalCustomerName = "Venta Anónima",
+            originalPaymentMethod = PaymentMethod.CASH,
+            originalCreatedAt = serverNow,
+            items = items,
+            unitTicketTotal = 50.0
+        )
+        val summary = com.example.data.repository.TicketReplicationEvaluator.buildChargeSummary(
+            sourceTicket = sourceTicket,
+            selectedCandidates = selected,
+            booth = booth,
+            serverNowMillis = serverNow,
+            timeZone = tz
+        )
+        assertEquals(3, summary.totalDrawsCount)
+        assertEquals(150.0, summary.grandTotalToCharge, 0.001)
+        assertEquals("2026-11-28", summary.selectedDraws[0].drawDateKey)
+        assertEquals("Sorteo Mañana", summary.selectedDraws[0].draw.name)
+        assertEquals("2026-11-28", summary.selectedDraws[1].drawDateKey)
+        assertEquals("Sorteo Noche", summary.selectedDraws[1].draw.name)
+        assertEquals("2026-11-29", summary.selectedDraws[2].drawDateKey)
+        assertTrue(summary.dateDisplay.contains("28/11/2026") && summary.dateDisplay.contains("29/11/2026"))
+
+        // Independent ESC/POS payloads: 3 receipts -> 3 completely separate cut invoices (never merged)
+        val receipts = listOf(
+            sampleReceipt().copy(
+                folioUuid = "AAAA1111-0000-0000-0000-000000000001",
+                drawName = "Sorteo Mañana",
+                drawDateKey = "2026-11-28",
+                drawDateDisplay = "28/11/2026",
+                qrVerificationCode = "PR1-MORN-28"
+            ),
+            sampleReceipt().copy(
+                folioUuid = "BBBB2222-0000-0000-0000-000000000002",
+                drawName = "Sorteo Noche",
+                drawDateKey = "2026-11-28",
+                drawDateDisplay = "28/11/2026",
+                qrVerificationCode = "PR1-NIGH-28"
+            ),
+            sampleReceipt().copy(
+                folioUuid = "CCCC3333-0000-0000-0000-000000000003",
+                drawName = "Sorteo Mañana",
+                drawDateKey = "2026-11-29",
+                drawDateDisplay = "29/11/2026",
+                qrVerificationCode = "PR1-MORN-29"
+            )
+        )
+        val prefs = SystemPreferences(
+            printerConfig = ThermalPrinterConfig(
+                paperRollSize = ThermalRollSize.MM_80,
+                autoCut = true,
+                characterEncoding = "UTF-8"
+            )
+        )
+        val payloads = ThermalPrinterManager.buildIndependentEscPosPayloadsForReceipts(
+            receipts = receipts,
+            prefs = prefs,
+            isOriginal = true
+        )
+        assertEquals(3, payloads.size)
+
+        val text0 = String(payloads[0].second, Charsets.UTF_8)
+        val text1 = String(payloads[1].second, Charsets.UTF_8)
+        val text2 = String(payloads[2].second, Charsets.UTF_8)
+
+        assertTrue(text0.contains("Sorteo Mañana") && text0.contains("28/11/2026") && text0.contains("AAAA1111"))
+        assertFalse(text0.contains("Sorteo Noche") || text0.contains("29/11/2026") || text0.contains("BBBB2222"))
+
+        assertTrue(text1.contains("Sorteo Noche") && text1.contains("28/11/2026") && text1.contains("BBBB2222"))
+        assertFalse(text1.contains("Sorteo Mañana") || text1.contains("29/11/2026") || text1.contains("CCCC3333"))
+
+        assertTrue(text2.contains("Sorteo Mañana") && text2.contains("29/11/2026") && text2.contains("CCCC3333"))
+        assertFalse(text2.contains("28/11/2026") || text2.contains("AAAA1111"))
+    }
+
+    @Test
+    fun immutableQrConfigurationIgnoresAllUserPrintFormatSizeAndDensityChanges() {
+        val receipt = sampleReceipt(reprintCount = 0)
+        val payload = receipt.physicalQrPayload
+
+        // 1. Locked +10% QR size (264 thermal dots, module size 7) maps consistently on every roll
+        assertEquals(264, ImmutableQrPrintSpec.LOCKED_THERMAL_DOTS_SIZE)
+        assertEquals(7, ImmutableQrPrintSpec.LOCKED_ESC_POS_MODULE_SIZE)
+        ThermalRollSize.entries.forEach { roll ->
+            val lockedPx = ImmutableQrPrintSpec.lockedBitmapQrSizePx(roll)
+            val mappedDots = lockedPx.toFloat() * (roll.thermalHeadDotsWidth.toFloat() / roll.bitmapWidthPx.toFloat())
+            assertTrue(
+                "Locked QR thermal dots for ${roll.name} must stay fixed near ${ImmutableQrPrintSpec.LOCKED_THERMAL_DOTS_SIZE} dots (got $mappedDots)",
+                kotlin.math.abs(mappedDots - ImmutableQrPrintSpec.LOCKED_THERMAL_DOTS_SIZE) <= 2.0f
+            )
+            assertEquals(
+                "ESC/POS QR module size must remain locked for ${roll.name}",
+                ImmutableQrPrintSpec.LOCKED_ESC_POS_MODULE_SIZE,
+                EscPosFormatter.resolveAdaptiveQrModuleSize(roll, payload.length)
+            )
+        }
+
+        // 2. Direct buildEscPosQrBytes ignores custom moduleSize attempts and enforces the locked module thickness
+        val qrDefault = EscPosFormatter.buildEscPosQrBytes(payload)
+        val qrAttemptSmall = EscPosFormatter.buildEscPosQrBytes(payload, moduleSize = 3)
+        val qrAttemptHuge = EscPosFormatter.buildEscPosQrBytes(payload, moduleSize = 12)
+        assertTrue("Small moduleSize override must be ignored", qrDefault.contentEquals(qrAttemptSmall))
+        assertTrue("Large moduleSize override must be ignored", qrDefault.contentEquals(qrAttemptHuge))
+
+        // 3. Changing printStyle, fontFamily, baseFontSize, soldItemFontSize, density, rollType, and rollSize
+        //    must emit the EXACT same immutable QR command block and omit the numeric 'QR: ...' legend.
+        val expectedQrSection = EscPosFormatter.buildEscPosQrBytes(payload)
+
+        fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean {
+            if (needle.isEmpty() || haystack.size < needle.size) return false
+            outer@ for (i in 0..(haystack.size - needle.size)) {
+                for (j in needle.indices) {
+                    if (haystack[i + j] != needle[j]) continue@outer
+                }
+                return true
+            }
+            return false
+        }
+
+        val variedConfigs = listOf(
+            SystemPreferences(
+                receiptFontFamily = ReceiptPrintFont.CONDENSED.key,
+                receiptFontSizeSp = 10,
+                printerConfig = ThermalPrinterConfig(
+                    paperRollSize = ThermalRollSize.MM_58,
+                    paperRollType = ThermalRollType.STANDARD_WHITE,
+                    printStyle = ThermalTicketPrintStyle.COMPACT_EXPRESS,
+                    printDensity = PrinterDensity.LIGHT,
+                    soldItemFontSizeSp = 12,
+                    printQrCode = true,
+                    characterEncoding = "UTF-8"
+                )
+            ),
+            SystemPreferences(
+                receiptFontFamily = ReceiptPrintFont.SERIF.key,
+                receiptFontSizeSp = 16,
+                printerConfig = ThermalPrinterConfig(
+                    paperRollSize = ThermalRollSize.MM_80,
+                    paperRollType = ThermalRollType.TWO_PLY_COPY,
+                    printStyle = ThermalTicketPrintStyle.EXECUTIVE_FRAMED,
+                    printDensity = PrinterDensity.DARK,
+                    soldItemFontSizeSp = 24,
+                    printQrCode = true,
+                    characterEncoding = "UTF-8"
+                )
+            ),
+            SystemPreferences(
+                receiptFontFamily = ReceiptPrintFont.GROTESK.key,
+                receiptFontSizeSp = 20,
+                printerConfig = ThermalPrinterConfig(
+                    paperRollSize = ThermalRollSize.MM_112,
+                    paperRollType = ThermalRollType.ADHESIVE_LABEL,
+                    printStyle = ThermalTicketPrintStyle.CLASSIC_POS,
+                    printDensity = PrinterDensity.NORMAL,
+                    soldItemFontSizeSp = 28,
+                    printQrCode = true,
+                    characterEncoding = "UTF-8"
+                )
+            )
+        )
+
+        variedConfigs.forEachIndexed { idx, prefs ->
+            val ticketBytes = EscPosFormatter.buildTicketEscPosBytes(receipt, prefs, isOriginal = true)
+            val ticketText = String(ticketBytes, Charsets.UTF_8)
+            assertTrue(
+                "Config #$idx must emit the exact immutable QR command sequence",
+                containsBytes(ticketBytes, expectedQrSection)
+            )
+            assertFalse(
+                "Config #$idx must NOT print the numeric 'QR:' text legend below the QR code",
+                ticketText.contains("QR: ${receipt.qrVerificationCode}")
+            )
+        }
+
+        // 4. Raw ZXing BitMatrix builds cleanly for vector / integer-module rendering
+        val matrix = com.example.ui.components.QrCodeUtility.encodeQrBitMatrix(payload)
+        assertTrue("QR BitMatrix must be non-null and square", matrix != null && matrix.width == matrix.height && matrix.width >= 25)
+    }
+
+    @Test
+    fun reprintedTicketNeverPrintsQrCodeEvenWhenQrSettingIsEnabled() {
+        val prefsWithQrEnabled = SystemPreferences(
+            receiptHeaderText = "Banca Oficial",
+            receiptFooterText = "Gracias por jugar",
+            printerConfig = ThermalPrinterConfig(
+                paperRollSize = ThermalRollSize.MM_80,
+                printQrCode = true,
+                printFooter = true,
+                characterEncoding = "UTF-8"
+            )
+        )
+
+        // 1. Original ticket (isOriginal = true, reprintCount = 0) DOES include the QR command
+        val originalText = String(
+            EscPosFormatter.buildTicketEscPosBytes(sampleReceipt(reprintCount = 0), prefsWithQrEnabled, isOriginal = true),
+            Charsets.UTF_8
+        )
+        assertTrue("Original ticket must emit QR when printQrCode is enabled", originalText.contains("\u001D(k"))
+        assertFalse("Original ticket must not show REIMPRESO", originalText.contains("REIMPRESO"))
+
+        // 2. Reprinted ticket (isOriginal = false, reprintCount = 1) prints full invoice WITHOUT QR
+        val reprintText = String(
+            EscPosFormatter.buildTicketEscPosBytes(sampleReceipt(reprintCount = 1), prefsWithQrEnabled, isOriginal = false),
+            Charsets.UTF_8
+        )
+        assertFalse("Reprinted ticket must NEVER emit QR command even if printQrCode is true", reprintText.contains("\u001D(k"))
+        assertTrue("Reprinted ticket must still print invoice header, numbers, TOTAL, and REIMPRESO banner",
+            reprintText.contains("LA DIARIA ORO") &&
+                reprintText.contains("REIMPRESO #1") &&
+                reprintText.contains("No. 07") &&
+                reprintText.contains("TOTAL") &&
+                reprintText.contains("Gracias por jugar")
+        )
+
+        // 3. Even if caller passes isOriginal = true with reprintCount > 0, QR is STILL strictly blocked
+        val reprintCountOnlyText = String(
+            EscPosFormatter.buildTicketEscPosBytes(sampleReceipt(reprintCount = 2), prefsWithQrEnabled, isOriginal = true),
+            Charsets.UTF_8
+        )
+        assertFalse("Ticket with reprintCount > 0 must NEVER emit QR", reprintCountOnlyText.contains("\u001D(k"))
+        assertTrue(reprintCountOnlyText.contains("REIMPRESO #2"))
+
+        // 4. Even if caller passes isOriginal = false with reprintCount == 0, QR is STILL strictly blocked
+        val nonOriginalFlagText = String(
+            EscPosFormatter.buildTicketEscPosBytes(sampleReceipt(reprintCount = 0), prefsWithQrEnabled, isOriginal = false),
+            Charsets.UTF_8
+        )
+        assertFalse("Ticket with isOriginal = false must NEVER emit QR", nonOriginalFlagText.contains("\u001D(k"))
+        assertTrue(nonOriginalFlagText.contains("REIMPRESO #1"))
+    }
 }
-
-
-

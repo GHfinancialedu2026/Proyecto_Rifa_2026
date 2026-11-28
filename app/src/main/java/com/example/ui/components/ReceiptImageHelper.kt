@@ -24,6 +24,7 @@ import androidx.core.content.FileProvider
 import androidx.core.content.res.ResourcesCompat
 import com.example.R
 import com.example.data.local.BoothReceiptIcon
+import com.example.data.local.ImmutableQrPrintSpec
 import com.example.data.local.ReceiptPrintFont
 import com.example.data.local.SystemPreferences
 import com.example.data.repository.TicketNumberIdCodec
@@ -35,6 +36,12 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+
+internal data class RenderedReceiptResult(
+    val bitmap: Bitmap,
+    val qrRectPx: RectF?,
+    val qrPayload: String?
+)
 
 object ReceiptImageHelper {
 
@@ -195,14 +202,16 @@ object ReceiptImageHelper {
         receipt: TicketReceiptResult,
         prefs: SystemPreferences,
         isOriginal: Boolean = receipt.reprintCount == 0,
-        onPrintOutcome: ((Boolean, String?) -> Unit)? = null
+        onPrintOutcome: ((Boolean, String?) -> Unit)? = null,
+        customJobName: String? = null
     ): Result<Unit> {
         return runCatching {
             val printManager = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager
                 ?: error("Servicio de impresión no disponible en este dispositivo.")
             val cfg = prefs.printerConfig
             val jobPrefix = if (isOriginal && receipt.reprintCount == 0) "Boleto_Original" else "Boleto_Reimp"
-            val jobName = "${jobPrefix}_${receipt.folioUuid.take(8).uppercase()}"
+            val jobName = customJobName?.takeIf { it.isNotBlank() }
+                ?: "${jobPrefix}_${receipt.folioUuid.take(8).uppercase()}"
             val mediaSize = PrintAttributes.MediaSize(
                 "THERMAL_${cfg.paperRollSize.widthMm}MM",
                 "Rollo ${cfg.paperRollSize.widthMm}mm",
@@ -214,8 +223,17 @@ object ReceiptImageHelper {
                 .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
                 .build()
 
+            var printJobRef: android.print.PrintJob? = null
             val adapter = object : PrintDocumentAdapter() {
                 private var writeCompleted = false
+                private var lastWriteError: String? = null
+                private var outcomeDispatched = false
+
+                private fun dispatchOutcomeOnce(success: Boolean, error: String?) {
+                    if (outcomeDispatched) return
+                    outcomeDispatched = true
+                    onPrintOutcome?.invoke(success, error)
+                }
 
                 override fun onLayout(
                     oldAttributes: PrintAttributes?,
@@ -241,7 +259,7 @@ object ReceiptImageHelper {
                     cancellationSignal: CancellationSignal?,
                     callback: WriteResultCallback
                 ) {
-                    val bitmap = renderReceiptBitmap(
+                    val rendered = renderReceiptBitmapWithQrRegion(
                         context = context,
                         receipt = receipt,
                         prefs = prefs,
@@ -249,6 +267,7 @@ object ReceiptImageHelper {
                         isOriginal = isOriginal,
                         includePostFooterSpace = true
                     )
+                    val bitmap = rendered.bitmap
                     val pdfDoc = PdfDocument()
                     try {
                         val pageWidthPt = cfg.paperRollSize.pdfWidthPoints
@@ -265,24 +284,37 @@ object ReceiptImageHelper {
                                 destRect,
                                 Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
                             )
+                            val qrRect = rendered.qrRectPx
+                            val qrPayload = rendered.qrPayload
+                            if (qrRect != null && !qrPayload.isNullOrBlank()) {
+                                val pdfQrRect = RectF(
+                                    qrRect.left * scale,
+                                    qrRect.top * scale,
+                                    qrRect.right * scale,
+                                    qrRect.bottom * scale
+                                )
+                                QrCodeUtility.drawVectorQrOnCanvas(page.canvas, qrPayload, pdfQrRect)
+                            }
                             pdfDoc.finishPage(page)
                         }
 
                         if (cancellationSignal?.isCanceled == true) {
+                            writeCompleted = false
+                            lastWriteError = "Impresión cancelada en el diálogo del dispositivo."
                             callback.onWriteCancelled()
-                            onPrintOutcome?.invoke(false, "Impresión cancelada en el diálogo del dispositivo.")
                             return
                         }
                         FileOutputStream(destination.fileDescriptor).use { out ->
                             pdfDoc.writeTo(out)
                         }
                         writeCompleted = true
+                        lastWriteError = null
                         callback.onWriteFinished(arrayOf(PageRange.ALL_PAGES))
-                        onPrintOutcome?.invoke(true, null)
                     } catch (e: Exception) {
                         val errMsg = e.message ?: "Error al generar boleto físico."
+                        writeCompleted = false
+                        lastWriteError = errMsg
                         callback.onWriteFailed(errMsg)
-                        onPrintOutcome?.invoke(false, errMsg)
                     } finally {
                         pdfDoc.close()
                         bitmap.recycle()
@@ -291,12 +323,20 @@ object ReceiptImageHelper {
 
                 override fun onFinish() {
                     super.onFinish()
-                    if (!writeCompleted) {
-                        onPrintOutcome?.invoke(false, "Impresión cancelada o impresora del dispositivo no seleccionada.")
+                    val jobCancelledOrFailed = runCatching {
+                        printJobRef?.isCancelled == true || printJobRef?.isFailed == true
+                    }.getOrDefault(false)
+                    if (writeCompleted && !jobCancelledOrFailed) {
+                        dispatchOutcomeOnce(true, null)
+                    } else {
+                        dispatchOutcomeOnce(
+                            false,
+                            lastWriteError ?: "Impresión cancelada o impresora del dispositivo no seleccionada."
+                        )
                     }
                 }
             }
-            printManager.print(jobName, adapter, attrs)
+            printJobRef = printManager.print(jobName, adapter, attrs)
         }
     }
 
@@ -387,14 +427,15 @@ object ReceiptImageHelper {
 
         val fontMeta = ReceiptPrintFont.fromKey(prefs.receiptFontFamily)
         val nowStr = SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault()).format(Date())
-        var y = 38f
+        var y = 6f
 
         if (isExecutive) {
             canvas.drawLine(pad, y, width - pad, y, linePaint)
-            y += 8f
+            y += 6f
             canvas.drawLine(pad, y, width - pad, y, linePaint)
-            y += 22f
+            y += 8f
         }
+        y += (-headerPaint.ascent()).coerceAtLeast(headerPaint.textSize * 0.72f)
 
         y = drawWrappedCenterLines(canvas, "COMERCIO DEMO - PRUEBA", width / 2f, y, contentMaxW, headerPaint, headerPaint.textSize * 1.22f)
         y = drawWrappedCenterLines(canvas, "FACTURA DE PRUEBA (SIN VALIDEZ)", width / 2f, y, contentMaxW, titlePaint, rowStep)
@@ -711,6 +752,16 @@ object ReceiptImageHelper {
             }
     }
 
+    /**
+     * Dedicated, system-locked monospace typeface exclusively for the printed QR verification block.
+     * Deliberately ignores user font family, size, print style, and density settings.
+     */
+    private fun resolveLockedQrTypeface(context: Context): Typeface {
+        val base = runCatching { ResourcesCompat.getFont(context, R.font.jetbrains_mono) }.getOrNull()
+            ?: Typeface.MONOSPACE
+        return Typeface.create(base, Typeface.BOLD)
+    }
+
     private fun wrapPaintText(text: String, paint: Paint, maxWidth: Float): List<String> {
         val clean = text.trim()
         if (clean.isEmpty()) return emptyList()
@@ -867,7 +918,7 @@ object ReceiptImageHelper {
             color = AndroidColor.parseColor("#94A3B8")
             strokeWidth = 2.5f
         }
-        var y = 52f
+        var y = 6f + (-titlePaint.ascent()).coerceAtLeast(titlePaint.textSize * 0.72f)
         y = drawWrappedCenterLines(canvas, prefs.customBrandName.uppercase(), width / 2f, y, contentMaxW, titlePaint, titlePaint.textSize * 1.25f)
         y = drawWrappedCenterLines(canvas, title.uppercase(), width / 2f, y, contentMaxW, subPaint, rowStep)
         if (subtitle.isNotBlank()) {
@@ -903,7 +954,23 @@ object ReceiptImageHelper {
         includeSoldNumberIds: Boolean,
         isOriginal: Boolean = receipt.reprintCount == 0,
         includePostFooterSpace: Boolean = true
-    ): Bitmap {
+    ): Bitmap = renderReceiptBitmapWithQrRegion(
+        context = context,
+        receipt = receipt,
+        prefs = prefs,
+        includeSoldNumberIds = includeSoldNumberIds,
+        isOriginal = isOriginal,
+        includePostFooterSpace = includePostFooterSpace
+    ).bitmap
+
+    internal fun renderReceiptBitmapWithQrRegion(
+        context: Context,
+        receipt: TicketReceiptResult,
+        prefs: SystemPreferences,
+        includeSoldNumberIds: Boolean,
+        isOriginal: Boolean = receipt.reprintCount == 0,
+        includePostFooterSpace: Boolean = true
+    ): RenderedReceiptResult {
         val cfg = prefs.printerConfig
         val style = cfg.printStyle
         val logoPos = if (cfg.printLogoHeader) cfg.logoPosition else com.example.data.local.BoothLogoPosition.HIDDEN
@@ -927,8 +994,11 @@ object ReceiptImageHelper {
         val rowStep = (baseSize * 1.32f).coerceAtLeast(32f)
         val postFooterPx = if (includePostFooterSpace) (cfg.feedLinesAfterPrint.coerceIn(0, 10) * rowStep).toInt() else 0
 
+        val isReprintTicket = !isOriginal || receipt.reprintCount > 0
+        val shouldRenderQr = !isReprintTicket && (cfg.printQrCode || !includeSoldNumberIds)
+        val lockedQrSizePx = ImmutableQrPrintSpec.lockedBitmapQrSizePx(cfg.paperRollSize)
         val perLineEstimate = (soldItemSize * 1.6f + if (includeSoldNumberIds) (baseSize * 1.6f) else 18f).toInt().coerceAtLeast(80)
-        val qrBlockExtra = if (cfg.printQrCode || !includeSoldNumberIds) (cfg.paperRollSize.qrSizePx + 240) else 80
+        val qrBlockExtra = if (shouldRenderQr) (lockedQrSizePx + 240) else 80
         val maxBufferHeight = (2400 + (lineCount * perLineEstimate) + (extraPromos * (rowStep.toInt() * 3)) + qrBlockExtra + postFooterPx).coerceAtLeast(2400)
 
         val rawBmp = Bitmap.createBitmap(width, maxBufferHeight, Bitmap.Config.ARGB_8888)
@@ -986,14 +1056,15 @@ object ReceiptImageHelper {
 
         val raffleDisplay = receipt.raffleName.ifBlank { prefs.customBrandName }
         val classLabel = if (receipt.boothIsExternal) "EXTERNO" else "INTERNO"
-        var y = 36f
+        // Compact top margin on physical tickets to optimize thermal paper roll consumption
+        var y = if (includeSoldNumberIds) 4f else 20f
 
         // Style 2 (Executive Framed): Top double border banner
         if (isExecutive) {
             canvas.drawLine(pad, y, width - pad, y, linePaint)
-            y += 8f
+            y += 6f
             canvas.drawLine(pad, y, width - pad, y, linePaint)
-            y += 22f
+            y += 8f
         }
 
         // 1. TOP BLOCK: Booth Logo (configured position) + Raffle Name + Booth Name + Seller Name
@@ -1006,7 +1077,7 @@ object ReceiptImageHelper {
             val left = (width - drawW) / 2f
             canvas.drawBitmap(customLogo, null, RectF(left, y, left + drawW, y + drawH), Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG))
             customLogo.recycle()
-            y += drawH + headerPaint.textSize * 1.05f
+            y += drawH + (-headerPaint.ascent()).coerceAtLeast(headerPaint.textSize * 0.72f) + 4f
             y = drawWrappedCenterLines(canvas, raffleDisplay.uppercase(), width / 2f, y, contentMaxW, headerPaint, headerPaint.textSize * 1.2f)
             y = drawWrappedCenterLines(canvas, "Puesto: ${receipt.boothName} [$classLabel]", width / 2f, y, contentMaxW, titlePaint, rowStep)
             y = drawWrappedCenterLines(canvas, "Vendedor: ${receipt.sellerName}", width / 2f, y, contentMaxW, mutedPaint, rowStep)
@@ -1031,7 +1102,7 @@ object ReceiptImageHelper {
                 textSize = (baseSize - 2f).coerceAtLeast(22f)
             }
             val textX = if (isLeftLogo) pad + drawW + 16f else width - pad - drawW - 16f
-            var ty = y + textPaintSide.textSize * 0.95f
+            var ty = y + (-textPaintSide.ascent()).coerceAtLeast(textPaintSide.textSize * 0.72f)
             wrapPaintText(raffleDisplay.uppercase(), textPaintSide, sideMaxW).forEach { ln ->
                 canvas.drawText(ln, textX, ty, textPaintSide)
                 ty += textPaintSide.textSize * 1.18f
@@ -1048,10 +1119,10 @@ object ReceiptImageHelper {
                 canvas.drawText(ln, textX, ty, infoPaint)
                 ty += infoPaint.textSize * 1.22f
             }
-            y = maxOf(y + drawH + 18f, ty + 8f)
+            y = maxOf(y + drawH + 10f, ty + 4f)
         } else {
             customLogo?.recycle()
-            y += headerPaint.textSize * 0.75f
+            y += (-headerPaint.ascent()).coerceAtLeast(headerPaint.textSize * 0.72f)
             y = drawWrappedCenterLines(canvas, raffleDisplay.uppercase(), width / 2f, y, contentMaxW, headerPaint, headerPaint.textSize * 1.2f)
             y = drawWrappedCenterLines(canvas, "Puesto: ${receipt.boothName} [$classLabel]", width / 2f, y, contentMaxW, titlePaint, rowStep)
             y = drawWrappedCenterLines(canvas, "Vendedor: ${receipt.sellerName}", width / 2f, y, contentMaxW, mutedPaint, rowStep)
@@ -1062,7 +1133,12 @@ object ReceiptImageHelper {
             y += rowStep
         }
 
-        val dateStr = SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault()).format(Date(receipt.timestamp))
+        val timeOnlyStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(receipt.timestamp))
+        val dateStr = if (receipt.drawDateDisplay.isNotBlank()) {
+            "${receipt.drawDateDisplay} $timeOnlyStr"
+        } else {
+            SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault()).format(Date(receipt.timestamp))
+        }
         y = drawWrappedCenterLines(canvas, "$dateStr • ${receipt.drawName}", width / 2f, y, contentMaxW, mutedPaint, rowStep)
         y = drawWrappedCenterLines(canvas, "#Fac: ${receipt.folioUuid.take(12).uppercase()}", width / 2f, y, contentMaxW, mutedPaint, rowStep)
         if (receipt.customerCode.isNotBlank()) {
@@ -1073,13 +1149,14 @@ object ReceiptImageHelper {
             val subPaint = Paint(titlePaint).apply { color = accentInk }
             y = drawWrappedCenterLines(canvas, sellerSubtitle, width / 2f, y, contentMaxW, subPaint, rowStep)
         }
-        if (receipt.reprintCount > 0) {
+        if (isReprintTicket) {
+            val reprintNum = receipt.reprintCount.coerceAtLeast(1)
             val warnPaint = Paint(titlePaint).apply { color = AndroidColor.parseColor("#D97706") }
-            y = drawWrappedCenterLines(canvas, "REIMPRESO #${receipt.reprintCount} • ESTADO ÚNICO VÁLIDO", width / 2f, y, contentMaxW, warnPaint, rowStep)
+            y = drawWrappedCenterLines(canvas, "REIMPRESO #$reprintNum • SIN CÓDIGO QR", width / 2f, y, contentMaxW, warnPaint, rowStep)
         }
 
-        // Exactly 1 empty line of space after subtitle (before separator & numbers header)
-        y += rowStep * 0.25f
+        // Tight transition directly below subtitle (no extra blank line before separator)
+        y = (y - rowStep + titlePaint.descent().coerceAtLeast(6f) + 6f).coerceAtLeast(y - rowStep * 0.72f)
         canvas.drawLine(pad, y, width - pad, y, linePaint)
         y += boldPaint.textSize * 1.15f
 
@@ -1164,24 +1241,24 @@ object ReceiptImageHelper {
             }
         }
 
-        if (cfg.printQrCode || !includeSoldNumberIds) {
-            // Exactly 1 empty line of space between TOTAL (or post-total promos) and the QR code
+        var renderedQrRect: RectF? = null
+        var renderedQrPayload: String? = null
+        if (shouldRenderQr) {
+            // Compact spacing above QR (removed extra blank line; QR's built-in quiet zone preserves scannability)
             y += if (hasPostTotalMeta) {
-                rowStep * 0.4f
+                4f
             } else {
-                totalPaint.descent().coerceAtLeast(8f) + rowStep
+                totalPaint.descent().coerceAtLeast(8f) + 4f
             }
-            val maxQrWidth = (width - (pad * 1.5f).toInt()).coerceAtLeast(260)
-            val qrSize = cfg.paperRollSize.qrSizePx.coerceIn(260, maxQrWidth)
+            // System-locked QR size, pure crisp module rendering, and dedicated immutable monospace font:
+            // NEVER modified by user print style, font family, font size, density, or paper roll width.
+            val qrSize = lockedQrSizePx
             val qrLeft = (width - qrSize) / 2f
+            val qrTop = y
             val qrContent = receipt.physicalQrPayload
-            val qrDarkColor = if (includeSoldNumberIds) AndroidColor.BLACK else darkInk
-            val qrBitmap = QrCodeUtility.generateQrBitmap(
+            val qrBitmap = QrCodeUtility.generateImmutablePrintQrBitmap(
                 content = qrContent,
-                sizePx = qrSize,
-                darkColor = qrDarkColor,
-                lightColor = AndroidColor.WHITE,
-                quietZoneModules = 2
+                targetSizePx = qrSize
             )
             if (qrBitmap != null) {
                 val qrPaint = Paint().apply {
@@ -1189,11 +1266,30 @@ object ReceiptImageHelper {
                     isAntiAlias = false
                     isDither = false
                 }
-                canvas.drawBitmap(qrBitmap, qrLeft, y, qrPaint)
+                canvas.drawBitmap(qrBitmap, qrLeft, qrTop, qrPaint)
                 qrBitmap.recycle()
             }
-            y += qrSize + rowStep + 6f
-            y = drawWrappedCenterLines(canvas, "QR: ${receipt.qrVerificationCode}", width / 2f, y, contentMaxW, titlePaint, rowStep)
+            renderedQrRect = RectF(qrLeft, qrTop, qrLeft + qrSize, qrTop + qrSize)
+            renderedQrPayload = qrContent
+
+            if (!includeSoldNumberIds) {
+                val qrCaptionSize = ImmutableQrPrintSpec.lockedBitmapCaptionSizePx(cfg.paperRollSize)
+                val qrCaptionStep = (qrCaptionSize * 1.32f).coerceAtLeast(30f)
+                val qrCaptionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = AndroidColor.BLACK
+                    textSize = qrCaptionSize
+                    this.typeface = resolveLockedQrTypeface(context)
+                    textAlign = Paint.Align.CENTER
+                }
+                y += qrSize + qrCaptionStep
+                y = drawWrappedCenterLines(canvas, "QR: ${receipt.qrVerificationCode}", width / 2f, y, contentMaxW, qrCaptionPaint, qrCaptionStep)
+            } else {
+                // Physical ticket: omit numeric/code QR text legend below the QR graphic
+                y += qrSize + rowStep * 0.9f
+            }
+        } else if (!hasPostTotalMeta) {
+            // Advance cleanly past TOTAL baseline when QR is omitted (e.g. reprints or QR disabled)
+            y += totalPaint.descent().coerceAtLeast(8f) + rowStep
         }
 
         val idNoticeClean = cfg.ticketIdNoticeText.trim()
@@ -1205,6 +1301,10 @@ object ReceiptImageHelper {
         }
 
         val finalHeight = (y + 32f + postFooterPx).toInt().coerceIn(320, maxBufferHeight)
-        return cropBitmapToHeight(rawBmp, width, finalHeight)
+        return RenderedReceiptResult(
+            bitmap = cropBitmapToHeight(rawBmp, width, finalHeight),
+            qrRectPx = renderedQrRect,
+            qrPayload = renderedQrPayload
+        )
     }
 }

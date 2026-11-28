@@ -1086,7 +1086,7 @@ private fun SellerPrinterConfigContent(
                 )
                 PrinterToggleRow(
                     title = "Imprimir Código QR de Verificación",
-                    subtitle = "Incluye QR con validación automática de número ganador.",
+                    subtitle = "Incluye QR legible con tamaño, grosor y fuente dedicados fijos (no modificables al ajustar el formato).",
                     checked = printQr,
                     onCheckedChange = { printQr = it },
                     tag = "printer_qr_switch"

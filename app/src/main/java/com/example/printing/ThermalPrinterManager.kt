@@ -9,17 +9,24 @@ import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.core.content.ContextCompat
 import com.example.data.local.*
 import com.example.data.repository.TicketNumberIdCodec
 import com.example.data.repository.TicketReceiptResult
+import com.example.ui.components.QrCodeUtility
 import com.example.ui.components.ReceiptImageHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.net.Inet4Address
@@ -37,6 +44,15 @@ sealed class PrintExecutionResult {
     data class DispatchedToSystemDialog(val message: String) : PrintExecutionResult()
     data class Failure(val reason: String, val isUnconfigured: Boolean = false) : PrintExecutionResult()
 }
+
+/**
+ * Aggregated outcome of printing a sequence of independent invoices (one per selected draw & date).
+ */
+data class BatchPrintOutcome(
+    val printedFolios: List<String>,
+    val failedFolios: Map<String, String>,
+    val dispatchedToSystemQueue: Boolean = false
+)
 
 data class UnprintedOriginalInvoice(
     val folioUuid: String,
@@ -186,16 +202,68 @@ object EscPosFormatter {
      */
     fun encodeFullTicketBitmapToEscPosRaster(
         source: Bitmap,
-        prefs: SystemPreferences
+        prefs: SystemPreferences,
+        qrRectOnSource: RectF? = null,
+        qrPayload: String? = null
     ): ByteArray {
         val cfg = prefs.printerConfig
         val headDots = ((cfg.paperRollSize.thermalHeadDotsWidth / 8) * 8).coerceAtLeast(384)
         val ratio = headDots.toFloat() / source.width.coerceAtLeast(1).toFloat()
         val targetH = (source.height * ratio).toInt().coerceAtLeast(24)
-        val scaled = if (source.width == headDots && source.height == targetH) {
+        var scaled = if (source.width == headDots && source.height == targetH) {
             source
         } else {
             Bitmap.createScaledBitmap(source, headDots, targetH, true)
+        }
+
+        // Stamp a 1:1 native 203-DPI pixel-exact QR directly onto the head buffer (ZERO scaling blur,
+        // ZERO fractional module aliasing) and record its exact dot bounds so PrinterDensity never
+        // alters QR module thickness.
+        var qrDotLeft = -1
+        var qrDotTop = -1
+        var qrDotRight = -1
+        var qrDotBottom = -1
+        if (qrRectOnSource != null && !qrPayload.isNullOrBlank()) {
+            val qrDotSize = ImmutableQrPrintSpec.LOCKED_THERMAL_DOTS_SIZE.coerceAtMost(headDots - 16)
+            val nativeQrBmp = QrCodeUtility.generateImmutablePrintQrBitmap(
+                content = qrPayload,
+                targetSizePx = qrDotSize
+            )
+            if (nativeQrBmp != null) {
+                if (scaled === source && !scaled.isMutable) {
+                    scaled = source.copy(Bitmap.Config.ARGB_8888, true)
+                }
+                val canvas = Canvas(scaled)
+                val clearRect = RectF(
+                    (qrRectOnSource.left * ratio - 4f).coerceAtLeast(0f),
+                    (qrRectOnSource.top * ratio - 4f).coerceAtLeast(0f),
+                    (qrRectOnSource.right * ratio + 4f).coerceAtMost(headDots.toFloat()),
+                    (qrRectOnSource.bottom * ratio + 4f).coerceAtMost(targetH.toFloat())
+                )
+                val whitePaint = Paint().apply {
+                    color = Color.WHITE
+                    style = Paint.Style.FILL
+                    isAntiAlias = false
+                }
+                canvas.drawRect(clearRect, whitePaint)
+
+                val drawSize = nativeQrBmp.width
+                val left = ((headDots - drawSize) / 2).coerceAtLeast(0)
+                val centerY = (qrRectOnSource.centerY() * ratio).toInt()
+                val top = (centerY - drawSize / 2).coerceIn(0, (targetH - drawSize).coerceAtLeast(0))
+                val crispPaint = Paint().apply {
+                    isFilterBitmap = false
+                    isAntiAlias = false
+                    isDither = false
+                }
+                canvas.drawBitmap(nativeQrBmp, left.toFloat(), top.toFloat(), crispPaint)
+                nativeQrBmp.recycle()
+
+                qrDotLeft = left
+                qrDotTop = top
+                qrDotRight = left + drawSize
+                qrDotBottom = top + drawSize
+            }
         }
 
         val widthBytes = scaled.width / 8
@@ -205,6 +273,7 @@ object EscPosFormatter {
             PrinterDensity.NORMAL -> 155.0
             PrinterDensity.DARK -> 185.0
         }
+        val lockedQrThreshold = ImmutableQrPrintSpec.LOCKED_RASTER_LUMINANCE_THRESHOLD
         val stripHeight = 192
         val singleCopyOut = ByteArrayOutputStream()
         singleCopyOut.write(CMD_INIT)
@@ -223,14 +292,17 @@ object EscPosFormatter {
                 )
             )
             for (y in yStart until (yStart + bandH)) {
+                val inQrY = qrDotTop >= 0 && y in qrDotTop until qrDotBottom
                 for (xByte in 0 until widthBytes) {
                     var byteVal = 0
                     val baseX = xByte * 8
                     for (bit in 0 until 8) {
-                        val px = scaled.getPixel(baseX + bit, y)
+                        val pxX = baseX + bit
+                        val px = scaled.getPixel(pxX, y)
                         val alpha = Color.alpha(px)
                         val lum = Color.red(px) * 0.299 + Color.green(px) * 0.587 + Color.blue(px) * 0.114
-                        if (alpha > 80 && lum < lumThreshold) {
+                        val threshold = if (inQrY && pxX in qrDotLeft until qrDotRight) lockedQrThreshold else lumThreshold
+                        if (alpha > 80 && lum < threshold) {
                             byteVal = byteVal or (1 shl (7 - bit))
                         }
                     }
@@ -258,33 +330,41 @@ object EscPosFormatter {
     }
 
     /**
-     * Selects a balanced medium, reliably scannable ESC/POS QR module size (dots per module on 203-DPI heads)
-     * across 58/76/80/112mm thermal rolls.
+     * Returns the system-locked ESC/POS QR module thickness (dots per module on 203-DPI heads).
+     * Intentionally immutable across all roll sizes, print styles, fonts, and densities so no user
+     * can modify the QR code's printed size or module thickness.
      */
+    @Suppress("UNUSED_PARAMETER")
     fun resolveAdaptiveQrModuleSize(rollSize: ThermalRollSize, payloadLength: Int): Int {
-        return when (rollSize) {
-            ThermalRollSize.MM_58 -> if (payloadLength <= 90) 6 else 5
-            ThermalRollSize.MM_76 -> if (payloadLength <= 110) 6 else 5
-            ThermalRollSize.MM_80 -> if (payloadLength <= 110) 7 else 6
-            ThermalRollSize.MM_112 -> if (payloadLength <= 120) 8 else 7
-        }
+        return ImmutableQrPrintSpec.LOCKED_ESC_POS_MODULE_SIZE
     }
 
     /**
-     * Native ESC/POS QR code command (`GS ( k`) supported by thermal printers.
+     * Native ESC/POS QR code command (`GS ( k`) with system-locked module size and clean font/bold
+     * reset so user typography, density, and size adjustments can never distort the printed QR.
      */
-    fun buildEscPosQrBytes(payload: String, moduleSize: Int = 6): ByteArray {
+    @Suppress("UNUSED_PARAMETER")
+    fun buildEscPosQrBytes(
+        payload: String,
+        moduleSize: Int = ImmutableQrPrintSpec.LOCKED_ESC_POS_MODULE_SIZE
+    ): ByteArray {
         val data = payload.toByteArray(Charsets.UTF_8)
         val storeLen = data.size + 3
         val pL = (storeLen and 0xFF).toByte()
         val pH = ((storeLen shr 8) and 0xFF).toByte()
         val ecLevel: Byte = if (data.size > 100) 0x30 else 0x31 // L (48) for long payloads, M (49) otherwise
+        val lockedModuleByte = ImmutableQrPrintSpec.LOCKED_ESC_POS_MODULE_SIZE.toByte()
         val out = ByteArrayOutputStream()
+        // Explicitly isolate QR output from any active user font, character scale, or bold emphasis
+        out.write(CMD_FONT_NORMAL)
+        out.write(CMD_FONT_A)
+        out.write(CMD_CHAR_SIZE_NORMAL)
+        out.write(CMD_BOLD_OFF)
         out.write(CMD_ALIGN_CENTER)
         // Model 2
         out.write(byteArrayOf(0x1D, 0x28, 0x6B, 0x04, 0x00, 0x31, 0x41, 0x32, 0x00))
-        // Module size (dots per module)
-        out.write(byteArrayOf(0x1D, 0x28, 0x6B, 0x03, 0x00, 0x31, 0x43, moduleSize.coerceIn(4, 12).toByte()))
+        // Locked module size (fixed dots per module — non-modifiable)
+        out.write(byteArrayOf(0x1D, 0x28, 0x6B, 0x03, 0x00, 0x31, 0x43, lockedModuleByte))
         // Error correction level
         out.write(byteArrayOf(0x1D, 0x28, 0x6B, 0x03, 0x00, 0x31, 0x45, ecLevel))
         // Store QR data
@@ -314,7 +394,12 @@ object EscPosFormatter {
         val cols = cfg.paperRollSize.columnsPerLine
         val charset = resolveCharset(cfg.characterEncoding)
         val style = cfg.printStyle
-        val dateStr = SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault()).format(Date(receipt.timestamp))
+        val timeOnlyStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(receipt.timestamp))
+        val dateStr = if (receipt.drawDateDisplay.isNotBlank()) {
+            "${receipt.drawDateDisplay} $timeOnlyStr"
+        } else {
+            SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault()).format(Date(receipt.timestamp))
+        }
         val raffleLabel = receipt.raffleName.ifBlank { prefs.customBrandName }
         val boothLabel = receipt.boothName.ifBlank { "Puesto POS" }
         val sellerLabel = receipt.sellerName.ifBlank { "Vendedor" }
@@ -417,16 +502,14 @@ object EscPosFormatter {
             if (sellerSubtitle.isNotBlank()) {
                 wrapText(sellerSubtitle, cols).forEach { writeLine(it) }
             }
-            if (receipt.reprintCount > 0) {
-                writeLine("** REIMPRESO #${receipt.reprintCount} **")
+            val isReprintTicket = !isOriginal || receipt.reprintCount > 0
+            if (isReprintTicket) {
+                val reprintNum = receipt.reprintCount.coerceAtLeast(1)
+                writeLine("** REIMPRESO #$reprintNum **")
             } else if (copyIndex > 0) {
                 writeLine("** COPIA #${copyIndex + 1} DE CONTROL **")
             }
             out.write(CMD_BOLD_OFF)
-            // Exactly 1 empty line after subtitle
-            if (sellerSubtitle.isNotBlank() || receipt.reprintCount > 0 || copyIndex > 0) {
-                out.write('\n'.code)
-            }
 
             // Draw, Date, #Fac, Customer
             out.write(CMD_ALIGN_LEFT)
@@ -500,17 +583,17 @@ object EscPosFormatter {
                 wrapText("* $promo", cols).forEach { writeLine(it) }
             }
 
-            // Scannable QR Code (contains ticket QR + per-number unique IDs)
-            if (cfg.printQrCode) {
-                out.write('\n'.code)
+            // Global security rule: NEVER print QR on reprints or duplicate copies even if printQrCode is enabled,
+            // preventing duplicate valid QR codes during prize scanning. Also omit extra top blank line above QR.
+            val allowQrOnThisCopy = cfg.printQrCode && !isReprintTicket && copyIndex == 0
+            if (allowQrOnThisCopy) {
                 val qrPayload = receipt.physicalQrPayload
-                val adaptiveModSize = resolveAdaptiveQrModuleSize(cfg.paperRollSize, qrPayload.length)
-                out.write(buildEscPosQrBytes(qrPayload, moduleSize = adaptiveModSize))
-                out.write(CMD_ALIGN_CENTER)
-                writeLine("QR: ${receipt.qrVerificationCode}")
+                val lockedModSize = resolveAdaptiveQrModuleSize(cfg.paperRollSize, qrPayload.length)
+                out.write(buildEscPosQrBytes(qrPayload, moduleSize = lockedModSize))
             }
 
             out.write(CMD_ALIGN_CENTER)
+            out.write(baseFont)
             out.write(baseFontSelect)
             val idNotice = cfg.ticketIdNoticeText.trim()
             if (idNotice.isNotBlank()) {
@@ -968,6 +1051,230 @@ object ThermalPrinterManager {
         }
     }
 
+    /**
+     * Pure helper that builds one completely independent ESC/POS ticket byte payload per receipt
+     * (each with its own header, draw name, selected date, #Fac, sold numbers/IDs, TOTAL, QR,
+     * post-footer spacing, and cut command). Never merges multiple draws or dates onto one invoice.
+     */
+    fun buildIndependentEscPosPayloadsForReceipts(
+        receipts: List<TicketReceiptResult>,
+        prefs: SystemPreferences,
+        isOriginal: Boolean
+    ): List<Pair<TicketReceiptResult, ByteArray>> = receipts.map { rec ->
+        rec to EscPosFormatter.buildTicketEscPosBytes(rec, prefs, isOriginal)
+    }
+
+    /**
+     * Prints a batch of independent invoices — strictly 1 separate physical invoice per receipt
+     * (e.g., 1 per selected draw and date in QR multi-draw replication) — safely across all
+     * printer transports:
+     * - BLUETOOTH: single RFCOMM socket session flushing each independent cut invoice sequentially
+     *   with a settle pause so consecutive tickets never drop on RFCOMM reconnects.
+     * - NETWORK_TCP: sequential independent invoice streaming with automatic reconnect fallback.
+     * - SYSTEM_PRINT: sequential chained PrintManager dialogs (`Factura 1/N`, `2/N`, ...) driven by
+     *   `onFinish()` so dialogs never collide on screen.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun printMultipleIndependentTickets(
+        context: Context,
+        receipts: List<TicketReceiptResult>,
+        prefs: SystemPreferences,
+        isOriginal: Boolean,
+        onTicketPrinted: (TicketReceiptResult) -> Unit = {},
+        onTicketFailed: (TicketReceiptResult, String) -> Unit = { _, _ -> },
+        onSystemQueueCompleted: ((printedCount: Int, failedCount: Int) -> Unit)? = null
+    ): BatchPrintOutcome {
+        if (receipts.isEmpty()) {
+            return BatchPrintOutcome(emptyList(), emptyMap())
+        }
+        val cfg = prefs.printerConfig
+        if (!cfg.isConfigured || cfg.connectionType == PrinterConnectionType.NONE) {
+            val reason = "Impresora no configurada en el dispositivo."
+            receipts.forEach { onTicketFailed(it, reason) }
+            return BatchPrintOutcome(
+                printedFolios = emptyList(),
+                failedFolios = receipts.associate { it.folioUuid to reason }
+            )
+        }
+
+        return when (cfg.connectionType) {
+            PrinterConnectionType.NONE -> {
+                val reason = "Impresora no configurada en el dispositivo."
+                receipts.forEach { onTicketFailed(it, reason) }
+                BatchPrintOutcome(emptyList(), receipts.associate { it.folioUuid to reason })
+            }
+
+            PrinterConnectionType.BLUETOOTH -> withContext(Dispatchers.IO) {
+                val printed = mutableListOf<String>()
+                val failed = linkedMapOf<String, String>()
+                if (!hasBluetoothConnectPermission(context)) {
+                    val reason = "Falta permiso de Bluetooth para conectar con la impresora."
+                    receipts.forEach {
+                        failed[it.folioUuid] = reason
+                        onTicketFailed(it, reason)
+                    }
+                    return@withContext BatchPrintOutcome(printed, failed)
+                }
+                val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+                val adapter = btManager?.adapter ?: @Suppress("DEPRECATION") BluetoothAdapter.getDefaultAdapter()
+                if (adapter == null) {
+                    val reason = "Adaptador Bluetooth no disponible en este dispositivo."
+                    receipts.forEach {
+                        failed[it.folioUuid] = reason
+                        onTicketFailed(it, reason)
+                    }
+                    return@withContext BatchPrintOutcome(printed, failed)
+                }
+                if (!adapter.isEnabled) {
+                    val reason = "Bluetooth apagado: enciéndalo para imprimir."
+                    receipts.forEach {
+                        failed[it.folioUuid] = reason
+                        onTicketFailed(it, reason)
+                    }
+                    return@withContext BatchPrintOutcome(printed, failed)
+                }
+
+                // Pre-render each independent invoice payload before opening BT link
+                val payloads = receipts.map { rec ->
+                    rec to buildDirectThermalTicketPayload(context, rec, prefs, isOriginal)
+                }
+                val mac = cfg.bluetoothAddress.trim()
+                val connectErr = runCatching {
+                    val device = adapter.getRemoteDevice(mac)
+                    val socket = device.createRfcommSocketToServiceRecord(SPP_UUID)
+                    socket.use { sock ->
+                        runCatching { adapter.cancelDiscovery() }
+                        sock.connect()
+                        val out = sock.outputStream
+                        payloads.forEachIndexed { idx, (rec, bytes) ->
+                            out.write(bytes)
+                            out.flush()
+                            printed.add(rec.folioUuid)
+                            onTicketPrinted(rec)
+                            if (idx < payloads.lastIndex) {
+                                // Allow thermal head to finish feeding & cutting independent invoice before next
+                                delay(450L)
+                            }
+                        }
+                    }
+                }.exceptionOrNull()
+
+                if (connectErr != null) {
+                    val reason = "Impresora Bluetooth apagada o inaccesible ($mac): ${connectErr.localizedMessage ?: "sin conexión"}."
+                    val printedSet = printed.toSet()
+                    receipts.filter { it.folioUuid !in printedSet }.forEach { rec ->
+                        failed[rec.folioUuid] = reason
+                        onTicketFailed(rec, reason)
+                    }
+                }
+                BatchPrintOutcome(printed, failed)
+            }
+
+            PrinterConnectionType.NETWORK_TCP -> withContext(Dispatchers.IO) {
+                val printed = mutableListOf<String>()
+                val failed = linkedMapOf<String, String>()
+                val cleanHost = cfg.networkHost.trim()
+                if (cleanHost.isBlank()) {
+                    val reason = "Dirección IP de impresora de red vacía."
+                    receipts.forEach {
+                        failed[it.folioUuid] = reason
+                        onTicketFailed(it, reason)
+                    }
+                    return@withContext BatchPrintOutcome(printed, failed)
+                }
+                val safePort = cfg.networkPort.coerceIn(1, 65535)
+                val payloads = receipts.map { rec ->
+                    rec to buildDirectThermalTicketPayload(context, rec, prefs, isOriginal)
+                }
+                var abortReason: String? = null
+                for ((idx, pair) in payloads.withIndex()) {
+                    val (rec, bytes) = pair
+                    if (abortReason != null) {
+                        failed[rec.folioUuid] = abortReason
+                        onTicketFailed(rec, abortReason)
+                        continue
+                    }
+                    when (val res = sendBytesOverTcp(cleanHost, safePort, bytes)) {
+                        is PrintExecutionResult.Success -> {
+                            printed.add(rec.folioUuid)
+                            onTicketPrinted(rec)
+                            if (idx < payloads.lastIndex) {
+                                delay(300L)
+                            }
+                        }
+                        is PrintExecutionResult.Failure -> {
+                            abortReason = res.reason
+                            failed[rec.folioUuid] = res.reason
+                            onTicketFailed(rec, res.reason)
+                        }
+                        is PrintExecutionResult.DispatchedToSystemDialog -> Unit
+                    }
+                }
+                BatchPrintOutcome(printed, failed)
+            }
+
+            PrinterConnectionType.SYSTEM_PRINT -> withContext(Dispatchers.Main) {
+                val total = receipts.size
+                val mainHandler = Handler(Looper.getMainLooper())
+                var printedCount = 0
+                var failedCount = 0
+
+                fun buildJobName(index: Int, rec: TicketReceiptResult): String {
+                    val safeDraw = rec.drawName.replace(Regex("[^A-Za-z0-9]+"), "_").trim('_').take(16)
+                    val safeDate = rec.drawDateKey.ifBlank {
+                        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(rec.timestamp))
+                    }
+                    return "Factura_${index + 1}de${total}_${safeDraw}_${safeDate}_${rec.folioUuid.take(6).uppercase(Locale.US)}"
+                }
+
+                fun dispatchNext(index: Int) {
+                    if (index >= total) {
+                        onSystemQueueCompleted?.invoke(printedCount, failedCount)
+                        return
+                    }
+                    val rec = receipts[index]
+                    val printResult = ReceiptImageHelper.printPhysicalTicket(
+                        context = context,
+                        receipt = rec,
+                        prefs = prefs,
+                        isOriginal = isOriginal,
+                        customJobName = buildJobName(index, rec),
+                        onPrintOutcome = { success, errMsg ->
+                            if (success) {
+                                printedCount++
+                                onTicketPrinted(rec)
+                            } else {
+                                failedCount++
+                                onTicketFailed(rec, errMsg ?: "Impresión cancelada o impresora inaccesible.")
+                            }
+                            if (index + 1 < total) {
+                                mainHandler.postDelayed({ dispatchNext(index + 1) }, 260L)
+                            } else {
+                                onSystemQueueCompleted?.invoke(printedCount, failedCount)
+                            }
+                        }
+                    )
+                    if (printResult.isFailure) {
+                        val errMsg = printResult.exceptionOrNull()?.message
+                            ?: "No se pudo abrir el servicio de impresión del dispositivo."
+                        for (remIdx in index until total) {
+                            failedCount++
+                            onTicketFailed(receipts[remIdx], errMsg)
+                        }
+                        onSystemQueueCompleted?.invoke(printedCount, failedCount)
+                    }
+                }
+
+                dispatchNext(0)
+                BatchPrintOutcome(
+                    printedFolios = emptyList(),
+                    failedFolios = emptyMap(),
+                    dispatchedToSystemQueue = true
+                )
+            }
+        }
+    }
+
     private fun buildDirectThermalTicketPayload(
         context: Context,
         receipt: TicketReceiptResult,
@@ -978,7 +1285,7 @@ object ThermalPrinterManager {
         // Render full TrueType bitmap -> ESC/POS raster so all 5 fonts, configured sizes (10/12/14/16sp),
         // roll width, logo position, and enlarged TOTAL line print faithfully on Bluetooth/TCP printers.
         val rasterBytes = runCatching {
-            val bmp = ReceiptImageHelper.renderReceiptBitmap(
+            val rendered = ReceiptImageHelper.renderReceiptBitmapWithQrRegion(
                 context = context,
                 receipt = receipt,
                 prefs = prefs,
@@ -987,9 +1294,14 @@ object ThermalPrinterManager {
                 includePostFooterSpace = false
             )
             try {
-                EscPosFormatter.encodeFullTicketBitmapToEscPosRaster(bmp, prefs)
+                EscPosFormatter.encodeFullTicketBitmapToEscPosRaster(
+                    source = rendered.bitmap,
+                    prefs = prefs,
+                    qrRectOnSource = rendered.qrRectPx,
+                    qrPayload = rendered.qrPayload
+                )
             } finally {
-                bmp.recycle()
+                rendered.bitmap.recycle()
             }
         }.getOrNull()
         if (rasterBytes != null && rasterBytes.isNotEmpty()) {
