@@ -31,6 +31,7 @@ import com.example.data.local.DrawEntity
 import com.example.data.local.NumberRuleEntity
 import com.example.data.local.UserRole
 import com.example.data.repository.DailyDrawRegistryBuilder
+import com.example.data.repository.FiveDayRiskAutoRestrictEngine
 import com.example.data.repository.RestrictedNumberValidator
 import com.example.data.repository.SellerWinnersSearchEngine
 import com.example.data.repository.TicketNumberIdCodec
@@ -135,6 +136,27 @@ fun DashboardAndRiskScreen(
     val restrictedSet = remember(rulesMap) {
         rulesMap.filterValues { it.isRestricted }.keys
     }
+    val selectedDrawFiveDayRisk = remember(
+        uiState.activeTenantId,
+        selectedDraw,
+        uiState.tickets,
+        todayStartMillis,
+        effectiveTimeZone.id
+    ) {
+        if (uiState.activeTenantId != SecurityConstants.TENANT_INTERNAL || selectedDraw == null) {
+            null
+        } else {
+            FiveDayRiskAutoRestrictEngine.evaluateInternalDraws(
+                draws = listOf(selectedDraw),
+                tickets = uiState.tickets,
+                serverNowMillis = todayStartMillis,
+                timeZone = effectiveTimeZone
+            ).firstOrNull()
+        }
+    }
+    val autoRestrictedPairs = remember(uiState.systemPrefs.autoRiskRestrictedPairsCsv) {
+        FiveDayRiskAutoRestrictEngine.decodeAutoRestrictedPairs(uiState.systemPrefs.autoRiskRestrictedPairsCsv)
+    }
 
     val totalGrossSales = remember(validScopedTickets) { validScopedTickets.sumOf { it.amount } }
     val drawMap = remember(uiState.scopedDraws) { uiState.scopedDraws.associateBy { it.id } }
@@ -175,44 +197,38 @@ fun DashboardAndRiskScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        contentPadding = if (selectedSubTab == 0) {
+            PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+        } else {
+            PaddingValues(16.dp)
+        },
+        verticalArrangement = Arrangement.spacedBy(if (selectedSubTab == 0) 6.dp else 14.dp)
     ) {
         // Multi-Tenant Supervisory Switcher (Owner & Management)
         if (isExecutive && uiState.tenants.size > 1) {
             item {
-                ElevatedCard(shape = MaterialTheme.shapes.medium) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(Icons.Default.Hub, contentDescription = null, tint = ImperialTeal, modifier = Modifier.size(18.dp))
-                            Text(
-                                text = "Supervisión Multi-Tenant SaaS (Entorno Aislado)",
-                                style = MaterialTheme.typography.titleSmall
+                SystemTitledPanel(
+                    title = "Supervisión Multi-Tenant SaaS",
+                    subtitle = "Entorno aislado por organización",
+                    icon = Icons.Default.Hub,
+                    headerColor = MaterialTheme.colorScheme.primary
+                ) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(uiState.tenants) { tenant ->
+                            FilterChip(
+                                selected = uiState.activeTenantId == tenant.tenantId,
+                                onClick = { viewModel.switchSupervisoryTenant(tenant.tenantId) },
+                                label = {
+                                    Text(if (tenant.isInternal) "Corporativo Interno" else "SaaS: ${tenant.name}")
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        if (tenant.isInternal) Icons.Default.Business else Icons.Default.CloudDone,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             )
-                        }
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(uiState.tenants) { tenant ->
-                                FilterChip(
-                                    selected = uiState.activeTenantId == tenant.tenantId,
-                                    onClick = { viewModel.switchSupervisoryTenant(tenant.tenantId) },
-                                    label = {
-                                        Text(if (tenant.isInternal) "Corporativo Interno" else "SaaS: ${tenant.name}")
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            if (tenant.isInternal) Icons.Default.Business else Icons.Default.CloudDone,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                )
-                            }
                         }
                     }
                 }
@@ -226,9 +242,13 @@ fun DashboardAndRiskScreen(
                     selected = selectedSubTab == 0,
                     onClick = { selectedSubTab = 0 },
                     shape = SegmentedButtonDefaults.itemShape(0, 3),
+                    icon = {},
                     modifier = Modifier.testTag("tab_risk_matrix")
                 ) {
-                    Text("Matriz 00–99", maxLines = 1)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Icon(Icons.Default.GridView, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Text("Matriz", maxLines = 1)
+                    }
                 }
                 SegmentedButton(
                     selected = selectedSubTab == 1,
@@ -239,215 +259,77 @@ fun DashboardAndRiskScreen(
                         }
                     },
                     shape = SegmentedButtonDefaults.itemShape(1, 3),
+                    icon = {},
                     modifier = Modifier.testTag("tab_analytics_ai")
                 ) {
-                    Text("P&L e IA", maxLines = 1)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Icon(Icons.Default.Insights, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Text("P&L e IA", maxLines = 1)
+                    }
                 }
                 SegmentedButton(
                     selected = selectedSubTab == 2,
                     onClick = { selectedSubTab = 2 },
                     shape = SegmentedButtonDefaults.itemShape(2, 3),
+                    icon = {},
                     modifier = Modifier.testTag("tab_consolidation_risk")
                 ) {
-                    Text("Macro/Riesgo", maxLines = 1)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Icon(Icons.Default.Shield, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Text("Riesgo", maxLines = 1)
+                    }
                 }
             }
         }
 
         if (selectedSubTab == 0) {
-            // KPI Cards Grid (responsive 2-column row)
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    StatMetricCard(
-                        title = "Ventas Brutas",
-                        value = formatMoney(totalGrossSales),
-                        subtitle = "${validScopedTickets.size} jugadas activas",
-                        icon = Icons.Default.PointOfSale,
-                        accentColor = ImperialTeal,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (isOwner) {
-                        StatMetricCard(
-                            title = "Ganancia Neta Final",
-                            value = formatMoney(totalNetProfit),
-                            subtitle = "Acceso exclusivo Dueño",
-                            icon = Icons.Default.TrendingUp,
-                            accentColor = if (totalNetProfit >= 0) RiskGreen else RiskRed,
-                            modifier = Modifier.weight(1f)
-                        )
-                    } else {
-                        StatMetricCard(
-                            title = "Puestos Activos",
-                            value = "${uiState.scopedBooths.count { !it.isSuspended }}/${uiState.scopedBooths.size}",
-                            subtitle = "${uiState.scopedDraws.count { !it.isClosed }} sorteos abiertos",
-                            icon = Icons.Default.Storefront,
-                            accentColor = BurnishedGold,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-
-            if (isExecutive) {
+            // Optical 00-99 Risk Matrix placed immediately at top with compact single-screen layout
+            if (canViewRiskMatrix) {
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        StatMetricCard(
-                            title = "Capital Banca",
-                            value = formatMoney(uiState.systemPrefs.capitalBancaBalance),
-                            subtitle = "Separado de utilidades",
-                            icon = Icons.Default.AccountBalanceWallet,
-                            accentColor = BurnishedGold,
-                            modifier = Modifier.weight(1f)
-                        )
-                        StatMetricCard(
-                            title = "Caja Prestaciones",
-                            value = formatMoney(uiState.systemPrefs.benefitsReserveBalance),
-                            subtitle = "Reserva laboral RRHH",
-                            icon = Icons.Default.Savings,
-                            accentColor = RiskGreen,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-
-            // Owner Master Control Panel
-            if (isOwner) {
-                item {
-                    Surface(
-                        shape = MaterialTheme.shapes.large,
-                        color = MidnightNavy,
-                        border = BorderStroke(1.dp, BurnishedGold.copy(alpha = 0.6f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier.fillMaxWidth()
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isExecutive) "Matriz General 00–99" else "Matriz de Riesgo 00–99",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (isExecutive) {
+                                    "Premio completo (${drawMultiplier.toInt()}x) • ${selectedDraw?.name ?: "-"} • $selectedMatrixDateDisplay"
+                                } else {
+                                    "Premio completo (${drawMultiplier.toInt()}x) • $selectedMatrixDateDisplay • Toque un nº"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (canManageRiskRules) {
+                            FilledTonalButton(
+                                onClick = { showThresholdDialog = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 34.dp)
+                                    .testTag("configure_risk_thresholds_btn")
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = BurnishedGoldLight)
-                                    Text(
-                                        text = "Panel de Control Maestro (Dueño • 2FA)",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = Color.White
-                                    )
-                                }
-                                Surface(
-                                    color = if (uiState.systemPrefs.globalOperationsPaused) RiskRed else RiskGreen,
-                                    shape = RoundedCornerShape(6.dp)
-                                ) {
-                                    Text(
-                                        text = if (uiState.systemPrefs.globalOperationsPaused) "PAUSADO" else "OPERATIVO",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color.White,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                    )
-                                }
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Button(
-                                    onClick = {
-                                        showOwner2FaAction = if (uiState.systemPrefs.globalOperationsPaused) "RESUME" else "PAUSE"
-                                    },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = if (uiState.systemPrefs.globalOperationsPaused) RiskGreen else RiskRed
-                                    ),
-                                    modifier = Modifier.weight(1f).testTag("owner_pause_ops_btn")
-                                ) {
-                                    Icon(
-                                        if (uiState.systemPrefs.globalOperationsPaused) Icons.Default.PlayArrow else Icons.Default.PauseCircle,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(if (uiState.systemPrefs.globalOperationsPaused) "Reanudar" else "Pausar Ops")
-                                }
-
-                                OutlinedButton(
-                                    onClick = { showOwner2FaAction = "BACKUP" },
-                                    border = BorderStroke(1.dp, BurnishedGoldLight),
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = BurnishedGoldLight),
-                                    modifier = Modifier.weight(1f).testTag("owner_backup_btn")
-                                ) {
-                                    Icon(Icons.Default.Backup, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Respaldo E2EE")
-                                }
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                val lastBackupStr = if (uiState.systemPrefs.lastBackupTimestamp > 0L) {
-                                    SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()).format(Date(uiState.systemPrefs.lastBackupTimestamp))
-                                } else "Pendiente"
-                                Text(
-                                    text = "Límite retiro: ${formatMoney(uiState.systemPrefs.withdrawalLimit)} • Respaldo: $lastBackupStr",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White.copy(alpha = 0.8f)
-                                )
-                                TextButton(
-                                    onClick = { showOwner2FaAction = "WITHDRAWAL" },
-                                    modifier = Modifier.testTag("owner_withdrawal_limit_btn")
-                                ) {
-                                    Text("Ajustar Límite", color = BurnishedGoldLight)
-                                }
+                                Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Umbrales", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
                 }
-            }
 
-            // Optical 00-99 Risk Matrix (Management, Owner, External Admin, and read-only for Internal Admin)
-            if (canViewRiskMatrix) {
+                // Draw Selector Chips (Sorted by cutoff hour ascending, compact height for single-screen fit)
                 item {
-                    SectionHeader(
-                        title = if (isExecutive) "Matriz General y Óptica 00–99" else "Matriz Óptica de Riesgo 00–99",
-                        subtitle = if (isExecutive) {
-                            "Suma macro de todos los puestos • Sorteo ${selectedDraw?.name ?: "-"} (${selectedDraw?.cutoffTime ?: "--:--"}) • Fecha $selectedMatrixDateDisplay"
-                        } else if (canManageRiskRules) {
-                            "Premio por número (${drawMultiplier.toInt()}x) • Fecha $selectedMatrixDateDisplay • Toque un número para restringir"
-                        } else {
-                            "Premio vendido (${drawMultiplier.toInt()}x) en tus puestos • Fecha $selectedMatrixDateDisplay"
-                        },
-                        action = if (canManageRiskRules) {
-                            {
-                                FilledTonalButton(
-                                    onClick = { showThresholdDialog = true },
-                                    modifier = Modifier.testTag("configure_risk_thresholds_btn")
-                                ) {
-                                    Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Umbrales")
-                                }
-                            }
-                        } else null
-                    )
-                }
-
-                // Draw Selector Chips (Sorted by cutoff hour ascending)
-                item {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         items(sortedScopedDraws, key = { it.id }) { draw ->
                             val drawColor = Color(draw.colorHex)
                             val isSelected = selectedDraw?.id == draw.id
@@ -457,11 +339,16 @@ fun DashboardAndRiskScreen(
                                     selectedDrawId = draw.id
                                     tappedNumber = null
                                 },
-                                label = { Text("${draw.name} (${draw.cutoffTime} • ${draw.payoutMultiplier.toInt()}x)") },
+                                label = {
+                                    Text(
+                                        text = "${draw.name} (${draw.cutoffTime} • ${draw.payoutMultiplier.toInt()}x)",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                },
                                 leadingIcon = {
                                     Box(
                                         modifier = Modifier
-                                            .size(10.dp)
+                                            .size(8.dp)
                                             .clip(CircleShape)
                                             .background(drawColor)
                                     )
@@ -478,13 +365,15 @@ fun DashboardAndRiskScreen(
                                     borderColor = matrixPalette.unsoldBorder,
                                     selectedBorderColor = matrixPalette.chipSelectedBg
                                 ),
-                                modifier = Modifier.testTag("risk_matrix_draw_${draw.id}")
+                                modifier = Modifier
+                                    .height(30.dp)
+                                    .testTag("risk_matrix_draw_${draw.id}")
                             )
                         }
                     }
                 }
 
-                // Date & Draw Cutoff Search Bar (Current Date by default + searchable by any date)
+                // Compact Date & Draw Cutoff Search Bar
                 item {
                     NumberMatrixDateSearchBar(
                         selectedDateMillis = selectedMatrixDateMillis,
@@ -501,12 +390,109 @@ fun DashboardAndRiskScreen(
                             "Macro: $activeBoothsInMatrix/${uiState.scopedBooths.size} puestos"
                         } else {
                             "$activeBoothsInMatrix/${uiState.scopedBooths.size} puestos"
-                        }
+                        },
+                        consultedAtMillis = serverNowMillis,
+                        compactConsultedTimeInline = true
                     )
                 }
 
-                // Overall Business Risk Indicator Banner + Unified Matrix KPIs & Controls
                 if (selectedDraw != null) {
+                    // Compact Draw Matrix KPIs
+                    item {
+                        NumberMatrixKpiRow(
+                            totalSold = drawGrossSales,
+                            totalPlays = drawTotalPlays,
+                            multiplierSubtitle = "Premio ${drawMultiplier.toInt()}x",
+                            maxCellPrize = currentMaxExposure,
+                            distinctNumbersSold = distinctNumbersSold,
+                            palette = matrixPalette,
+                            compact = true
+                        )
+                    }
+
+                    // Compact Mode Toggle (Matriz 00-99 vs Vendidos) + Adaptive Risk Legend
+                    item {
+                        NumberMatrixModeAndLegendRow(
+                            onlySoldNumbers = onlySoldNumbers,
+                            distinctNumbersSold = distinctNumbersSold,
+                            onToggleOnlySold = { onlySoldNumbers = it },
+                            palette = matrixPalette,
+                            legendItems = listOf(
+                                MatrixLegendItem(matrixPalette.soldCellBg, "Vendido"),
+                                MatrixLegendItem(RiskAmber, "Medio"),
+                                MatrixLegendItem(RiskRed, "Riesgo"),
+                                MatrixLegendItem(RestrictedPurple, "Rest.", isBold = false)
+                            ),
+                            filterAllTestTag = "risk_matrix_filter_all",
+                            filterSoldTestTag = "risk_matrix_filter_sold",
+                            compact = true
+                        )
+                    }
+
+                    // Unified 10x10 Adaptive Grid (Full Prize Totals, Single-Screen Fit) OR Sold-Only Ranked List
+                    item {
+                        if (!onlySoldNumbers) {
+                            NumberMatrixGrid00To99(
+                                matrixMap = matrixMap,
+                                restrictedSet = restrictedSet,
+                                inspectedNumber = tappedNumber,
+                                maxCellPrize = currentMaxExposure,
+                                palette = matrixPalette,
+                                cellTestTagPrefix = "matrix_cell_",
+                                gridTestTag = "risk_matrix_grid_00_99",
+                                cellHeightDp = 32f,
+                                gridPaddingDp = 3f,
+                                rowSpacingDp = 2f,
+                                colSpacingDp = 1.5f,
+                                onCellClick = { numKey -> tappedNumber = numKey },
+                                cellStyleProvider = { _, summary, isRestricted, isInspected ->
+                                    riskAwareNumberMatrixCellStyle(
+                                        palette = matrixPalette,
+                                        draw = selectedDraw,
+                                        summary = summary,
+                                        maxCellPrize = currentMaxExposure,
+                                        isRestricted = isRestricted,
+                                        isInspected = isInspected
+                                    )
+                                }
+                            )
+                        } else {
+                            NumberMatrixSoldList(
+                                matrixMap = matrixMap,
+                                restrictedSet = restrictedSet,
+                                inspectedNumber = tappedNumber,
+                                maxCellPrize = currentMaxExposure,
+                                prizeMultiplierLabel = "Premio (${drawMultiplier.toInt()}x)",
+                                emptyMessage = "Sin números vendidos en ${selectedDraw.name} (${selectedDraw.cutoffTime}) el $selectedMatrixDateDisplay.",
+                                palette = matrixPalette,
+                                rowTestTagPrefix = "risk_matrix_sold_row_",
+                                onRowClick = { numKey -> tappedNumber = numKey },
+                                badgeStyleProvider = { entry ->
+                                    val st = riskAwareNumberMatrixCellStyle(
+                                        palette = matrixPalette,
+                                        draw = selectedDraw,
+                                        summary = entry,
+                                        maxCellPrize = currentMaxExposure,
+                                        isRestricted = entry.number in restrictedSet,
+                                        isInspected = false
+                                    )
+                                    st.backgroundColor to st.numberTextColor
+                                },
+                                riskBadgeLabelProvider = { entry ->
+                                    when {
+                                        entry.totalEquivalentPrize >= selectedDraw.maxTotalRiskCap ||
+                                            entry.totalEquivalentPrize >= selectedDraw.maxTotalRiskCap * 0.85 ||
+                                            entry.totalAmount >= selectedDraw.redThreshold -> "RIESGO" to RiskRed
+                                        entry.totalEquivalentPrize >= selectedDraw.maxTotalRiskCap * 0.50 ||
+                                            entry.totalAmount >= selectedDraw.amberThreshold -> "MEDIO" to RiskAmber
+                                        else -> null
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    // Overall Business Risk Indicator Banner (positioned below matrix so full 00-99 grid fits in one screen)
                     item {
                         ElevatedCard(
                             shape = MaterialTheme.shapes.medium,
@@ -578,7 +564,7 @@ fun DashboardAndRiskScreen(
                                         )
                                     }
                                     Text(
-                                        text = "Cada celda muestra el premio resultante (Total vendido × ${drawMultiplier.toInt()}x); ningún número puede exceder ${formatMoney(selectedDraw.maxTotalRiskCap)}.",
+                                        text = "Cada celda muestra el premio total completo (Total vendido × ${drawMultiplier.toInt()}x); ningún número puede exceder ${formatMoney(selectedDraw.maxTotalRiskCap)}.",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -599,92 +585,330 @@ fun DashboardAndRiskScreen(
                         }
                     }
 
-                    // Draw Matrix KPIs (same configuration as Seller Matrix)
-                    item {
-                        NumberMatrixKpiRow(
-                            totalSold = drawGrossSales,
-                            totalPlays = drawTotalPlays,
-                            multiplierSubtitle = "Premio ${drawMultiplier.toInt()}x",
-                            maxCellPrize = currentMaxExposure,
-                            distinctNumbersSold = distinctNumbersSold,
-                            palette = matrixPalette
-                        )
-                    }
-
-                    // Mode Toggle (Matriz 00-99 vs Vendidos) + Adaptive Risk Legend
-                    item {
-                        NumberMatrixModeAndLegendRow(
-                            onlySoldNumbers = onlySoldNumbers,
-                            distinctNumbersSold = distinctNumbersSold,
-                            onToggleOnlySold = { onlySoldNumbers = it },
-                            palette = matrixPalette,
-                            legendItems = listOf(
-                                MatrixLegendItem(matrixPalette.soldCellBg, "Vendido"),
-                                MatrixLegendItem(RiskAmber, "Medio"),
-                                MatrixLegendItem(RiskRed, "Riesgo"),
-                                MatrixLegendItem(RestrictedPurple, "Rest.", isBold = false)
-                            ),
-                            filterAllTestTag = "risk_matrix_filter_all",
-                            filterSoldTestTag = "risk_matrix_filter_sold"
-                        )
-                    }
-
-                    // Unified 10x10 Adaptive Grid OR Sold-Only Ranked List
-                    item {
-                        if (!onlySoldNumbers) {
-                            NumberMatrixGrid00To99(
-                                matrixMap = matrixMap,
-                                restrictedSet = restrictedSet,
-                                inspectedNumber = tappedNumber,
-                                maxCellPrize = currentMaxExposure,
-                                palette = matrixPalette,
-                                cellTestTagPrefix = "matrix_cell_",
-                                gridTestTag = "risk_matrix_grid_00_99",
-                                onCellClick = { numKey -> tappedNumber = numKey },
-                                cellStyleProvider = { _, summary, isRestricted, isInspected ->
-                                    riskAwareNumberMatrixCellStyle(
-                                        palette = matrixPalette,
-                                        draw = selectedDraw,
-                                        summary = summary,
-                                        maxCellPrize = currentMaxExposure,
-                                        isRestricted = isRestricted,
-                                        isInspected = isInspected
+                    // Internal 5-Day Financial Risk Auto-Restriction Summary (Top 2 highest avg-prize numbers, Sistema vs Dueño)
+                    if (selectedDrawFiveDayRisk != null) {
+                        item {
+                            val top2 = selectedDrawFiveDayRisk.topTwoAutoRestricted
+                            val windowLabel = if (selectedDrawFiveDayRisk.windowDateKeys.size >= 2) {
+                                "${selectedDrawFiveDayRisk.windowDateKeys.first()} → ${selectedDrawFiveDayRisk.windowDateKeys.last()}"
+                            } else {
+                                "Últimos 5 días"
+                            }
+                            val activeRestrictedRules = remember(rulesMap) {
+                                rulesMap.values
+                                    .filter { it.isRestricted }
+                                    .sortedWith(
+                                        compareBy<NumberRuleEntity> { if (it.isSystemAutoRestricted) 0 else 1 }
+                                            .thenBy { it.number }
                                     )
-                                }
-                            )
-                        } else {
-                            NumberMatrixSoldList(
-                                matrixMap = matrixMap,
-                                restrictedSet = restrictedSet,
-                                inspectedNumber = tappedNumber,
-                                maxCellPrize = currentMaxExposure,
-                                prizeMultiplierLabel = "Premio (${drawMultiplier.toInt()}x)",
-                                emptyMessage = "Sin números vendidos en ${selectedDraw.name} (${selectedDraw.cutoffTime}) el $selectedMatrixDateDisplay.",
-                                palette = matrixPalette,
-                                rowTestTagPrefix = "risk_matrix_sold_row_",
-                                onRowClick = { numKey -> tappedNumber = numKey },
-                                badgeStyleProvider = { entry ->
-                                    val st = riskAwareNumberMatrixCellStyle(
-                                        palette = matrixPalette,
-                                        draw = selectedDraw,
-                                        summary = entry,
-                                        maxCellPrize = currentMaxExposure,
-                                        isRestricted = entry.number in restrictedSet,
-                                        isInspected = false
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = RestrictedPurple.copy(alpha = 0.09f),
+                                border = BorderStroke(1.dp, RestrictedPurple.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("risk_five_day_auto_restrict_card")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Shield,
+                                                contentDescription = "Prevención de riesgo financiero 5 días",
+                                                tint = RestrictedPurple,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Text(
+                                                text = "Auto-Restricción Riesgo (5 días • Top 2)",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Text(
+                                            text = windowLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = RestrictedPurple,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                    Text(
+                                        text = "Máx. 2 números automáticos por sorteo (Sistema). Los restringidos por el Dueño se mantienen.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
-                                    st.backgroundColor to st.numberTextColor
-                                },
-                                riskBadgeLabelProvider = { entry ->
-                                    when {
-                                        entry.totalEquivalentPrize >= selectedDraw.maxTotalRiskCap ||
-                                            entry.totalEquivalentPrize >= selectedDraw.maxTotalRiskCap * 0.85 ||
-                                            entry.totalAmount >= selectedDraw.redThreshold -> "RIESGO" to RiskRed
-                                        entry.totalEquivalentPrize >= selectedDraw.maxTotalRiskCap * 0.50 ||
-                                            entry.totalAmount >= selectedDraw.amberThreshold -> "MEDIO" to RiskAmber
-                                        else -> null
+                                    if (top2.isEmpty()) {
+                                        Text(
+                                            text = "Sin números con ventas registradas en las 5 matrices de ${selectedDraw.name} durante los últimos 5 días.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    } else {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            top2.forEachIndexed { idx, stat ->
+                                                val rule = rulesMap[stat.number]
+                                                val isMarkedRestricted = rule?.isRestricted == true ||
+                                                    (selectedDraw.id to stat.number) in autoRestrictedPairs
+                                                val originLabel = when {
+                                                    rule?.isOwnerRestricted == true -> "Agregado por: Dueño"
+                                                    rule?.isSystemAutoRestricted == true || (selectedDraw.id to stat.number) in autoRestrictedPairs ->
+                                                        "Agregado por: Sistema"
+                                                    else -> "Pendiente de aplicar"
+                                                }
+                                                val originColor = if (rule?.isOwnerRestricted == true) BurnishedGold else RestrictedPurple
+                                                Surface(
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    color = MaterialTheme.colorScheme.surface,
+                                                    border = BorderStroke(
+                                                        1.dp,
+                                                        if (isMarkedRestricted) originColor else MaterialTheme.colorScheme.outlineVariant
+                                                    ),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .clickable { tappedNumber = stat.number }
+                                                        .testTag("risk_five_day_top_${idx + 1}_${stat.number}")
+                                                ) {
+                                                    Column(
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "#${idx + 1} • Nº ${stat.number}",
+                                                            style = MaterialTheme.typography.labelLarge.copy(
+                                                                fontFamily = JetBrainsMonoFontFamily,
+                                                                fontWeight = FontWeight.ExtraBold
+                                                            ),
+                                                            color = originColor
+                                                        )
+                                                        Text(
+                                                            text = "Prom. 5d: ${formatMoney(stat.averagePrize5Days)}",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurface,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            text = originLabel,
+                                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                            color = originColor,
+                                                            fontWeight = FontWeight.Bold,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (activeRestrictedRules.isNotEmpty()) {
+                                        LazyRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("risk_active_restricted_origins_row")
+                                        ) {
+                                            items(activeRestrictedRules, key = { "${it.drawId}_${it.number}" }) { rule ->
+                                                val isSys = rule.isSystemAutoRestricted
+                                                val chipColor = if (isSys) RestrictedPurple else BurnishedGold
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = chipColor.copy(alpha = 0.14f),
+                                                    border = BorderStroke(1.dp, chipColor.copy(alpha = 0.55f)),
+                                                    modifier = Modifier
+                                                        .clickable { tappedNumber = rule.number }
+                                                        .testTag("risk_restricted_origin_chip_${rule.number}")
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = if (isSys) Icons.Default.AutoAwesome else Icons.Default.VerifiedUser,
+                                                            contentDescription = "Origen de restricción: ${rule.restrictionOriginLabelEs}",
+                                                            tint = chipColor,
+                                                            modifier = Modifier.size(13.dp)
+                                                        )
+                                                        Text(
+                                                            text = "Nº ${rule.number} • ${rule.restrictionOriginLabelEs}",
+                                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                                fontFamily = JetBrainsMonoFontFamily,
+                                                                fontWeight = FontWeight.Bold
+                                                            ),
+                                                            color = MaterialTheme.colorScheme.onSurface
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Global KPI Cards Grid (placed below the matrix so the full 00-99 matrix fits on one screen)
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    StatMetricCard(
+                        title = "Ventas Brutas",
+                        value = formatMoney(totalGrossSales),
+                        subtitle = "${validScopedTickets.size} jugadas activas",
+                        icon = Icons.Default.PointOfSale,
+                        accentColor = ImperialTeal,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (isOwner) {
+                        StatMetricCard(
+                            title = "Ganancia Neta Final",
+                            value = formatMoney(totalNetProfit),
+                            subtitle = "Acceso exclusivo Dueño",
+                            icon = Icons.Default.TrendingUp,
+                            accentColor = if (totalNetProfit >= 0) RiskGreen else RiskRed,
+                            modifier = Modifier.weight(1f)
+                        )
+                    } else {
+                        StatMetricCard(
+                            title = "Puestos Activos",
+                            value = "${uiState.scopedBooths.count { !it.isSuspended }}/${uiState.scopedBooths.size}",
+                            subtitle = "${uiState.scopedDraws.count { !it.isClosed }} sorteos abiertos",
+                            icon = Icons.Default.Storefront,
+                            accentColor = BurnishedGold,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            if (isExecutive) {
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        StatMetricCard(
+                            title = "Capital Banca",
+                            value = formatMoney(uiState.systemPrefs.capitalBancaBalance),
+                            subtitle = "Separado de utilidades",
+                            icon = Icons.Default.AccountBalanceWallet,
+                            accentColor = BurnishedGold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        StatMetricCard(
+                            title = "Caja Prestaciones",
+                            value = formatMoney(uiState.systemPrefs.benefitsReserveBalance),
+                            subtitle = "Reserva laboral RRHH",
+                            icon = Icons.Default.Savings,
+                            accentColor = RiskGreen,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            // Owner Master Control Panel
+            if (isOwner) {
+                item {
+                    val masterHeaderColor = MaterialTheme.colorScheme.primary
+                    SystemTitledPanel(
+                        title = "Panel de Control Maestro (Dueño • 2FA)",
+                        icon = Icons.Default.AdminPanelSettings,
+                        headerColor = masterHeaderColor,
+                        bodyContainerColor = MaterialTheme.colorScheme.surface,
+                        shape = MaterialTheme.shapes.large,
+                        borderWidth = 2.dp,
+                        headerTrailing = {
+                            Surface(
+                                color = if (uiState.systemPrefs.globalOperationsPaused) RiskRed else RiskGreen,
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = if (uiState.systemPrefs.globalOperationsPaused) "PAUSADO" else "OPERATIVO",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    showOwner2FaAction = if (uiState.systemPrefs.globalOperationsPaused) "RESUME" else "PAUSE"
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (uiState.systemPrefs.globalOperationsPaused) RiskGreen else RiskRed
+                                ),
+                                modifier = Modifier.weight(1f).testTag("owner_pause_ops_btn")
+                            ) {
+                                Icon(
+                                    if (uiState.systemPrefs.globalOperationsPaused) Icons.Default.PlayArrow else Icons.Default.PauseCircle,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (uiState.systemPrefs.globalOperationsPaused) "Reanudar" else "Pausar Ops")
+                            }
+
+                            OutlinedButton(
+                                onClick = { showOwner2FaAction = "BACKUP" },
+                                border = BorderStroke(1.2.dp, masterHeaderColor),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = masterHeaderColor),
+                                modifier = Modifier.weight(1f).testTag("owner_backup_btn")
+                            ) {
+                                Icon(Icons.Default.Backup, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Respaldo E2EE")
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val lastBackupStr = if (uiState.systemPrefs.lastBackupTimestamp > 0L) {
+                                SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()).format(Date(uiState.systemPrefs.lastBackupTimestamp))
+                            } else "Pendiente"
+                            Text(
+                                text = "Límite retiro: ${formatMoney(uiState.systemPrefs.withdrawalLimit)} • Respaldo: $lastBackupStr",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
                             )
+                            TextButton(
+                                onClick = { showOwner2FaAction = "WITHDRAWAL" },
+                                modifier = Modifier.testTag("owner_withdrawal_limit_btn")
+                            ) {
+                                Text("Ajustar Límite", color = masterHeaderColor, fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }
@@ -1018,6 +1242,42 @@ fun DashboardAndRiskScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = matrixPalette.secondaryText
                             )
+                        }
+                    }
+
+                    if (existingRule?.isRestricted == true) {
+                        val isSysOrigin = existingRule.isSystemAutoRestricted
+                        val originAccent = if (isSysOrigin) RestrictedPurple else BurnishedGold
+                        Surface(
+                            color = originAccent.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, originAccent.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("risk_dialog_restriction_origin_badge")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isSysOrigin) Icons.Default.AutoAwesome else Icons.Default.VerifiedUser,
+                                    contentDescription = "Origen de número restringido",
+                                    tint = originAccent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = if (isSysOrigin) {
+                                        "Número Restringido • Agregado automáticamente por el Sistema (Top 2 / 5 días)"
+                                    } else {
+                                        "Número Restringido • Agregado manualmente por el Dueño"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
                         }
                     }
 

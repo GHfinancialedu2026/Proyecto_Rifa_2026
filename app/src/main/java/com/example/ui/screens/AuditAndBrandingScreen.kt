@@ -30,14 +30,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.repository.HrManagementEngine
 import com.example.ui.components.ReceiptImageHelper
 import com.example.ui.components.SectionHeader
+import com.example.ui.components.DockableSubmenuLayout
+import com.example.ui.components.SubmenuNavItem
+import com.example.ui.components.SystemDateRangeCalendarRow
+import com.example.ui.components.SystemTitledPanel
 import com.example.ui.theme.*
 import com.example.viewmodel.MainUiState
 import com.example.viewmodel.MainViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 @Composable
 fun AuditAndBrandingScreen(
@@ -49,6 +55,11 @@ fun AuditAndBrandingScreen(
 
     var subTab by remember { mutableIntStateOf(0) } // 0=Auditoría, 1=Marca/Recibos/Loyalty, 2=Mantenimiento
     var auditSearch by remember { mutableStateOf("") }
+    var auditStartDateKey by remember { mutableStateOf("") }
+    var auditEndDateKey by remember { mutableStateOf("") }
+    val auditTimeZone = remember(uiState.authoritativeTimeZoneId) {
+        TimeZone.getTimeZone(uiState.authoritativeTimeZoneId)
+    }
 
     var brandNameInput by remember(uiState.systemPrefs.customBrandName) { mutableStateOf(uiState.systemPrefs.customBrandName) }
     var customLogoUri by remember(uiState.systemPrefs.customLogoUri) { mutableStateOf(uiState.systemPrefs.customLogoUri) }
@@ -66,6 +77,8 @@ fun AuditAndBrandingScreen(
     var loyaltyRedeemTxt by remember(uiState.systemPrefs.loyaltyRedeemThreshold) { mutableStateOf(uiState.systemPrefs.loyaltyRedeemThreshold.toString()) }
 
     val context = LocalContext.current
+    var showFactoryResetDialog by remember { mutableStateOf(false) }
+    var factoryResetConfirmText by remember { mutableStateOf("") }
 
     // Play-Policy Compliant Zero-Permission Android Photo Picker with Internal Persistence
     val logoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -87,46 +100,41 @@ fun AuditAndBrandingScreen(
         }
     }
 
-    val filteredLogs = remember(uiState.scopedAuditLogs, auditSearch) {
+    val filteredLogs = remember(uiState.scopedAuditLogs, auditSearch, auditStartDateKey, auditEndDateKey, auditTimeZone) {
+        val startMs = if (auditStartDateKey.isBlank()) null else HrManagementEngine.parseDateKeyToStartMillis(auditStartDateKey, auditTimeZone)
+        val endMs = if (auditEndDateKey.isBlank()) null else HrManagementEngine.parseDateKeyToEndMillis(auditEndDateKey, auditTimeZone)
         uiState.scopedAuditLogs.filter { log ->
-            auditSearch.isBlank() ||
+            val matchesDate = (startMs == null || log.createdAt >= startMs) && (endMs == null || log.createdAt <= endMs)
+            val matchesQuery = auditSearch.isBlank() ||
                 log.action.contains(auditSearch, ignoreCase = true) ||
                 log.actorName.contains(auditSearch, ignoreCase = true) ||
                 log.entityType.contains(auditSearch, ignoreCase = true)
+            matchesDate && matchesQuery
         }
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        if (isExecutive) {
-            item {
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    SegmentedButton(
-                        selected = subTab == 0,
-                        onClick = { subTab = 0 },
-                        shape = SegmentedButtonDefaults.itemShape(0, 3),
-                        modifier = Modifier.testTag("audit_tab_logs")
-                    ) { Text("Auditoría", maxLines = 1) }
-                    SegmentedButton(
-                        selected = subTab == 1,
-                        onClick = { subTab = 1 },
-                        shape = SegmentedButtonDefaults.itemShape(1, 3),
-                        modifier = Modifier.testTag("audit_tab_branding")
-                    ) { Text("Marca/Recibo", maxLines = 1) }
-                    SegmentedButton(
-                        selected = subTab == 2,
-                        onClick = { subTab = 2 },
-                        shape = SegmentedButtonDefaults.itemShape(2, 3),
-                        modifier = Modifier.testTag("audit_tab_maintenance")
-                    ) { Text("Mantenim.", maxLines = 1) }
-                }
-            }
-        }
+    val auditSubmenuItems = remember(isExecutive) {
+        if (!isExecutive) emptyList()
+        else listOf(
+            SubmenuNavItem("0", "Auditoría", Icons.Default.VerifiedUser, "audit_tab_logs"),
+            SubmenuNavItem("1", "Marca/Rec.", Icons.Default.Palette, "audit_tab_branding"),
+            SubmenuNavItem("2", "Mantenim.", Icons.Default.Build, "audit_tab_maintenance")
+        )
+    }
 
-        if (subTab == 0 || !isExecutive) {
+    DockableSubmenuLayout(
+        screenKey = "audit",
+        screenTitle = "Auditoría y Sistema",
+        items = auditSubmenuItems,
+        selectedKey = subTab.toString(),
+        onSelect = { key -> subTab = key.toIntOrNull() ?: 0 }
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (subTab == 0 || !isExecutive) {
             item {
                 SectionHeader(
                     title = "Panel de Auditoría en Tiempo Real",
@@ -135,14 +143,26 @@ fun AuditAndBrandingScreen(
             }
 
             item {
-                OutlinedTextField(
-                    value = auditSearch,
-                    onValueChange = { auditSearch = it },
-                    placeholder = { Text("Filtrar por acción, usuario o entidad...") },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SystemDateRangeCalendarRow(
+                        startDateKey = auditStartDateKey,
+                        endDateKey = auditEndDateKey,
+                        onStartDateSelected = { auditStartDateKey = it },
+                        onEndDateSelected = { auditEndDateKey = it },
+                        timeZone = auditTimeZone,
+                        clearable = true,
+                        startTestTag = "audit_start_date_picker_btn",
+                        endTestTag = "audit_end_date_picker_btn"
+                    )
+                    OutlinedTextField(
+                        value = auditSearch,
+                        onValueChange = { auditSearch = it },
+                        placeholder = { Text("Filtrar por acción, usuario o entidad...") },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
 
             items(filteredLogs, key = { it.id }) { log ->
@@ -286,38 +306,42 @@ fun AuditAndBrandingScreen(
             }
 
             item {
-                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedTextField(
-                            value = brandNameInput,
-                            onValueChange = { brandNameInput = it },
-                            label = { Text("Nombre de Marca Visible") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth().testTag("branding_name_input")
-                        )
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = { logoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                                modifier = Modifier.weight(1f).testTag("pick_logo_btn")
-                            ) { Text("Elegir Logo") }
-                            OutlinedButton(
-                                onClick = { bgPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                                modifier = Modifier.weight(1f).testTag("pick_bg_btn")
-                            ) { Text("Elegir Fondo") }
-                        }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(
-                                onClick = {
-                                    brandNameInput = "Proyecto Rifa"; customLogoUri = ""; customBgUri = ""
-                                    viewModel.updateBranding("Proyecto Rifa", "", "")
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) { Text("Restaurar") }
-                            Button(
-                                onClick = { viewModel.updateBranding(brandNameInput, customLogoUri, customBgUri) },
-                                modifier = Modifier.weight(1f).testTag("save_branding_btn")
-                            ) { Text("Guardar Marca") }
-                        }
+                SystemTitledPanel(
+                    title = "Identidad Visual de Marca",
+                    icon = Icons.Default.Palette,
+                    headerColor = MaterialTheme.colorScheme.primary,
+                    bodyPadding = PaddingValues(14.dp),
+                    bodySpacing = 10.dp
+                ) {
+                    OutlinedTextField(
+                        value = brandNameInput,
+                        onValueChange = { brandNameInput = it },
+                        label = { Text("Nombre de Marca Visible") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("branding_name_input")
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { logoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                            modifier = Modifier.weight(1f).testTag("pick_logo_btn")
+                        ) { Text("Elegir Logo") }
+                        OutlinedButton(
+                            onClick = { bgPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                            modifier = Modifier.weight(1f).testTag("pick_bg_btn")
+                        ) { Text("Elegir Fondo") }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(
+                            onClick = {
+                                brandNameInput = "Proyecto Rifa"; customLogoUri = ""; customBgUri = ""
+                                viewModel.updateBranding("Proyecto Rifa", "", "")
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Restaurar") }
+                        Button(
+                            onClick = { viewModel.updateBranding(brandNameInput, customLogoUri, customBgUri) },
+                            modifier = Modifier.weight(1f).testTag("save_branding_btn")
+                        ) { Text("Guardar Marca") }
                     }
                 }
             }
@@ -331,72 +355,76 @@ fun AuditAndBrandingScreen(
             }
 
             item {
-                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedTextField(value = receiptHeader, onValueChange = { receiptHeader = it }, label = { Text("Encabezado del Boleto") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = receiptFooter, onValueChange = { receiptFooter = it }, label = { Text("Pie de Página / Términos Legales") }, modifier = Modifier.fillMaxWidth())
-                        Text("Tipografía y Tamaño (${receiptFontSize}sp):", style = MaterialTheme.typography.labelLarge)
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(com.example.data.local.ReceiptPrintFont.entries) { fontOption ->
-                                FilterChip(
-                                    selected = receiptFontFamily == fontOption.key,
-                                    onClick = { receiptFontFamily = fontOption.key },
-                                    label = {
-                                        Text(
-                                            text = fontOption.labelEs,
-                                            fontFamily = resolveReceiptComposeFontFamily(fontOption.key)
-                                        )
-                                    }
-                                )
-                            }
+                SystemTitledPanel(
+                    title = "Configuración de Boleto e Impresora",
+                    icon = Icons.Default.Print,
+                    headerColor = MaterialTheme.colorScheme.primary,
+                    bodyPadding = PaddingValues(14.dp),
+                    bodySpacing = 10.dp
+                ) {
+                    OutlinedTextField(value = receiptHeader, onValueChange = { receiptHeader = it }, label = { Text("Encabezado del Boleto") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = receiptFooter, onValueChange = { receiptFooter = it }, label = { Text("Pie de Página / Términos Legales") }, modifier = Modifier.fillMaxWidth())
+                    Text("Tipografía y Tamaño (${receiptFontSize}sp):", style = MaterialTheme.typography.labelLarge)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(com.example.data.local.ReceiptPrintFont.entries) { fontOption ->
+                            FilterChip(
+                                selected = receiptFontFamily == fontOption.key,
+                                onClick = { receiptFontFamily = fontOption.key },
+                                label = {
+                                    Text(
+                                        text = fontOption.labelEs,
+                                        fontFamily = resolveReceiptComposeFontFamily(fontOption.key)
+                                    )
+                                }
+                            )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(10, 12, 14, 16, 18).forEach { sz ->
-                                FilterChip(selected = receiptFontSize == sz, onClick = { receiptFontSize = sz }, label = { Text("${sz}sp") })
-                            }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(10, 12, 14, 16, 18).forEach { sz ->
+                            FilterChip(selected = receiptFontSize == sz, onClick = { receiptFontSize = sz }, label = { Text("${sz}sp") })
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Corte Automático de Boleto (Auto-Cut)", style = MaterialTheme.typography.bodySmall)
+                        Switch(checked = autoCutPrinter, onCheckedChange = { autoCutPrinter = it })
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Impresora del dispositivo: ${uiState.systemPrefs.printerConfig.displayName}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "${uiState.systemPrefs.printerConfig.connectionType.labelEs} • ${uiState.systemPrefs.printerConfig.shortSpecSummary}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { viewModel.emitPrinterTestPrint(context) },
+                            modifier = Modifier.weight(1f).testTag("printer_test_print_btn")
                         ) {
-                            Text("Corte Automático de Boleto (Auto-Cut)", style = MaterialTheme.typography.bodySmall)
-                            Switch(checked = autoCutPrinter, onCheckedChange = { autoCutPrinter = it })
+                            Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Prueba Impr.")
                         }
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = "Impresora del dispositivo: ${uiState.systemPrefs.printerConfig.displayName}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = "${uiState.systemPrefs.printerConfig.connectionType.labelEs} • ${uiState.systemPrefs.printerConfig.shortSpecSummary}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = { viewModel.emitPrinterTestPrint(context) },
-                                modifier = Modifier.weight(1f).testTag("printer_test_print_btn")
-                            ) {
-                                Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Prueba Impr.")
-                            }
-                            Button(
-                                onClick = {
-                                    viewModel.updateReceiptConfig(receiptHeader, receiptFooter, receiptFontSize, receiptFontFamily, autoCutPrinter)
-                                },
-                                modifier = Modifier.weight(1f).testTag("save_receipt_config_btn")
-                            ) { Text("Guardar Recibo") }
-                        }
+                        Button(
+                            onClick = {
+                                viewModel.updateReceiptConfig(receiptHeader, receiptFooter, receiptFontSize, receiptFontFamily, autoCutPrinter)
+                            },
+                            modifier = Modifier.weight(1f).testTag("save_receipt_config_btn")
+                        ) { Text("Guardar Recibo") }
                     }
                 }
             }
@@ -410,32 +438,36 @@ fun AuditAndBrandingScreen(
             }
 
             item {
-                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(value = loyaltyPtsTxt, onValueChange = { loyaltyPtsTxt = it.filter(Char::isDigit) }, label = { Text("Pts por Boleto") }, modifier = Modifier.weight(1f), singleLine = true)
-                            OutlinedTextField(value = loyaltyRedeemTxt, onValueChange = { loyaltyRedeemTxt = it.filter(Char::isDigit) }, label = { Text("Pts Boleto Gratis") }, modifier = Modifier.weight(1f), singleLine = true)
-                        }
-                        Button(
-                            onClick = {
-                                viewModel.updateLoyaltyConfig(
-                                    loyaltyPtsTxt.toIntOrNull() ?: 10,
-                                    loyaltyRedeemTxt.toIntOrNull() ?: 50
-                                )
-                            },
-                            modifier = Modifier.fillMaxWidth().testTag("save_loyalty_btn")
-                        ) { Text("Guardar Reglas de Fidelidad") }
+                SystemTitledPanel(
+                    title = "Reglas de Puntos y Campañas",
+                    icon = Icons.Default.Campaign,
+                    headerColor = MaterialTheme.colorScheme.primary,
+                    bodyPadding = PaddingValues(14.dp),
+                    bodySpacing = 10.dp
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(value = loyaltyPtsTxt, onValueChange = { loyaltyPtsTxt = it.filter(Char::isDigit) }, label = { Text("Pts por Boleto") }, modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(value = loyaltyRedeemTxt, onValueChange = { loyaltyRedeemTxt = it.filter(Char::isDigit) }, label = { Text("Pts Boleto Gratis") }, modifier = Modifier.weight(1f), singleLine = true)
+                    }
+                    Button(
+                        onClick = {
+                            viewModel.updateLoyaltyConfig(
+                                loyaltyPtsTxt.toIntOrNull() ?: 10,
+                                loyaltyRedeemTxt.toIntOrNull() ?: 50
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("save_loyalty_btn")
+                    ) { Text("Guardar Reglas de Fidelidad") }
 
-                        val openDraws = uiState.scopedDraws.filter { !it.isClosed }
-                        if (openDraws.isNotEmpty()) {
-                            Text("Enviar Notificación Push 'Sorteo por Cerrar':", style = MaterialTheme.typography.labelLarge)
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                items(openDraws) { d ->
-                                    FilledTonalButton(onClick = { viewModel.triggerClosingSoonCampaign(d.name) }) {
-                                        Icon(Icons.Default.Campaign, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(d.name)
-                                    }
+                    val openDraws = uiState.scopedDraws.filter { !it.isClosed }
+                    if (openDraws.isNotEmpty()) {
+                        Text("Enviar Notificación Push 'Sorteo por Cerrar':", style = MaterialTheme.typography.labelLarge)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(openDraws) { d ->
+                                FilledTonalButton(onClick = { viewModel.triggerClosingSoonCampaign(d.name) }) {
+                                    Icon(Icons.Default.Campaign, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(d.name)
                                 }
                             }
                         }
@@ -445,17 +477,20 @@ fun AuditAndBrandingScreen(
 
             // 4. Security: Inactivity Session Timeout
             item {
-                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Tiempo Límite de Inactividad: ${uiState.systemPrefs.inactivityTimeoutMinutes} min", style = MaterialTheme.typography.titleSmall)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf(5, 10, 15, 30, 60).forEach { min ->
-                                FilterChip(
-                                    selected = uiState.systemPrefs.inactivityTimeoutMinutes == min,
-                                    onClick = { viewModel.setInactivityTimeoutMinutes(min) },
-                                    label = { Text("${min}m") }
-                                )
-                            }
+                SystemTitledPanel(
+                    title = "Seguridad • Tiempo Límite de Inactividad (${uiState.systemPrefs.inactivityTimeoutMinutes} min)",
+                    icon = Icons.Default.LockClock,
+                    headerColor = MaterialTheme.colorScheme.primary,
+                    bodyPadding = PaddingValues(14.dp),
+                    bodySpacing = 8.dp
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(5, 10, 15, 30, 60).forEach { min ->
+                            FilterChip(
+                                selected = uiState.systemPrefs.inactivityTimeoutMinutes == min,
+                                onClick = { viewModel.setInactivityTimeoutMinutes(min) },
+                                label = { Text("${min}m") }
+                            )
                         }
                     }
                 }
@@ -470,35 +505,75 @@ fun AuditAndBrandingScreen(
             }
 
             item {
-                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SystemTitledPanel(
+                    title = "Herramientas de Mantenimiento del Sistema",
+                    icon = Icons.Default.Build,
+                    headerColor = MaterialTheme.colorScheme.primary,
+                    bodyPadding = PaddingValues(14.dp),
+                    bodySpacing = 10.dp
+                ) {
+                    Button(
+                        onClick = { viewModel.runSystemMaintenance("ARCHIVE_6M") },
+                        modifier = Modifier.fillMaxWidth().testTag("maint_archive_6m_btn")
+                    ) {
+                        Icon(Icons.Default.Archive, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Archivar y Migrar Datos > 6 Meses")
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = { viewModel.runSystemMaintenance("CACHE_PURGE") },
+                            modifier = Modifier.weight(1f).testTag("maint_cache_purge_btn")
+                        ) { Text("Purgar Caché") }
+                        FilledTonalButton(
+                            onClick = { viewModel.runSystemMaintenance("DB_REINDEX") },
+                            modifier = Modifier.weight(1f).testTag("maint_db_reindex_btn")
+                        ) { Text("Reindexar BD") }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { viewModel.runSystemMaintenance("INTEGRITY_CHECK") },
+                            modifier = Modifier.weight(1f).testTag("maint_integrity_btn")
+                        ) { Text("Verificar Integridad") }
+                        OutlinedButton(
+                            onClick = { viewModel.runSystemMaintenance("DIAGNOSTIC_LOG") },
+                            modifier = Modifier.weight(1f).testTag("maint_diagnostic_btn")
+                        ) { Text("Log Diagnóstico") }
+                    }
+                }
+            }
+
+            if (isExecutive) {
+                item {
+                    SystemTitledPanel(
+                        title = "Restablecimiento de Fábrica",
+                        icon = Icons.Default.DeleteForever,
+                        headerColor = MaterialTheme.colorScheme.error,
+                        bodyPadding = PaddingValues(14.dp),
+                        bodySpacing = 10.dp
+                    ) {
+                        Text(
+                            "Elimina todos los usuarios y registros del sistema (ventas, boletos, premios, facturas, descuentos, préstamos, nómina, auditoría, datos externos y preferencias) dejando únicamente el catálogo base sin usuarios.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                         Button(
-                            onClick = { viewModel.runSystemMaintenance("ARCHIVE_6M") },
-                            modifier = Modifier.fillMaxWidth().testTag("maint_archive_6m_btn")
+                            onClick = {
+                                factoryResetConfirmText = ""
+                                showFactoryResetDialog = true
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("maint_factory_reset_btn")
                         ) {
-                            Icon(Icons.Default.Archive, contentDescription = null)
+                            Icon(Icons.Default.DeleteForever, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
-                            Text("Archivar y Migrar Datos > 6 Meses")
-                        }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilledTonalButton(
-                                onClick = { viewModel.runSystemMaintenance("CACHE_PURGE") },
-                                modifier = Modifier.weight(1f).testTag("maint_cache_purge_btn")
-                            ) { Text("Purgar Caché") }
-                            FilledTonalButton(
-                                onClick = { viewModel.runSystemMaintenance("DB_REINDEX") },
-                                modifier = Modifier.weight(1f).testTag("maint_db_reindex_btn")
-                            ) { Text("Reindexar BD") }
-                        }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = { viewModel.runSystemMaintenance("INTEGRITY_CHECK") },
-                                modifier = Modifier.weight(1f).testTag("maint_integrity_btn")
-                            ) { Text("Verificar Integridad") }
-                            OutlinedButton(
-                                onClick = { viewModel.runSystemMaintenance("DIAGNOSTIC_LOG") },
-                                modifier = Modifier.weight(1f).testTag("maint_diagnostic_btn")
-                            ) { Text("Log Diagnóstico") }
+                            Text("Limpiar BD y Dejar de Fábrica", fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -523,5 +598,61 @@ fun AuditAndBrandingScreen(
                 }
             }
         }
+        }
+    }
+
+    if (showFactoryResetDialog) {
+        val confirmNormalized = factoryResetConfirmText.trim().uppercase(Locale.ROOT)
+        val isConfirmedWord = confirmNormalized == "FABRICA" || confirmNormalized == "BORRAR"
+        AlertDialog(
+            onDismissRequest = { showFactoryResetDialog = false },
+            icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("Confirmar Restablecimiento de Fábrica") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Esta acción es irreversible. Se borrarán todos los usuarios, bases de datos, imágenes de marca y preferencias. El sistema volverá al asistente inicial de Dueño sin usuarios creados.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedTextField(
+                        value = factoryResetConfirmText,
+                        onValueChange = { factoryResetConfirmText = it },
+                        label = { Text("Escriba FABRICA o BORRAR") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("maint_factory_reset_confirm_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val word = factoryResetConfirmText
+                        showFactoryResetDialog = false
+                        factoryResetConfirmText = ""
+                        viewModel.factoryResetAllData(word)
+                    },
+                    enabled = isConfirmedWord,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("maint_factory_reset_confirm_btn")
+                ) {
+                    Text("Restablecer Ahora")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showFactoryResetDialog = false },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Cancelar")
+                }
+            }
+        )
     }
 }

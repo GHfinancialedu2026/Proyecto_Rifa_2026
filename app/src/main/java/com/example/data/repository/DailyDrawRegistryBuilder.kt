@@ -1,5 +1,6 @@
 package com.example.data.repository
 
+import com.example.data.local.CajaDrawPaymentStatus
 import com.example.data.local.DailyDrawRegistryEntity
 import com.example.data.local.DrawEntity
 import com.example.data.local.FinishedDrawRecordEntity
@@ -27,13 +28,18 @@ object DailyDrawRegistryBuilder {
     const val STATUS_CLOSED = "CERRADO"
     const val STATUS_DECLARED = "DECLARADO"
 
+    private val dayKeyFormatter = ThreadLocal.withInitial { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
+    private val displayDateFormatter = ThreadLocal.withInitial { SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()) }
+
     fun dayKeyOf(epochMillis: Long, timeZone: TimeZone = TimeZone.getDefault()): String {
-        val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { this.timeZone = timeZone }
+        val fmt = dayKeyFormatter.get()!!
+        if (fmt.timeZone.id != timeZone.id) fmt.timeZone = timeZone
         return fmt.format(Date(epochMillis))
     }
 
     fun displayDateOf(epochMillis: Long, timeZone: TimeZone = TimeZone.getDefault()): String {
-        val fmt = SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()).apply { this.timeZone = timeZone }
+        val fmt = displayDateFormatter.get()!!
+        if (fmt.timeZone.id != timeZone.id) fmt.timeZone = timeZone
         return fmt.format(Date(epochMillis))
     }
 
@@ -46,6 +52,20 @@ object DailyDrawRegistryBuilder {
             set(Calendar.MILLISECOND, 0)
         }
         return cal.timeInMillis
+    }
+
+    fun dayBoundsMillis(epochMillis: Long, timeZone: TimeZone = TimeZone.getDefault()): Pair<Long, Long> {
+        val cal = Calendar.getInstance(timeZone).apply {
+            timeInMillis = epochMillis
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val start = cal.timeInMillis
+        cal.add(Calendar.DAY_OF_MONTH, 1)
+        val end = cal.timeInMillis
+        return start to end
     }
 
     fun entryIdFor(drawId: String, drawDateKey: String): String = "${drawId}_$drawDateKey"
@@ -88,6 +108,33 @@ object DailyDrawRegistryBuilder {
             set(Calendar.MILLISECOND, 0)
         }
         return serverNowMillis >= cutoffCal.timeInMillis
+    }
+
+    /**
+     * Returns true ONLY when a local draw sold at a booth is finalized for [targetDateKey] and
+     * eligible to receive a winning number from the Seller Winners menu:
+     * - Previous calendar day (`targetDateKey < todayKey`), OR
+     * - Today (`targetDateKey == todayKey`) and the draw has already passed its cutoff time,
+     *   or has been manually closed / auto-blocked.
+     * Draws still open for selling today and future dates always return false.
+     */
+    fun isLocalDrawFinalizedForWinnerDeclaration(
+        draw: DrawEntity,
+        targetDateKey: String,
+        serverNowMillis: Long,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Boolean {
+        val todayKey = dayKeyOf(serverNowMillis, timeZone)
+        if (targetDateKey > todayKey) return false
+        if (targetDateKey < todayKey) return true
+        return draw.isClosed ||
+            draw.isAutoBlocked ||
+            isDrawFinishedForDate(
+                drawDateKey = targetDateKey,
+                cutoffTime = draw.cutoffTime,
+                serverNowMillis = serverNowMillis,
+                timeZone = timeZone
+            )
     }
 
     /**
@@ -246,11 +293,120 @@ object DailyDrawRegistryBuilder {
     }
 
     /**
+     * Computes "Estado Caja Corporativa" (`cajaPaymentStatus`, `paidToCajaAt`) for a specific
+     * internal corporate daily draw (`drawId` + `drawDateKey`).
+     *
+     * Rules:
+     * - Strictly internal corporate (`tenantId == TENANT_INTERNAL`). External returns `"" to null`.
+     * - Whenever the draw has recorded valid sales (> 0 in `finished_draw_records` or non-voided `ticket_sales`):
+     *   - Defaults to `PENDING_CAJA_PAYMENT` ("Pendiente de pagar a Caja").
+     *   - Remains `PENDING_CAJA_PAYMENT` even after the Administrator collects from the Seller.
+     *   - Transitions to `PAID_TO_CAJA` ("Pagado a Caja") ONLY when EVERY shift with sales for that
+     *     draw & date has been delivered to the Caja department (`isPaidToCaja == true`).
+     */
+    fun computeCajaPaymentStatusForDailyDraw(
+        tenantId: String,
+        drawId: String,
+        drawDateKey: String,
+        finishedRecords: List<FinishedDrawRecordEntity>,
+        tickets: List<TicketSaleEntity>,
+        existingEntry: DailyDrawRegistryEntity? = null,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Pair<String, Long?> {
+        if (tenantId != SecurityConstants.TENANT_INTERNAL) return "" to null
+
+        val matchingFinished = finishedRecords.filter {
+            it.tenantId == tenantId &&
+                it.drawId == drawId &&
+                it.shiftDayKey == drawDateKey &&
+                it.totalSold > 0.0
+        }
+        val matchingTickets = tickets.filter { t ->
+            !t.isVoided &&
+                !t.isPosDraft &&
+                t.tenantId == tenantId &&
+                t.drawId == drawId &&
+                t.amount > 0.0 &&
+                dayKeyOf(t.createdAt, timeZone) == drawDateKey
+        }
+
+        if (matchingFinished.isEmpty() && matchingTickets.isEmpty()) {
+            // Preserve previously marked status if already persisted, else blank (no sales yet)
+            val prev = existingEntry?.cajaPaymentStatus.orEmpty()
+            return prev to existingEntry?.paidToCajaAt
+        }
+
+        val finishedShiftKeys = matchingFinished.map { Triple(it.boothId, it.sellerId, it.shiftDayKey) }.toSet()
+        val hasUnarchivedSalesShift = matchingTickets.any { t ->
+            Triple(t.boothId, t.sellerId, drawDateKey) !in finishedShiftKeys
+        }
+
+        val allShiftsPaidToCaja = matchingFinished.isNotEmpty() &&
+            !hasUnarchivedSalesShift &&
+            matchingFinished.all { it.isPaidToCaja }
+
+        return if (allShiftsPaidToCaja) {
+            val paidTs = existingEntry?.paidToCajaAt
+                ?: matchingFinished.mapNotNull { it.paidToCajaAt }.maxOrNull()
+            CajaDrawPaymentStatus.PAID_TO_CAJA.name to paidTs
+        } else {
+            CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT.name to null
+        }
+    }
+
+    /**
+     * Computes "Estado Caja Corporativa" (`cajaPaymentStatus`) for a master [DrawEntity] in the
+     * internal corporate system across all its recorded sales:
+     * - Returns `""` if external or if the draw has no recorded sales.
+     * - Returns `PENDING_CAJA_PAYMENT` ("Pendiente de pagar a Caja") if the draw has ANY recorded
+     *   sales not yet delivered to the Caja department.
+     * - Returns `PAID_TO_CAJA` ("Pagado a Caja") ONLY when every recorded sale shift of this draw
+     *   has been finished and delivered to Caja.
+     */
+    fun computeCajaPaymentStatusForDraw(
+        draw: DrawEntity,
+        finishedRecords: List<FinishedDrawRecordEntity>,
+        tickets: List<TicketSaleEntity>,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): String {
+        if (draw.tenantId != SecurityConstants.TENANT_INTERNAL) return ""
+
+        val matchingFinished = finishedRecords.filter {
+            it.tenantId == draw.tenantId && it.drawId == draw.id && it.totalSold > 0.0
+        }
+        val matchingTickets = tickets.filter { t ->
+            !t.isVoided && !t.isPosDraft && t.tenantId == draw.tenantId && t.drawId == draw.id && t.amount > 0.0
+        }
+
+        if (matchingFinished.isEmpty() && matchingTickets.isEmpty()) {
+            return ""
+        }
+
+        val finishedKeys = matchingFinished.map { Triple(it.boothId, it.sellerId, it.shiftDayKey) }.toSet()
+        val hasUnarchivedTicketShift = matchingTickets.any { t ->
+            val dayKey = dayKeyOf(t.createdAt, timeZone)
+            Triple(t.boothId, t.sellerId, dayKey) !in finishedKeys
+        }
+
+        val allPaidToCaja = matchingFinished.isNotEmpty() &&
+            !hasUnarchivedTicketShift &&
+            matchingFinished.all { it.isPaidToCaja }
+
+        return if (allPaidToCaja) {
+            CajaDrawPaymentStatus.PAID_TO_CAJA.name
+        } else {
+            CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT.name
+        }
+    }
+
+    /**
      * Builds the list of NEW or UPDATED daily registry records that must be persisted for [serverNowMillis]:
      * 1. Ensures every configured draw in [draws] for [tenantId] has a daily record for today with
      *    today's date and its unique daily identifier (initial state: ACTIVO unless already finalized/declared).
      * 2. Updates today's record metadata/status if the draw was edited or crossed cutoff time.
      * 3. Closes any prior-day records (`drawDateKey < todayKey`) that were still marked `ACTIVO`.
+     * 4. Reconciles `cajaPaymentStatus` ("Estado Caja Corporativa") for all internal corporate daily
+     *    draws with recorded sales ("Pendiente de pagar a Caja" until delivered to Caja).
      */
     fun buildEntriesToUpsert(
         tenantId: String,
@@ -258,24 +414,41 @@ object DailyDrawRegistryBuilder {
         existingEntries: List<DailyDrawRegistryEntity>,
         serverNowMillis: Long,
         actor: UserEntity? = null,
+        finishedRecords: List<FinishedDrawRecordEntity> = emptyList(),
+        tickets: List<TicketSaleEntity> = emptyList(),
         timeZone: TimeZone = TimeZone.getDefault()
     ): List<DailyDrawRegistryEntity> {
         val todayKey = dayKeyOf(serverNowMillis, timeZone)
         val todayStartMillis = startOfDayMillis(serverNowMillis, timeZone)
         val existingById = existingEntries.associateBy { it.id }
-        val result = mutableListOf<DailyDrawRegistryEntity>()
+        val resultById = LinkedHashMap<String, DailyDrawRegistryEntity>()
 
-        // 1. Reconcile any past-day records that were still ACTIVO -> transition to CERRADO (Finalizado)
+        // 1. Reconcile any past-day records (status closure + corporate Caja payment status)
         existingEntries
-            .filter { it.tenantId == tenantId && it.drawDateKey < todayKey && it.status == STATUS_ACTIVE }
-            .forEach { stale ->
-                val newStatus = if (!stale.winningNumber.isNullOrBlank()) STATUS_DECLARED else STATUS_CLOSED
-                result.add(
-                    stale.copy(
+            .filter { it.tenantId == tenantId && it.drawDateKey < todayKey }
+            .forEach { past ->
+                val newStatus = if (past.status == STATUS_ACTIVE) {
+                    if (!past.winningNumber.isNullOrBlank()) STATUS_DECLARED else STATUS_CLOSED
+                } else {
+                    past.status
+                }
+                val (cajaStatus, paidAt) = computeCajaPaymentStatusForDailyDraw(
+                    tenantId = tenantId,
+                    drawId = past.drawId,
+                    drawDateKey = past.drawDateKey,
+                    finishedRecords = finishedRecords,
+                    tickets = tickets,
+                    existingEntry = past,
+                    timeZone = timeZone
+                )
+                if (newStatus != past.status || cajaStatus != past.cajaPaymentStatus || paidAt != past.paidToCajaAt) {
+                    resultById[past.id] = past.copy(
                         status = newStatus,
+                        cajaPaymentStatus = cajaStatus,
+                        paidToCajaAt = paidAt,
                         updatedAt = serverNowMillis
                     )
-                )
+                }
             }
 
         // 2. Ensure every draw configured for this tenant has today's daily registry row
@@ -295,6 +468,16 @@ object DailyDrawRegistryBuilder {
                 ?: if (priorDaySameWinner) null else draw.winningNumber?.trim()?.takeIf { it.isNotBlank() }?.padStart(2, '0')
 
             val effectiveStatus = computeStatusForToday(draw, effectiveWinner, serverNowMillis, timeZone)
+            val (cajaStatus, paidAt) = computeCajaPaymentStatusForDailyDraw(
+                tenantId = tenantId,
+                drawId = draw.id,
+                drawDateKey = todayKey,
+                finishedRecords = finishedRecords,
+                tickets = tickets,
+                existingEntry = existing,
+                timeZone = timeZone
+            )
+
             val candidate = DailyDrawRegistryEntity(
                 id = id,
                 dailyIdentifier = dailyId,
@@ -319,6 +502,8 @@ object DailyDrawRegistryBuilder {
                     null
                 },
                 status = effectiveStatus,
+                cajaPaymentStatus = cajaStatus,
+                paidToCajaAt = paidAt,
                 createdAt = existing?.createdAt ?: serverNowMillis,
                 updatedAt = existing?.updatedAt ?: serverNowMillis
             )
@@ -330,14 +515,16 @@ object DailyDrawRegistryBuilder {
                 existing.payoutMultiplier != candidate.payoutMultiplier ||
                 existing.maxTotalRiskCap != candidate.maxTotalRiskCap ||
                 existing.winningNumber != candidate.winningNumber ||
-                existing.status != candidate.status
+                existing.status != candidate.status ||
+                existing.cajaPaymentStatus != candidate.cajaPaymentStatus ||
+                existing.paidToCajaAt != candidate.paidToCajaAt
 
             if (hasMeaningfulChange) {
-                result.add(candidate.copy(updatedAt = serverNowMillis))
+                resultById[candidate.id] = candidate.copy(updatedAt = serverNowMillis)
             }
         }
 
-        return result
+        return resultById.values.toList()
     }
 
     /**
@@ -376,6 +563,8 @@ object DailyDrawRegistryBuilder {
             declaredByUserId = actor.id,
             declaredByName = actor.fullName,
             status = STATUS_DECLARED,
+            cajaPaymentStatus = existingEntry?.cajaPaymentStatus.orEmpty(),
+            paidToCajaAt = existingEntry?.paidToCajaAt,
             createdAt = existingEntry?.createdAt ?: serverNowMillis,
             updatedAt = serverNowMillis
         )

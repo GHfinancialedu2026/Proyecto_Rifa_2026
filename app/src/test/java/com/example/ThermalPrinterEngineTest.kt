@@ -871,20 +871,26 @@ class ThermalPrinterEngineTest {
             )
         )
 
-        // 1. Original ticket (isOriginal = true, reprintCount = 0) DOES include the QR command
+        // 1. Original ticket (isOriginal = true, reprintCount = 0) DOES include the QR command and Sold-Number IDs
+        val originalReceipt = sampleReceipt(reprintCount = 0)
+        val firstUid = TicketNumberIdCodec.formatSoldNumberUniqueId("sale-id-1111-aaaa")
+        val secondUid = TicketNumberIdCodec.formatSoldNumberUniqueId("sale-id-2222-bbbb")
         val originalText = String(
-            EscPosFormatter.buildTicketEscPosBytes(sampleReceipt(reprintCount = 0), prefsWithQrEnabled, isOriginal = true),
+            EscPosFormatter.buildTicketEscPosBytes(originalReceipt, prefsWithQrEnabled, isOriginal = true),
             Charsets.UTF_8
         )
         assertTrue("Original ticket must emit QR when printQrCode is enabled", originalText.contains("\u001D(k"))
+        assertTrue("Original ticket must include sold-number IDs", originalText.contains("ID No: $firstUid") && originalText.contains("ID No: $secondUid"))
         assertFalse("Original ticket must not show REIMPRESO", originalText.contains("REIMPRESO"))
 
-        // 2. Reprinted ticket (isOriginal = false, reprintCount = 1) prints full invoice WITHOUT QR
+        // 2. Reprinted ticket (isOriginal = false, reprintCount = 1) prints full invoice WITHOUT QR and WITHOUT sold-number IDs
         val reprintText = String(
             EscPosFormatter.buildTicketEscPosBytes(sampleReceipt(reprintCount = 1), prefsWithQrEnabled, isOriginal = false),
             Charsets.UTF_8
         )
         assertFalse("Reprinted ticket must NEVER emit QR command even if printQrCode is true", reprintText.contains("\u001D(k"))
+        assertFalse("Reprinted ticket must NEVER print sold-number ID label", reprintText.contains("ID No:"))
+        assertFalse("Reprinted ticket must NEVER print sold-number ID value", reprintText.contains(firstUid) || reprintText.contains(secondUid) || reprintText.contains("NUM-"))
         assertTrue("Reprinted ticket must still print invoice header, numbers, TOTAL, and REIMPRESO banner",
             reprintText.contains("LA DIARIA ORO") &&
                 reprintText.contains("REIMPRESO #1") &&
@@ -893,20 +899,162 @@ class ThermalPrinterEngineTest {
                 reprintText.contains("Gracias por jugar")
         )
 
-        // 3. Even if caller passes isOriginal = true with reprintCount > 0, QR is STILL strictly blocked
+        // 3. Even if caller passes isOriginal = true with reprintCount > 0, QR and sold-number IDs are STILL strictly blocked
         val reprintCountOnlyText = String(
             EscPosFormatter.buildTicketEscPosBytes(sampleReceipt(reprintCount = 2), prefsWithQrEnabled, isOriginal = true),
             Charsets.UTF_8
         )
         assertFalse("Ticket with reprintCount > 0 must NEVER emit QR", reprintCountOnlyText.contains("\u001D(k"))
+        assertFalse("Ticket with reprintCount > 0 must NEVER print sold-number IDs", reprintCountOnlyText.contains("ID No:") || reprintCountOnlyText.contains("NUM-"))
         assertTrue(reprintCountOnlyText.contains("REIMPRESO #2"))
 
-        // 4. Even if caller passes isOriginal = false with reprintCount == 0, QR is STILL strictly blocked
+        // 4. Even if caller passes isOriginal = false with reprintCount == 0, QR and sold-number IDs are STILL strictly blocked
         val nonOriginalFlagText = String(
             EscPosFormatter.buildTicketEscPosBytes(sampleReceipt(reprintCount = 0), prefsWithQrEnabled, isOriginal = false),
             Charsets.UTF_8
         )
         assertFalse("Ticket with isOriginal = false must NEVER emit QR", nonOriginalFlagText.contains("\u001D(k"))
+        assertFalse("Ticket with isOriginal = false must NEVER print sold-number IDs", nonOriginalFlagText.contains("ID No:") || nonOriginalFlagText.contains("NUM-"))
         assertTrue(nonOriginalFlagText.contains("REIMPRESO #1"))
+
+        // 5. Plain-text thermal fallback ALSO omits BOTH sold-number IDs and QR on reprints, while preserving them on original
+        val originalPlainText = com.example.ui.components.ReceiptImageHelper.buildPhysicalThermalPlainText(
+            receipt = originalReceipt,
+            prefs = prefsWithQrEnabled,
+            isOriginal = true
+        )
+        assertTrue(originalPlainText.contains("ID Nº: $firstUid"))
+        assertTrue(originalPlainText.contains("QR: ${originalReceipt.qrVerificationCode}"))
+
+        val reprintPlainText = com.example.ui.components.ReceiptImageHelper.buildPhysicalThermalPlainText(
+            receipt = sampleReceipt(reprintCount = 1),
+            prefs = prefsWithQrEnabled,
+            isOriginal = false
+        )
+        assertFalse("Plain-text reprint must NEVER expose sold-number IDs", reprintPlainText.contains("ID Nº:") || reprintPlainText.contains("NUM-"))
+        assertFalse("Plain-text reprint must NEVER expose QR code", reprintPlainText.contains("QR:"))
+    }
+
+    @Test
+    fun unprintedOriginalInvoicesExcludesUnfinalizedPosDraftTickets() {
+        val draftRow = TicketSaleEntity(
+            id = "draft-1",
+            ticketFolioUuid = "draft-folio-0001",
+            tenantId = "t1",
+            drawId = "d1",
+            boothId = "b1",
+            boothCode = "P-01",
+            boothName = "Puesto 1",
+            sellerId = "s1",
+            customerId = null,
+            customerNameEnc = "",
+            customerPhoneEnc = "",
+            number = "14",
+            amount = 20.0,
+            paymentMethod = PaymentMethod.CASH.name,
+            qrCodeHash = "${TicketSaleEntity.POS_DRAFT_QR_PREFIX}DRAFT001",
+            physicalPrinted = false,
+            originalPrinted = false
+        )
+        val emittedUnprintedRow = TicketSaleEntity(
+            id = "emitted-1",
+            ticketFolioUuid = "emitted-folio-0001",
+            tenantId = "t1",
+            drawId = "d1",
+            boothId = "b1",
+            boothCode = "P-01",
+            boothName = "Puesto 1",
+            sellerId = "s1",
+            customerId = null,
+            customerNameEnc = "",
+            customerPhoneEnc = "",
+            number = "25",
+            amount = 30.0,
+            paymentMethod = PaymentMethod.CASH.name,
+            qrCodeHash = "PR1-REALQR001",
+            physicalPrinted = true,
+            originalPrinted = false,
+            lastPrintError = "Sin conexión"
+        )
+        assertTrue("Draft row must report isPosDraft = true", draftRow.isPosDraft)
+        assertFalse("Emitted row must report isPosDraft = false", emittedUnprintedRow.isPosDraft)
+
+        val draw = DrawEntity(id = "d1", tenantId = "t1", name = "11 AM", colorHex = 0xFF000000L, cutoffTime = "11:00")
+        val booth = BoothEntity(
+            id = "b1",
+            tenantId = "t1",
+            name = "Puesto 1",
+            location = "Centro",
+            adminId = "a1",
+            assignedSellerId = "s1",
+            salesLimit = 500.0,
+            baselineSalesLimit = 500.0,
+            permittedDrawIdsCsv = "d1"
+        )
+        val seller = UserEntity(
+            id = "s1",
+            tenantId = "t1",
+            username = "v1",
+            passwordHash = "h",
+            passwordSalt = "salt",
+            twoFactorCode = "123456",
+            fullName = "Vendedor",
+            role = UserRole.SELLER.name
+        )
+
+        val unprinted = ThermalPrinterManager.buildUnprintedOriginalInvoices(
+            tickets = listOf(draftRow, emittedUnprintedRow),
+            drawsById = mapOf(draw.id to draw),
+            boothsById = mapOf(booth.id to booth),
+            usersById = mapOf(seller.id to seller),
+            filterBoothId = "b1",
+            filterSellerId = "s1"
+        )
+        assertEquals(1, unprinted.size)
+        assertEquals("emitted-folio-0001", unprinted.first().folioUuid)
+    }
+
+    @Test
+    fun escPosAndPlainTextOmitRaffleNameWhenBoothDisablesIt() {
+        val enabledReceipt = sampleReceipt(reprintCount = 0).copy(printRaffleNameEnabled = true)
+        val disabledReceipt = sampleReceipt(reprintCount = 0).copy(printRaffleNameEnabled = false)
+
+        ThermalTicketPrintStyle.entries.forEach { style ->
+            val prefs = SystemPreferences(
+                customBrandName = "Marca Fallback Secreta",
+                printerConfig = ThermalPrinterConfig(
+                    connectionType = PrinterConnectionType.NETWORK_TCP,
+                    networkHost = "192.168.1.100",
+                    paperRollSize = ThermalRollSize.MM_80,
+                    printStyle = style,
+                    characterEncoding = "UTF-8"
+                )
+            )
+            val enabledText = String(
+                EscPosFormatter.buildTicketEscPosBytes(enabledReceipt, prefs, isOriginal = true),
+                Charsets.UTF_8
+            )
+            val disabledText = String(
+                EscPosFormatter.buildTicketEscPosBytes(disabledReceipt, prefs, isOriginal = true),
+                Charsets.UTF_8
+            )
+
+            assertTrue("Raffle name must print when enabled ($style)", enabledText.contains("LA DIARIA ORO"))
+            assertFalse("Raffle name must be omitted when disabled ($style)", disabledText.contains("LA DIARIA ORO", ignoreCase = true))
+            assertFalse("Must not fall back to customBrandName when disabled ($style)", disabledText.contains("Marca Fallback Secreta", ignoreCase = true))
+            assertFalse("Rifa label must be omitted when disabled ($style)", disabledText.contains("Rifa:") || disabledText.contains("RIFA    :"))
+            assertTrue("Booth name must still print when raffle name is disabled ($style)", disabledText.contains("Puesto Central 01"))
+            assertTrue("Seller name must still print when raffle name is disabled ($style)", disabledText.contains("María López"))
+        }
+
+        val plainPrefs = SystemPreferences(customBrandName = "Marca Fallback Secreta")
+        val plainEnabled = com.example.ui.components.ReceiptImageHelper.buildPhysicalThermalPlainText(enabledReceipt, plainPrefs, isOriginal = true)
+        val plainDisabled = com.example.ui.components.ReceiptImageHelper.buildPhysicalThermalPlainText(disabledReceipt, plainPrefs, isOriginal = true)
+        assertTrue(plainEnabled.contains("RIFA: LA DIARIA ORO"))
+        assertFalse(plainDisabled.contains("RIFA:"))
+        assertFalse(plainDisabled.contains("LA DIARIA ORO", ignoreCase = true))
+        assertFalse(plainDisabled.contains("Marca Fallback Secreta", ignoreCase = true))
+        assertTrue(plainDisabled.contains("PUESTO: Puesto Central 01"))
     }
 }
+

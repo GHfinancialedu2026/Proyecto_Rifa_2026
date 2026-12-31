@@ -104,7 +104,7 @@ class ExampleRobolectricTest {
         assertTrue(repository.toggleUserAccess(manager, admin1, true).isSuccess)
         assertTrue(db.appDao().getUserById(admin1.id)!!.isActive)
 
-        assertTrue(repository.updateAdminQuotaAndExpense(manager, admin1, 10, 7.5).isSuccess)
+        assertTrue(repository.updateAdminQuotaAndExpense(manager, admin1, newQuota = 10, newExpensePct = 7.5).isSuccess)
         val updatedAdmin = db.appDao().getUserById(admin1.id)!!
         assertEquals(10, updatedAdmin.maxBoothQuota)
         assertEquals(7.5, updatedAdmin.operationalExpensePct, 0.001)

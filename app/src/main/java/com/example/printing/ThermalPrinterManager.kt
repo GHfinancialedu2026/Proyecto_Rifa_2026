@@ -94,6 +94,20 @@ object EscPosFormatter {
     private val CMD_CHAR_SIZE_DOUBLE_WH = byteArrayOf(0x1D, 0x21, 0x11)
     private val CMD_PARTIAL_CUT = byteArrayOf(0x1D, 0x56, 0x42, 0x00)
     private val CMD_CASH_DRAWER = byteArrayOf(0x1B, 0x70, 0x00, 0x19, 0xFA.toByte())
+    private val CMD_LEFT_MARGIN_ZERO = byteArrayOf(0x1D, 0x4C, 0x00, 0x00)
+
+    /** Sets explicit printable area width (`GS W nL nH`) so 80mm printers never stay clamped to 58mm width. */
+    private fun printAreaWidthCommand(headDots: Int): ByteArray {
+        val safeDots = ((headDots / 8) * 8).coerceAtLeast(384)
+        return byteArrayOf(
+            0x1D, 0x57,
+            (safeDots and 0xFF).toByte(),
+            ((safeDots shr 8) and 0xFF).toByte()
+        )
+    }
+
+    /** Safe raster strip height (24 dots) so even 80mm (72 B/row -> 1,728 B) never overflows printer raster RAM. */
+    const val SAFE_RASTER_STRIP_HEIGHT: Int = 24
 
     fun resolveCharset(encodingName: String): Charset {
         return runCatching {
@@ -111,6 +125,51 @@ object EscPosFormatter {
             "UTF-8", "UTF8" -> byteArrayOf(0x1B, 0x74, 0x02)
             else -> byteArrayOf(0x1B, 0x74, 0x02) // PC850 Multilingual
         }
+    }
+
+    /**
+     * Deterministic ESC/POS text encoder that guarantees Spanish characters never garble on Android
+     * devices lacking the JVM "IBM850" charset while preserving exact UTF-8 when explicitly configured.
+     */
+    fun encodeEscPosText(text: String, encodingName: String): ByteArray {
+        val norm = encodingName.trim().uppercase(Locale.US)
+        if (norm == "UTF-8" || norm == "UTF8") {
+            return text.toByteArray(Charsets.UTF_8)
+        }
+        val isCp1252 = norm == "CP1252" || norm == "WINDOWS-1252"
+        val out = ByteArrayOutputStream(text.length + 8)
+        for (ch in text) {
+            if (ch.code in 0x20..0x7E || ch == '\n' || ch == '\r' || ch == '\t') {
+                out.write(ch.code)
+                continue
+            }
+            val mapped: Int? = if (isCp1252) {
+                when (ch) {
+                    'á' -> 0xE1; 'é' -> 0xE9; 'í' -> 0xED; 'ó' -> 0xF3; 'ú' -> 0xFA
+                    'Á' -> 0xC1; 'É' -> 0xC9; 'Í' -> 0xCD; 'Ó' -> 0xD3; 'Ú' -> 0xDA
+                    'ñ' -> 0xF1; 'Ñ' -> 0xD1; 'ü' -> 0xFC; 'Ü' -> 0xDC
+                    'º' -> 0xBA; 'ª' -> 0xAA; '°' -> 0xB0; '¡' -> 0xA1; '¿' -> 0xBF
+                    '•' -> '-'.code; '★' -> '*'.code; '—', '–' -> '-'.code
+                    else -> null
+                }
+            } else {
+                // Exact PC850 Multilingual (ESC t 2) code page bytes
+                when (ch) {
+                    'á' -> 0xA0; 'é' -> 0x82; 'í' -> 0xA1; 'ó' -> 0xA2; 'ú' -> 0xA3
+                    'Á' -> 0xB5; 'É' -> 0x90; 'Í' -> 0xD6; 'Ó' -> 0xE0; 'Ú' -> 0xE9
+                    'ñ' -> 0xA4; 'Ñ' -> 0xA5; 'ü' -> 0x81; 'Ü' -> 0x9A
+                    'º' -> 0xA7; 'ª' -> 0xA6; '°' -> 0xF8; '¡' -> 0xAD; '¿' -> 0xA8
+                    '•' -> '-'.code; '★' -> '*'.code; '—', '–' -> '-'.code
+                    else -> null
+                }
+            }
+            if (mapped != null) {
+                out.write(mapped)
+            } else {
+                out.write('?'.code)
+            }
+        }
+        return out.toByteArray()
     }
 
     fun formatTwoColumnLine(left: String, right: String, columns: Int): String {
@@ -144,18 +203,23 @@ object EscPosFormatter {
     fun encodeBitmapToEscPosRaster(
         source: Bitmap,
         rollSize: ThermalRollSize,
-        logoPosition: BoothLogoPosition
+        logoPosition: BoothLogoPosition,
+        logoSize: BoothLogoSize = BoothLogoSize.MEDIUM,
+        logoColorMode: BoothLogoColorMode = BoothLogoColorMode.ORIGINAL
     ): ByteArray {
         if (logoPosition == BoothLogoPosition.HIDDEN) return ByteArray(0)
-        val maxDotsWidth = when (rollSize) {
-            ThermalRollSize.MM_58 -> 240
-            ThermalRollSize.MM_76 -> 288
-            ThermalRollSize.MM_80 -> 320
-            ThermalRollSize.MM_112 -> 384
+        val baseDotsWidth = when (rollSize) {
+            ThermalRollSize.MM_58 -> 224
+            ThermalRollSize.MM_76 -> 272
+            ThermalRollSize.MM_80 -> 304
+            ThermalRollSize.MM_112 -> 368
         }
+        val headLimit = (rollSize.thermalHeadDotsWidth - 16).coerceAtLeast(240)
+        val maxDotsWidth = (baseDotsWidth * logoSize.scaleFactor).toInt().coerceIn(112, headLimit)
+        val maxHeight = (160 * logoSize.scaleFactor).toInt().coerceIn(72, 300)
         val targetW = ((minOf(source.width, maxDotsWidth) + 7) / 8) * 8
         val ratio = targetW.toFloat() / source.width.coerceAtLeast(1).toFloat()
-        val targetH = (source.height * ratio).toInt().coerceIn(24, 160)
+        val targetH = (source.height * ratio).toInt().coerceIn(24, maxHeight)
         val scaled = Bitmap.createScaledBitmap(source, targetW.coerceAtLeast(8), targetH, true)
         val widthBytes = scaled.width / 8
         val height = scaled.height
@@ -166,28 +230,51 @@ object EscPosFormatter {
             BoothLogoPosition.TOP_RIGHT -> out.write(CMD_ALIGN_RIGHT)
             else -> out.write(CMD_ALIGN_CENTER)
         }
-        out.write(
-            byteArrayOf(
-                0x1D, 0x76, 0x30, 0x00,
-                (widthBytes and 0xFF).toByte(),
-                ((widthBytes shr 8) and 0xFF).toByte(),
-                (height and 0xFF).toByte(),
-                ((height shr 8) and 0xFF).toByte()
-            )
+        val bayer4x4 = arrayOf(
+            intArrayOf(0, 8, 2, 10),
+            intArrayOf(12, 4, 14, 6),
+            intArrayOf(3, 11, 1, 9),
+            intArrayOf(15, 7, 13, 5)
         )
-        for (y in 0 until height) {
-            for (xByte in 0 until widthBytes) {
-                var byteVal = 0
-                for (bit in 0 until 8) {
-                    val px = scaled.getPixel(xByte * 8 + bit, y)
-                    val alpha = Color.alpha(px)
-                    val luminance = (Color.red(px) * 0.299 + Color.green(px) * 0.587 + Color.blue(px) * 0.114)
-                    if (alpha > 80 && luminance < 150.0) {
-                        byteVal = byteVal or (1 shl (7 - bit))
+        val pixels = IntArray(scaled.width * height)
+        scaled.getPixels(pixels, 0, scaled.width, 0, 0, scaled.width, height)
+        var yStart = 0
+        while (yStart < height) {
+            val bandH = minOf(SAFE_RASTER_STRIP_HEIGHT, height - yStart)
+            out.write(
+                byteArrayOf(
+                    0x1D, 0x76, 0x30, 0x00,
+                    (widthBytes and 0xFF).toByte(),
+                    ((widthBytes shr 8) and 0xFF).toByte(),
+                    (bandH and 0xFF).toByte(),
+                    ((bandH shr 8) and 0xFF).toByte()
+                )
+            )
+            for (y in yStart until (yStart + bandH)) {
+                val rowOff = y * scaled.width
+                for (xByte in 0 until widthBytes) {
+                    var byteVal = 0
+                    val baseX = xByte * 8
+                    for (bit in 0 until 8) {
+                        val pxX = baseX + bit
+                        val px = pixels[rowOff + pxX]
+                        val alpha = Color.alpha(px)
+                        val luminance = (Color.red(px) * 0.299 + Color.green(px) * 0.587 + Color.blue(px) * 0.114)
+                        val isInk = if (logoColorMode == BoothLogoColorMode.MONOCHROME) {
+                            alpha > 80 && luminance < 172.0
+                        } else {
+                            // Ordered 4x4 halftone preserves original logo tonal gradation on 1-bit heads
+                            val ditherThreshold = 52.0 + (bayer4x4[y and 3][pxX and 3] * 11.5)
+                            alpha > 80 && luminance < ditherThreshold
+                        }
+                        if (isInk) {
+                            byteVal = byteVal or (1 shl (7 - bit))
+                        }
                     }
+                    out.write(byteVal)
                 }
-                out.write(byteVal)
             }
+            yStart += bandH
         }
         out.write('\n'.code)
         if (scaled !== source) scaled.recycle()
@@ -235,10 +322,10 @@ object EscPosFormatter {
                 }
                 val canvas = Canvas(scaled)
                 val clearRect = RectF(
-                    (qrRectOnSource.left * ratio - 4f).coerceAtLeast(0f),
-                    (qrRectOnSource.top * ratio - 4f).coerceAtLeast(0f),
-                    (qrRectOnSource.right * ratio + 4f).coerceAtMost(headDots.toFloat()),
-                    (qrRectOnSource.bottom * ratio + 4f).coerceAtMost(targetH.toFloat())
+                    (qrRectOnSource.left * ratio - 1f).coerceAtLeast(0f),
+                    (qrRectOnSource.top * ratio - 1f).coerceAtLeast(0f),
+                    (qrRectOnSource.right * ratio + 1f).coerceAtMost(headDots.toFloat()),
+                    (qrRectOnSource.bottom * ratio + 1f).coerceAtMost(targetH.toFloat())
                 )
                 val whitePaint = Paint().apply {
                     color = Color.WHITE
@@ -274,40 +361,59 @@ object EscPosFormatter {
             PrinterDensity.DARK -> 185.0
         }
         val lockedQrThreshold = ImmutableQrPrintSpec.LOCKED_RASTER_LUMINANCE_THRESHOLD
-        val stripHeight = 192
+        val stripHeight = SAFE_RASTER_STRIP_HEIGHT
         val singleCopyOut = ByteArrayOutputStream()
         singleCopyOut.write(CMD_INIT)
-        singleCopyOut.write(CMD_ALIGN_CENTER)
+        singleCopyOut.write(CMD_LEFT_MARGIN_ZERO)
+        singleCopyOut.write(printAreaWidthCommand(headDots))
+        singleCopyOut.write(CMD_ALIGN_LEFT)
+
+        val pixels = IntArray(scaled.width * totalHeight)
+        scaled.getPixels(pixels, 0, scaled.width, 0, 0, scaled.width, totalHeight)
+        val bandBuf = ByteArray(widthBytes * stripHeight)
 
         var yStart = 0
         while (yStart < totalHeight) {
             val bandH = minOf(stripHeight, totalHeight - yStart)
-            singleCopyOut.write(
-                byteArrayOf(
-                    0x1D, 0x76, 0x30, 0x00,
-                    (widthBytes and 0xFF).toByte(),
-                    ((widthBytes shr 8) and 0xFF).toByte(),
-                    (bandH and 0xFF).toByte(),
-                    ((bandH shr 8) and 0xFF).toByte()
-                )
-            )
+            var bandHasInk = false
+            var outIdx = 0
             for (y in yStart until (yStart + bandH)) {
                 val inQrY = qrDotTop >= 0 && y in qrDotTop until qrDotBottom
+                val rowOff = y * scaled.width
                 for (xByte in 0 until widthBytes) {
                     var byteVal = 0
                     val baseX = xByte * 8
                     for (bit in 0 until 8) {
                         val pxX = baseX + bit
-                        val px = scaled.getPixel(pxX, y)
-                        val alpha = Color.alpha(px)
-                        val lum = Color.red(px) * 0.299 + Color.green(px) * 0.587 + Color.blue(px) * 0.114
+                        val px = pixels[rowOff + pxX]
+                        val alpha = (px ushr 24) and 0xFF
+                        val r = (px shr 16) and 0xFF
+                        val g = (px shr 8) and 0xFF
+                        val b = px and 0xFF
+                        val lum = r * 0.299 + g * 0.587 + b * 0.114
                         val threshold = if (inQrY && pxX in qrDotLeft until qrDotRight) lockedQrThreshold else lumThreshold
                         if (alpha > 80 && lum < threshold) {
                             byteVal = byteVal or (1 shl (7 - bit))
                         }
                     }
-                    singleCopyOut.write(byteVal)
+                    if (byteVal != 0) bandHasInk = true
+                    bandBuf[outIdx++] = byteVal.toByte()
                 }
+            }
+            if (!bandHasInk) {
+                // Compact micro-feed (ESC J n) skips blank white bands without sending dead zero bytes
+                singleCopyOut.write(byteArrayOf(0x1B, 0x4A, bandH.toByte()))
+            } else {
+                singleCopyOut.write(
+                    byteArrayOf(
+                        0x1D, 0x76, 0x30, 0x00,
+                        (widthBytes and 0xFF).toByte(),
+                        ((widthBytes shr 8) and 0xFF).toByte(),
+                        (bandH and 0xFF).toByte(),
+                        ((bandH shr 8) and 0xFF).toByte()
+                    )
+                )
+                singleCopyOut.write(bandBuf, 0, outIdx)
             }
             yStart += bandH
         }
@@ -370,9 +476,9 @@ object EscPosFormatter {
         // Store QR data
         out.write(byteArrayOf(0x1D, 0x28, 0x6B, pL, pH, 0x31, 0x50, 0x30))
         out.write(data)
-        // Print QR
+        // Print QR with compact 4-dot bottom feed (0.5mm) instead of full blank line to save paper
         out.write(byteArrayOf(0x1D, 0x28, 0x6B, 0x03, 0x00, 0x31, 0x51, 0x30))
-        out.write('\n'.code)
+        out.write(byteArrayOf(0x1B, 0x4A, 0x04))
         return out.toByteArray()
     }
 
@@ -400,7 +506,12 @@ object EscPosFormatter {
         } else {
             SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault()).format(Date(receipt.timestamp))
         }
-        val raffleLabel = receipt.raffleName.ifBlank { prefs.customBrandName }
+        val shouldPrintRaffleName = receipt.printRaffleNameEnabled
+        val raffleLabel = if (shouldPrintRaffleName) {
+            receipt.raffleName.ifBlank { prefs.customBrandName }
+        } else {
+            ""
+        }
         val boothLabel = receipt.boothName.ifBlank { "Puesto POS" }
         val sellerLabel = receipt.sellerName.ifBlank { "Vendedor" }
         val sepChar = when (style) {
@@ -413,26 +524,36 @@ object EscPosFormatter {
         val out = ByteArrayOutputStream()
 
         fun writeLine(text: String) {
-            out.write(text.toByteArray(charset))
+            out.write(encodeEscPosText(text, cfg.characterEncoding))
             out.write('\n'.code)
         }
 
         val totalCopies = cfg.copiesCount.coerceIn(1, 3)
         repeat(totalCopies) { copyIndex ->
             out.write(CMD_INIT)
+            out.write(CMD_LEFT_MARGIN_ZERO)
+            out.write(printAreaWidthCommand(cfg.paperRollSize.thermalHeadDotsWidth))
             out.write(selectCodePageCommand(cfg.characterEncoding))
             if (cfg.printDensity.escPosBoldEmphasis || cfg.paperRollType.recommendedHeatLevel >= 2) {
                 out.write(CMD_BOLD_ON)
             }
 
-            // 1. Booth Logo in configured position (if enabled)
+            // 1. Booth Logo in configured position, size & Original/Monochrome mode (if enabled)
             if (cfg.printLogoHeader && cfg.logoPosition != BoothLogoPosition.HIDDEN && logoBitmap != null) {
                 runCatching {
-                    out.write(encodeBitmapToEscPosRaster(logoBitmap, cfg.paperRollSize, cfg.logoPosition))
+                    out.write(
+                        encodeBitmapToEscPosRaster(
+                            source = logoBitmap,
+                            rollSize = cfg.paperRollSize,
+                            logoPosition = cfg.logoPosition,
+                            logoSize = cfg.logoSize,
+                            logoColorMode = cfg.logoColorMode
+                        )
+                    )
                 }
             }
 
-            // 2. START OF TICKET: Raffle Name, Booth Name, Seller Name
+            // 2. START OF TICKET: Optional Raffle Name (controlled by Admin booth setting), Booth Name, Seller Name
             val selectedFont = ReceiptPrintFont.fromKey(prefs.receiptFontFamily)
             val useCompactBase = style == ThermalTicketPrintStyle.COMPACT_EXPRESS ||
                 prefs.receiptFontSizeSp <= 10 ||
@@ -456,24 +577,33 @@ object EscPosFormatter {
                     writeLine(sepLine)
                     out.write(CMD_BOLD_ON)
                     out.write(CMD_DOUBLE_HEIGHT_ON)
-                    writeLine(raffleLabel.uppercase(Locale.getDefault()).take(cols))
-                    out.write(baseFont)
-                    writeLine(prefs.customBrandName.uppercase(Locale.getDefault()).take(cols))
+                    if (shouldPrintRaffleName && raffleLabel.isNotBlank()) {
+                        writeLine(raffleLabel.uppercase(Locale.getDefault()).take(cols))
+                        out.write(baseFont)
+                        writeLine(prefs.customBrandName.uppercase(Locale.getDefault()).take(cols))
+                    } else {
+                        writeLine(boothLabel.uppercase(Locale.getDefault()).take(cols))
+                        out.write(baseFont)
+                    }
                     out.write(CMD_BOLD_OFF)
                     writeLine(sepLine)
                     out.write(CMD_ALIGN_LEFT)
                     out.write(CMD_BOLD_ON)
-                    writeLine("RIFA    : ${raffleLabel.take((cols - 10).coerceAtLeast(10))}")
+                    if (shouldPrintRaffleName && raffleLabel.isNotBlank()) {
+                        writeLine("RIFA    : ${raffleLabel.take((cols - 10).coerceAtLeast(10))}")
+                    }
                     writeLine("PUESTO  : ${boothLabel.take((cols - 10).coerceAtLeast(10))}")
                     writeLine("VENDEDOR: ${sellerLabel.take((cols - 10).coerceAtLeast(10))}")
                     out.write(CMD_BOLD_OFF)
                     writeLine(thinSep)
                 }
                 ThermalTicketPrintStyle.COMPACT_EXPRESS -> {
-                    out.write(CMD_ALIGN_CENTER)
-                    out.write(CMD_BOLD_ON)
-                    writeLine(raffleLabel.uppercase(Locale.getDefault()).take(cols))
-                    out.write(CMD_BOLD_OFF)
+                    if (shouldPrintRaffleName && raffleLabel.isNotBlank()) {
+                        out.write(CMD_ALIGN_CENTER)
+                        out.write(CMD_BOLD_ON)
+                        writeLine(raffleLabel.uppercase(Locale.getDefault()).take(cols))
+                        out.write(CMD_BOLD_OFF)
+                    }
                     out.write(CMD_ALIGN_LEFT)
                     writeLine("Puesto: $boothLabel | Vend: $sellerLabel".take(cols))
                     writeLine(sepLine)
@@ -482,12 +612,18 @@ object EscPosFormatter {
                     out.write(CMD_ALIGN_CENTER)
                     out.write(CMD_BOLD_ON)
                     out.write(CMD_DOUBLE_HEIGHT_ON)
-                    writeLine(raffleLabel.uppercase(Locale.getDefault()).take(cols))
+                    if (shouldPrintRaffleName && raffleLabel.isNotBlank()) {
+                        writeLine(raffleLabel.uppercase(Locale.getDefault()).take(cols))
+                    } else {
+                        writeLine(boothLabel.uppercase(Locale.getDefault()).take(cols))
+                    }
                     out.write(baseFont)
                     out.write(CMD_BOLD_OFF)
                     writeLine(sepLine)
                     out.write(CMD_ALIGN_LEFT)
-                    writeLine("Rifa: $raffleLabel".take(cols))
+                    if (shouldPrintRaffleName && raffleLabel.isNotBlank()) {
+                        writeLine("Rifa: $raffleLabel".take(cols))
+                    }
                     writeLine("Puesto: $boothLabel".take(cols))
                     writeLine("Vendedor: $sellerLabel".take(cols))
                     writeLine(sepLine)
@@ -515,9 +651,9 @@ object EscPosFormatter {
             out.write(CMD_ALIGN_LEFT)
             out.write(baseFontSelect)
             out.write(bodySizeCmd)
-            writeLine("Sorteo : ${receipt.drawName}".take(bodyCols))
-            writeLine("Fecha  : $dateStr".take(bodyCols))
-            writeLine("#Fac   : ${receipt.folioUuid.take(12).uppercase(Locale.US)}".take(bodyCols))
+            wrapText("Sorteo: ${receipt.drawName}", bodyCols).forEach { writeLine(it) }
+            writeLine("Fecha: $dateStr".take(bodyCols))
+            writeLine("#Fac: ${receipt.folioUuid.take(12).uppercase(Locale.US)}".take(bodyCols))
             if (receipt.customerCode.isNotBlank()) {
                 writeLine("Cliente: ${receipt.customerCode} ${receipt.customerDisplayName}".take(bodyCols))
             }
@@ -541,9 +677,12 @@ object EscPosFormatter {
             }
             val soldCols = if (soldSizeSp >= 18) (cols / 2).coerceAtLeast(16) else cols
 
+            // Regla General Antifraude: el ID único del número vendido solo se imprime en el boleto ORIGINAL.
+            // En cualquier reimpresión o copia adicional se omite para impedir que el vendedor conozca el ID.
+            val allowSoldNumberIds = !isReprintTicket && copyIndex == 0
             receipt.items.forEachIndexed { idx, item ->
                 val numCol = if (soldCols < 18) "#${item.number.padStart(2, '0')}" else "No. ${item.number.padStart(2, '0')}"
-                val amtCol = "${receipt.currency.symbol} ${"%.2f".format(Locale.US, item.amount)}"
+                val amtCol = com.example.data.repository.formatNetCurrency(receipt.currency.symbol, item.amount)
                 out.write(CMD_FONT_A)
                 out.write(CMD_BOLD_ON)
                 out.write(soldSizeCmd)
@@ -552,7 +691,7 @@ object EscPosFormatter {
                 out.write(CMD_BOLD_OFF)
                 out.write(baseFontSelect)
                 val saleId = receipt.ticketIds.getOrNull(idx).orEmpty()
-                if (saleId.isNotBlank()) {
+                if (allowSoldNumberIds && saleId.isNotBlank()) {
                     val uid = TicketNumberIdCodec.formatSoldNumberUniqueId(saleId)
                     writeLine("  ID No: $uid".take(cols))
                 }
@@ -566,7 +705,7 @@ object EscPosFormatter {
             val totalStr = if (receipt.isLoyaltyFreeTicket) {
                 "GRATIS"
             } else {
-                "${receipt.currency.symbol} ${"%.2f".format(Locale.US, receipt.totalAmount)}"
+                com.example.data.repository.formatNetCurrency(receipt.currency.symbol, receipt.totalAmount)
             }
             out.write(CMD_FONT_A)
             out.write(CMD_BOLD_ON)
@@ -576,20 +715,90 @@ object EscPosFormatter {
             out.write(CMD_BOLD_OFF)
             out.write(baseFontSelect)
 
-            if (receipt.royaltyCode.isNotBlank()) {
+            if (receipt.royaltyCode.isNotBlank() && receipt.appliedPromotions.isNotEmpty()) {
                 writeLine("Regalia: ${receipt.royaltyCode}".take(cols))
             }
             receipt.appliedPromotions.forEach { promo ->
                 wrapText("* $promo", cols).forEach { writeLine(it) }
             }
 
-            // Global security rule: NEVER print QR on reprints or duplicate copies even if printQrCode is enabled,
-            // preventing duplicate valid QR codes during prize scanning. Also omit extra top blank line above QR.
-            val allowQrOnThisCopy = cfg.printQrCode && !isReprintTicket && copyIndex == 0
+            // Booth Administrator controls whether QR is printed; when enabled, QR size remains system-locked
+            // (2.5x2.5 cm) on ORIGINAL tickets and NEVER prints on reprints or duplicate copies.
+            val allowQrOnThisCopy = receipt.printQrEnabled && ImmutableQrPrintSpec.LOCKED_PRINT_QR_ENABLED && !isReprintTicket && copyIndex == 0
             if (allowQrOnThisCopy) {
                 val qrPayload = receipt.physicalQrPayload
-                val lockedModSize = resolveAdaptiveQrModuleSize(cfg.paperRollSize, qrPayload.length)
-                out.write(buildEscPosQrBytes(qrPayload, moduleSize = lockedModSize))
+                val headDots = ((cfg.paperRollSize.thermalHeadDotsWidth / 8) * 8).coerceAtLeast(384)
+                val qrDotSize = ImmutableQrPrintSpec.LOCKED_THERMAL_DOTS_SIZE.coerceAtMost(headDots - 16)
+                val uniformQrBmp = QrCodeUtility.generateImmutablePrintQrBitmap(
+                    content = qrPayload,
+                    targetSizePx = qrDotSize
+                )
+                if (uniformQrBmp != null) {
+                    try {
+                        val rowBitmap = Bitmap.createBitmap(headDots, uniformQrBmp.height, Bitmap.Config.ARGB_8888)
+                        try {
+                            val rowCanvas = Canvas(rowBitmap)
+                            rowCanvas.drawColor(Color.WHITE)
+                            val left = ((headDots - uniformQrBmp.width) / 2).coerceAtLeast(0)
+                            val crispPaint = Paint().apply {
+                                isFilterBitmap = false
+                                isAntiAlias = false
+                                isDither = false
+                            }
+                            rowCanvas.drawBitmap(uniformQrBmp, left.toFloat(), 0f, crispPaint)
+                            val widthBytes = headDots / 8
+                            val heightPx = rowBitmap.height
+                            val pixels = IntArray(headDots * heightPx)
+                            rowBitmap.getPixels(pixels, 0, headDots, 0, 0, headDots, heightPx)
+                            out.write(CMD_LEFT_MARGIN_ZERO)
+                            out.write(CMD_ALIGN_LEFT)
+                            val rowBytes = ByteArray(widthBytes)
+                            var yStart = 0
+                            while (yStart < heightPx) {
+                                val bandH = minOf(SAFE_RASTER_STRIP_HEIGHT, heightPx - yStart)
+                                out.write(
+                                    byteArrayOf(
+                                        0x1D, 0x76, 0x30, 0x00,
+                                        (widthBytes and 0xFF).toByte(),
+                                        ((widthBytes shr 8) and 0xFF).toByte(),
+                                        (bandH and 0xFF).toByte(),
+                                        ((bandH shr 8) and 0xFF).toByte()
+                                    )
+                                )
+                                for (y in yStart until (yStart + bandH)) {
+                                    rowBytes.fill(0)
+                                    val rowOff = y * headDots
+                                    for (xByte in 0 until widthBytes) {
+                                        var b = 0
+                                        val baseX = xByte * 8
+                                        for (bit in 0 until 8) {
+                                            val px = pixels[rowOff + baseX + bit]
+                                            val r = (px shr 16) and 0xFF
+                                            val g = (px shr 8) and 0xFF
+                                            val bl = px and 0xFF
+                                            val lum = 0.299 * r + 0.587 * g + 0.114 * bl
+                                            if (lum < ImmutableQrPrintSpec.LOCKED_RASTER_LUMINANCE_THRESHOLD) {
+                                                b = b or (1 shl (7 - bit))
+                                            }
+                                        }
+                                        rowBytes[xByte] = b.toByte()
+                                    }
+                                    out.write(rowBytes)
+                                }
+                                yStart += bandH
+                            }
+                            // Minimal 4-dot micro-feed below QR (instead of full line break) to save thermal paper
+                            out.write(byteArrayOf(0x1B, 0x4A, 0x04))
+                        } finally {
+                            rowBitmap.recycle()
+                        }
+                    } finally {
+                        uniformQrBmp.recycle()
+                    }
+                } else {
+                    val lockedModSize = resolveAdaptiveQrModuleSize(cfg.paperRollSize, qrPayload.length)
+                    out.write(buildEscPosQrBytes(qrPayload, moduleSize = lockedModSize))
+                }
             }
 
             out.write(CMD_ALIGN_CENTER)
@@ -635,7 +844,7 @@ object EscPosFormatter {
         val out = ByteArrayOutputStream()
 
         fun writeLine(text: String) {
-            out.write(text.toByteArray(charset))
+            out.write(encodeEscPosText(text, cfg.characterEncoding))
             out.write('\n'.code)
         }
 
@@ -707,7 +916,7 @@ object EscPosFormatter {
         out.write(CMD_FONT_A)
         out.write(CMD_BOLD_ON)
         out.write(CMD_CHAR_SIZE_DOUBLE_WH)
-        writeLine(formatTwoColumnLine("TOTAL", "C$ 150.00", totalDoubleCols))
+        writeLine(formatTwoColumnLine("TOTAL", "C$ 150", totalDoubleCols))
         out.write(CMD_CHAR_SIZE_NORMAL)
         out.write(CMD_BOLD_OFF)
         out.write(baseFontSelect)
@@ -743,7 +952,7 @@ object EscPosFormatter {
         val out = ByteArrayOutputStream()
 
         fun writeLine(text: String) {
-            out.write(text.toByteArray(charset))
+            out.write(encodeEscPosText(text, cfg.characterEncoding))
             out.write('\n'.code)
         }
 
@@ -1147,14 +1356,20 @@ object ThermalPrinterManager {
                         sock.connect()
                         val out = sock.outputStream
                         payloads.forEachIndexed { idx, (rec, bytes) ->
-                            out.write(bytes)
-                            out.flush()
+                            writeEscPosChunked(
+                                out = out,
+                                bytes = bytes,
+                                chunkSize = BT_CHUNK_SIZE_BYTES,
+                                delayMsPerChunk = BT_CHUNK_DELAY_MS
+                            )
                             printed.add(rec.folioUuid)
                             onTicketPrinted(rec)
-                            if (idx < payloads.lastIndex) {
-                                // Allow thermal head to finish feeding & cutting independent invoice before next
-                                delay(450L)
+                            val settleMs = if (idx < payloads.lastIndex) {
+                                (bytes.size / 90L).coerceIn(550L, 1_400L)
+                            } else {
+                                (bytes.size / 90L).coerceIn(500L, 1_500L)
                             }
+                            delay(settleMs)
                         }
                     }
                 }.exceptionOrNull()
@@ -1445,6 +1660,35 @@ object ThermalPrinterManager {
         }
     }
 
+    internal const val BT_CHUNK_SIZE_BYTES = 256
+    internal const val BT_CHUNK_DELAY_MS = 20L
+    internal const val TCP_CHUNK_SIZE_BYTES = 1024
+    internal const val TCP_CHUNK_DELAY_MS = 10L
+
+    /**
+     * Streams ESC/POS bytes in paced chunks so 80mm/112mm raster tickets never overflow thermal
+     * printer RX buffers (which causes mid-raster byte loss -> garbled text & half-printed tickets).
+     */
+    internal fun writeEscPosChunked(
+        out: java.io.OutputStream,
+        bytes: ByteArray,
+        chunkSize: Int,
+        delayMsPerChunk: Long
+    ) {
+        if (bytes.isEmpty()) return
+        val safeChunk = chunkSize.coerceAtLeast(128)
+        var offset = 0
+        while (offset < bytes.size) {
+            val len = minOf(safeChunk, bytes.size - offset)
+            out.write(bytes, offset, len)
+            out.flush()
+            offset += len
+            if (offset < bytes.size && delayMsPerChunk > 0L) {
+                Thread.sleep(delayMsPerChunk)
+            }
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun sendBytesOverBluetooth(
         context: Context,
@@ -1466,9 +1710,16 @@ object ThermalPrinterManager {
             socket.use { sock ->
                 runCatching { adapter.cancelDiscovery() }
                 sock.connect()
-                sock.outputStream.use { out ->
-                    out.write(bytes)
-                    out.flush()
+                val out = sock.outputStream
+                writeEscPosChunked(
+                    out = out,
+                    bytes = bytes,
+                    chunkSize = BT_CHUNK_SIZE_BYTES,
+                    delayMsPerChunk = BT_CHUNK_DELAY_MS
+                )
+                // Allow Bluetooth SPP stack & 80mm thermal head to drain buffer before tearing down RFCOMM
+                if (bytes.size > 32) {
+                    Thread.sleep((bytes.size / 90L).coerceIn(500L, 1_500L))
                 }
             }
             PrintExecutionResult.Success("Impreso correctamente por Bluetooth ($macAddress).")
@@ -1491,10 +1742,18 @@ object ThermalPrinterManager {
         return runCatching {
             Socket().use { socket ->
                 socket.connect(InetSocketAddress(cleanHost, port.coerceIn(1, 65535)), TCP_CONNECT_TIMEOUT_MS)
-                socket.soTimeout = 4_000
-                socket.getOutputStream().use { out ->
-                    out.write(bytes)
-                    out.flush()
+                socket.tcpNoDelay = true
+                socket.soTimeout = 10_000
+                val out = socket.getOutputStream()
+                writeEscPosChunked(
+                    out = out,
+                    bytes = bytes,
+                    chunkSize = TCP_CHUNK_SIZE_BYTES,
+                    delayMsPerChunk = TCP_CHUNK_DELAY_MS
+                )
+                runCatching { socket.shutdownOutput() }
+                if (bytes.size > 32) {
+                    Thread.sleep(250L)
                 }
             }
             PrintExecutionResult.Success("Impreso correctamente en red ($cleanHost:$port).")
@@ -1519,6 +1778,7 @@ object ThermalPrinterManager {
     ): List<UnprintedOriginalInvoice> {
         val scoped = tickets.filter { t ->
             !t.isVoided &&
+                !t.isPosDraft &&
                 !t.originalPrinted &&
                 (filterBoothId.isNullOrBlank() || t.boothId == filterBoothId || t.sellerId == filterSellerId)
         }

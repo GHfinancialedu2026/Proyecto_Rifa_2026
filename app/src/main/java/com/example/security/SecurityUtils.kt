@@ -29,7 +29,12 @@ object SecurityConstants {
     fun hashPassword(password: String, saltBase64: String): String {
         val salt = Base64.decode(saltBase64, Base64.NO_WRAP)
         val spec = PBEKeySpec(password.toCharArray(), salt, PBKDF2_ITERATIONS, KEY_LENGTH_BITS)
-        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        val factory = try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        } catch (_: Exception) {
+            // Android 7.0/7.1 (API 24-25) only ships PBKDF2WithHmacSHA1
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1")
+        }
         val hash = factory.generateSecret(spec).encoded
         spec.clearPassword()
         return Base64.encodeToString(hash, Base64.NO_WRAP)

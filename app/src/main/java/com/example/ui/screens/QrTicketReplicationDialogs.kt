@@ -3,14 +3,19 @@ package com.example.ui.screens
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.util.Size
+import android.view.MotionEvent
 import android.view.ViewGroup
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
@@ -51,13 +56,20 @@ import com.example.data.local.*
 import com.example.data.repository.*
 import com.example.ui.components.*
 import com.example.ui.theme.*
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.DecodeHintType
+import com.google.zxing.MultiFormatReader
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Calendar
 import java.util.TimeZone
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Modal dialog allowing the seller to scan a previously sold internal ticket's QR code via:
@@ -229,9 +241,11 @@ fun QrTicketScannerDialog(
                         QrCameraViewfinderBox(
                             torchEnabled = torchEnabled,
                             onToggleTorch = { torchEnabled = !torchEnabled },
+                            resetSignal = lookupError,
                             onQrDetected = { rawQr ->
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 localScanError = null
+                                onClearError()
                                 if (onQrScanned != null) {
                                     onQrScanned(rawQr)
                                 } else {
@@ -397,6 +411,7 @@ fun QrTicketScannerDialog(
 private fun QrCameraViewfinderBox(
     torchEnabled: Boolean,
     onToggleTorch: () -> Unit,
+    resetSignal: String? = null,
     onQrDetected: (String) -> Unit,
     onCameraError: (String) -> Unit
 ) {
@@ -406,8 +421,24 @@ private fun QrCameraViewfinderBox(
     val currentOnCameraError by rememberUpdatedState(onCameraError)
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     val scanDispatched = remember { AtomicBoolean(false) }
+    val isDisposed = remember { AtomicBoolean(false) }
+    val lastScannedCode = remember { AtomicReference<String?>(null) }
+    val lastScannedAtMs = remember { AtomicLong(0L) }
+
+    val boundProviderRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
+    val boundAnalysisRef = remember { AtomicReference<ImageAnalysis?>(null) }
+    val previewViewRef = remember { AtomicReference<PreviewView?>(null) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
-    var lastScannedAt by remember { mutableLongStateOf(0L) }
+    var focusTriggerNonce by remember { mutableIntStateOf(0) }
+
+    // Allow immediate re-scan when an error banner is dismissed or reset
+    LaunchedEffect(resetSignal) {
+        if (resetSignal == null) {
+            lastScannedCode.set(null)
+            lastScannedAtMs.set(0L)
+            scanDispatched.set(false)
+        }
+    }
 
     LaunchedEffect(torchEnabled, boundCamera) {
         runCatching {
@@ -417,19 +448,46 @@ private fun QrCameraViewfinderBox(
         }
     }
 
+    // Automatic center autofocus on bind + gentle periodic re-focus when swapping between consecutive tickets
+    LaunchedEffect(boundCamera, focusTriggerNonce) {
+        val cam = boundCamera ?: return@LaunchedEffect
+        while (!isDisposed.get()) {
+            runCatching {
+                val pv = previewViewRef.get()
+                if (pv != null && pv.width > 0 && pv.height > 0) {
+                    val centerPoint = pv.meteringPointFactory.createPoint(pv.width / 2f, pv.height / 2f)
+                    val action = FocusMeteringAction.Builder(
+                        centerPoint,
+                        FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                    )
+                        .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                        .build()
+                    cam.cameraControl.startFocusAndMetering(action)
+                }
+            }
+            delay(2_400L)
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
+            isDisposed.set(true)
             runCatching {
-                ProcessCameraProvider.getInstance(context).get().unbindAll()
+                boundAnalysisRef.getAndSet(null)?.clearAnalyzer()
             }
-            analyzerExecutor.shutdown()
+            runCatching {
+                boundProviderRef.getAndSet(null)?.unbindAll()
+            }
+            runCatching {
+                analyzerExecutor.shutdownNow()
+            }
         }
     }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(224.dp)
+            .height(236.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(Color.Black)
             .testTag("qr_camera_preview_box")
@@ -441,41 +499,111 @@ private fun QrCameraViewfinderBox(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
+                    // COMPATIBLE (TextureView) prevents SurfaceView-inside-Dialog black/stale surface bugs
+                    // when closing and reopening the scanner quickly for a second ticket.
+                    implementationMode = PreviewView.ImplementationMode.COMPATIBLE
                     scaleType = PreviewView.ScaleType.FILL_CENTER
+                    setOnTouchListener { view, event ->
+                        if (event.action == MotionEvent.ACTION_UP) {
+                            runCatching {
+                                val cam = boundCamera
+                                if (cam != null) {
+                                    val pt = meteringPointFactory.createPoint(event.x, event.y)
+                                    val action = FocusMeteringAction.Builder(
+                                        pt,
+                                        FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                                    )
+                                        .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                        .build()
+                                    cam.cameraControl.startFocusAndMetering(action)
+                                }
+                                // Tap also resets same-code cooldown so user can force immediate re-read
+                                lastScannedCode.set(null)
+                                lastScannedAtMs.set(0L)
+                            }
+                            view.performClick()
+                        }
+                        true
+                    }
                 }
+                previewViewRef.set(previewView)
+
                 val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                 cameraProviderFuture.addListener(
                     {
+                        if (isDisposed.get()) return@addListener
                         runCatching {
                             val cameraProvider = cameraProviderFuture.get()
+                            if (isDisposed.get()) return@addListener
+                            boundProviderRef.set(cameraProvider)
+
                             val preview = Preview.Builder().build().also {
                                 it.surfaceProvider = previewView.surfaceProvider
                             }
+
+                            // Dedicated reusable ZXing reader on the single-threaded analyzer executor (zero GC churn)
+                            val reusableReader = MultiFormatReader().apply {
+                                setHints(
+                                    mapOf(
+                                        DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                                        DecodeHintType.TRY_HARDER to true,
+                                        DecodeHintType.CHARACTER_SET to "UTF-8"
+                                    )
+                                )
+                            }
+
+                            val resolutionSelector = ResolutionSelector.Builder()
+                                .setResolutionStrategy(
+                                    ResolutionStrategy(
+                                        Size(1280, 720),
+                                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                                    )
+                                )
+                                .build()
+
                             val imageAnalysis = ImageAnalysis.Builder()
+                                .setResolutionSelector(resolutionSelector)
                                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                 .build()
                                 .also { analysis ->
                                     analysis.setAnalyzer(analyzerExecutor) { imageProxy ->
                                         try {
-                                            val plane = imageProxy.planes.firstOrNull()
-                                            if (plane != null) {
-                                                val buffer = plane.buffer
-                                                val bytes = ByteArray(buffer.remaining())
-                                                buffer.get(bytes)
-                                                val decoded = QrCodeUtility.decodeQrFromYPlane(
-                                                    yBytes = bytes,
-                                                    width = imageProxy.width,
-                                                    height = imageProxy.height
-                                                )
+                                            if (isDisposed.get() || scanDispatched.get()) return@setAnalyzer
+                                            val plane = imageProxy.planes.firstOrNull() ?: return@setAnalyzer
+                                            val buffer = plane.buffer
+                                            buffer.rewind()
+                                            val bytes = ByteArray(buffer.remaining())
+                                            buffer.get(bytes)
+
+                                            val decoded = QrCodeUtility.decodeQrFromYPlane(
+                                                yBytes = bytes,
+                                                width = imageProxy.width,
+                                                height = imageProxy.height,
+                                                rowStride = plane.rowStride,
+                                                pixelStride = plane.pixelStride,
+                                                reusableReader = reusableReader
+                                            )?.trim()
+
+                                            if (!decoded.isNullOrBlank()) {
                                                 val now = System.currentTimeMillis()
-                                                if (!decoded.isNullOrBlank() &&
-                                                    (now - lastScannedAt > 1800L) &&
-                                                    scanDispatched.compareAndSet(false, true)
-                                                ) {
-                                                    lastScannedAt = now
+                                                val prevCode = lastScannedCode.get()
+                                                val elapsed = now - lastScannedAtMs.get()
+                                                // CRITICAL: Accept a DIFFERENT QR code IMMEDIATELY (only 220ms anti-jitter),
+                                                // while debouncing the EXACT SAME QR code for 1600ms to prevent spam.
+                                                val isDifferentCode = prevCode == null || prevCode != decoded
+                                                val allowedByCooldown = if (isDifferentCode) elapsed > 220L else elapsed > 1_600L
+
+                                                if (allowedByCooldown && scanDispatched.compareAndSet(false, true)) {
+                                                    lastScannedCode.set(decoded)
+                                                    lastScannedAtMs.set(now)
                                                     ContextCompat.getMainExecutor(ctx).execute {
-                                                        currentOnQrDetected(decoded)
-                                                        scanDispatched.set(false)
+                                                        try {
+                                                            if (!isDisposed.get()) {
+                                                                currentOnQrDetected(decoded)
+                                                            }
+                                                        } finally {
+                                                            scanDispatched.set(false)
+                                                        }
                                                     }
                                                 }
                                             }
@@ -484,17 +612,23 @@ private fun QrCameraViewfinderBox(
                                         }
                                     }
                                 }
+                            boundAnalysisRef.set(imageAnalysis)
+
                             cameraProvider.unbindAll()
-                            boundCamera = cameraProvider.bindToLifecycle(
+                            val cam = cameraProvider.bindToLifecycle(
                                 lifecycleOwner,
                                 CameraSelector.DEFAULT_BACK_CAMERA,
                                 preview,
                                 imageAnalysis
                             )
+                            boundCamera = cam
+                            focusTriggerNonce++
                         }.onFailure { err ->
-                            currentOnCameraError(
-                                "Cámara no disponible en este dispositivo (${err.message ?: "error de hardware"}). Use escaneo desde imagen o ingreso manual."
-                            )
+                            if (!isDisposed.get()) {
+                                currentOnCameraError(
+                                    "Cámara no disponible en este dispositivo (${err.message ?: "error de hardware"}). Use escaneo desde imagen o ingreso manual."
+                                )
+                            }
                         }
                     },
                     ContextCompat.getMainExecutor(ctx)
@@ -506,7 +640,7 @@ private fun QrCameraViewfinderBox(
 
         // Crisp Viewfinder Frame Overlay
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val frameSize = minOf(size.width, size.height) * 0.66f
+            val frameSize = minOf(size.width, size.height) * 0.68f
             val left = (size.width - frameSize) / 2f
             val top = (size.height - frameSize) / 2f
             val right = left + frameSize
@@ -529,7 +663,37 @@ private fun QrCameraViewfinderBox(
             drawLine(accent, Offset(right, bottom), Offset(right, bottom - corner), stroke, StrokeCap.Round)
         }
 
-        // Torch Button
+        // Refocus / Reset Scan Button (Top-Start)
+        IconButton(
+            onClick = {
+                lastScannedCode.set(null)
+                lastScannedAtMs.set(0L)
+                scanDispatched.set(false)
+                focusTriggerNonce++
+            },
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(8.dp)
+                .size(48.dp)
+                .testTag("qr_camera_refocus_btn")
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = Color.Black.copy(alpha = 0.55f),
+                modifier = Modifier.size(38.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Default.CenterFocusStrong,
+                        contentDescription = "Reenfocar cámara",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+
+        // Torch Button (Top-End)
         IconButton(
             onClick = onToggleTorch,
             modifier = Modifier
@@ -593,6 +757,9 @@ fun ReplicatedTicketCheckoutPopup(
     isInternetConnected: Boolean = true,
     selectedCustomer: CustomerEntity?,
     initialPaymentMethod: PaymentMethod,
+    currentUser: UserEntity? = null,
+    tenantBooths: List<BoothEntity> = emptyList(),
+    rotatorAssignments: List<RotatorBoothAssignmentEntity> = emptyList(),
     onLoadIntoPosCart: (draw: DrawEntity, normalizedItems: List<CartLineItem>) -> Unit,
     onConfirmMultiDrawSale: (targetSelections: List<DrawDateReplicationTarget>, paymentMethod: PaymentMethod) -> Unit,
     onDismiss: () -> Unit
@@ -635,6 +802,40 @@ fun ReplicatedTicketCheckoutPopup(
     }
     val isViewingToday = activeDateKey == todayKey
 
+    val drawsById = remember(tenantDraws) { tenantDraws.associateBy { it.id } }
+    val effectiveBooths = remember(tenantBooths, booth) {
+        if (tenantBooths.any { it.id == booth.id }) tenantBooths else tenantBooths + booth
+    }
+
+    fun applyRotatorAuthorization(
+        rawCandidates: List<ActiveDrawReplicationCandidate>
+    ): List<ActiveDrawReplicationCandidate> {
+        val actor = currentUser ?: return rawCandidates
+        return rawCandidates.map { cand ->
+            if (!cand.isEligible) return@map cand
+            val auth = RotatorAssignmentEngine.authorizeUserSale(
+                user = actor,
+                preferredBooth = booth,
+                draw = cand.draw,
+                targetDateKey = cand.drawDateKey,
+                tenantBooths = effectiveBooths,
+                assignments = rotatorAssignments,
+                drawsById = drawsById,
+                serverNowMillis = serverNowMillis,
+                timeZone = timeZone
+            )
+            if (auth.authorized) {
+                cand
+            } else {
+                cand.copy(
+                    isEligible = false,
+                    validationMessage = auth.denialReason
+                        ?: "Sorteo asignado a un rotador; venta denegada para vendedor."
+                )
+            }
+        }
+    }
+
     val todayCandidates = remember(
         sourceTicket,
         booth,
@@ -645,20 +846,24 @@ fun ReplicatedTicketCheckoutPopup(
         serverNowMillis / 1_000L,
         timeZone.id,
         globalOperationsPaused,
-        selectedCustomer?.id
+        selectedCustomer?.id,
+        currentUser?.id,
+        rotatorAssignments
     ) {
-        TicketReplicationEvaluator.buildAvailableDrawCandidatesForDate(
-            booth = booth,
-            tenantDraws = tenantDraws,
-            items = sourceTicket.items,
-            allTenantNumberRules = tenantNumberRules,
-            allTenantTickets = tenantTickets,
-            dailyRegistryEntries = dailyRegistryEntries,
-            serverNowMillis = serverNowMillis,
-            targetDateMillis = todayStartMillis,
-            globalOperationsPaused = globalOperationsPaused,
-            customer = selectedCustomer,
-            timeZone = timeZone
+        applyRotatorAuthorization(
+            TicketReplicationEvaluator.buildAvailableDrawCandidatesForDate(
+                booth = booth,
+                tenantDraws = tenantDraws,
+                items = sourceTicket.items,
+                allTenantNumberRules = tenantNumberRules,
+                allTenantTickets = tenantTickets,
+                dailyRegistryEntries = dailyRegistryEntries,
+                serverNowMillis = serverNowMillis,
+                targetDateMillis = todayStartMillis,
+                globalOperationsPaused = globalOperationsPaused,
+                customer = selectedCustomer,
+                timeZone = timeZone
+            )
         )
     }
 
@@ -673,23 +878,27 @@ fun ReplicatedTicketCheckoutPopup(
         activeDateMillis,
         timeZone.id,
         globalOperationsPaused,
-        selectedCustomer?.id
+        selectedCustomer?.id,
+        currentUser?.id,
+        rotatorAssignments
     ) {
         if (activeDateKey == todayKey) {
             todayCandidates
         } else {
-            TicketReplicationEvaluator.buildAvailableDrawCandidatesForDate(
-                booth = booth,
-                tenantDraws = tenantDraws,
-                items = sourceTicket.items,
-                allTenantNumberRules = tenantNumberRules,
-                allTenantTickets = tenantTickets,
-                dailyRegistryEntries = dailyRegistryEntries,
-                serverNowMillis = serverNowMillis,
-                targetDateMillis = activeDateMillis,
-                globalOperationsPaused = globalOperationsPaused,
-                customer = selectedCustomer,
-                timeZone = timeZone
+            applyRotatorAuthorization(
+                TicketReplicationEvaluator.buildAvailableDrawCandidatesForDate(
+                    booth = booth,
+                    tenantDraws = tenantDraws,
+                    items = sourceTicket.items,
+                    allTenantNumberRules = tenantNumberRules,
+                    allTenantTickets = tenantTickets,
+                    dailyRegistryEntries = dailyRegistryEntries,
+                    serverNowMillis = serverNowMillis,
+                    targetDateMillis = activeDateMillis,
+                    globalOperationsPaused = globalOperationsPaused,
+                    customer = selectedCustomer,
+                    timeZone = timeZone
+                )
             )
         }
     }
@@ -1776,7 +1985,11 @@ fun MultiDrawSaleReceiptDialog(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Boleto origen QR: ${result.sourceQrCode}",
+                                text = if (result.sourceQrCode.isNotBlank()) {
+                                    "Boleto origen QR: ${result.sourceQrCode}"
+                                } else {
+                                    "Venta Multi-Sorteo / Fechas (${result.receipts.size} factura(s))"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.weight(1f),
@@ -1867,8 +2080,7 @@ fun MultiDrawSaleReceiptDialog(
                                 }
 
                                 QrCodeVerificationBox(
-                                    code = receipt.qrVerificationCode,
-                                    qrPayload = receipt.physicalQrPayload
+                                    code = receipt.qrVerificationCode
                                 )
 
                                 Text(

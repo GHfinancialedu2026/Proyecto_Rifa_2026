@@ -4,6 +4,7 @@ import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,6 +23,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -89,6 +92,8 @@ private fun SellerPrinterConfigContent(
     }
     val boothDisplayName = myBooth?.name?.ifBlank { "Puesto POS" } ?: "Puesto POS"
     val boothLogoUri = myBooth?.customLogoUri.orEmpty()
+    val boothQrPrintEnabled = myBooth?.qrPrintEnabled ?: true
+    val boothRaffleNamePrintEnabled = myBooth?.raffleNamePrintEnabled ?: true
 
     // Editable printer configuration draft synchronized with DataStore
     var connectionType by remember(savedCfg) { mutableStateOf(savedCfg.connectionType) }
@@ -101,12 +106,13 @@ private fun SellerPrinterConfigContent(
     var printDensity by remember(savedCfg) { mutableStateOf(savedCfg.printDensity) }
     var printStyle by remember(savedCfg) { mutableStateOf(savedCfg.printStyle) }
     var logoPosition by remember(savedCfg) { mutableStateOf(savedCfg.logoPosition) }
+    var logoSize by remember(savedCfg) { mutableStateOf(savedCfg.logoSize) }
+    var logoColorMode by remember(savedCfg) { mutableStateOf(savedCfg.logoColorMode) }
     var soldItemFontSizeSp by remember(savedCfg) { mutableIntStateOf(savedCfg.soldItemFontSizeSp) }
     var printFooter by remember(savedCfg) { mutableStateOf(savedCfg.printFooter) }
     var copiesCount by remember(savedCfg) { mutableIntStateOf(savedCfg.copiesCount) }
     var feedLines by remember(savedCfg) { mutableIntStateOf(savedCfg.feedLinesAfterPrint) }
     var autoCut by remember(savedCfg) { mutableStateOf(savedCfg.autoCut) }
-    var printQr by remember(savedCfg) { mutableStateOf(savedCfg.printQrCode) }
     var printLogo by remember(savedCfg) { mutableStateOf(savedCfg.printLogoHeader) }
     var openDrawer by remember(savedCfg) { mutableStateOf(savedCfg.openCashDrawer) }
     var autoPrintOnSale by remember(savedCfg) { mutableStateOf(savedCfg.autoPrintOnSale) }
@@ -120,8 +126,8 @@ private fun SellerPrinterConfigContent(
 
     val draftConfig = remember(
         connectionType, printerName, btAddress, netHost, netPortText, rollType, rollSize,
-        printDensity, printStyle, logoPosition, soldItemFontSizeSp, printFooter,
-        copiesCount, feedLines, autoCut, printQr, printLogo, openDrawer, autoPrintOnSale,
+        printDensity, printStyle, logoPosition, logoSize, logoColorMode, soldItemFontSizeSp, printFooter,
+        copiesCount, feedLines, autoCut, printLogo, openDrawer, autoPrintOnSale,
         charEncoding, ticketIdNoticeText
     ) {
         ThermalPrinterConfig(
@@ -135,12 +141,14 @@ private fun SellerPrinterConfigContent(
             printDensity = printDensity,
             printStyle = printStyle,
             logoPosition = logoPosition,
+            logoSize = logoSize,
+            logoColorMode = logoColorMode,
             soldItemFontSizeSp = soldItemFontSizeSp.coerceIn(10, 22),
             printFooter = printFooter,
             copiesCount = copiesCount.coerceIn(1, 3),
             feedLinesAfterPrint = feedLines.coerceIn(0, 8),
             autoCut = autoCut,
-            printQrCode = printQr,
+            printQrCode = ImmutableQrPrintSpec.LOCKED_PRINT_QR_ENABLED,
             printLogoHeader = printLogo,
             openCashDrawer = openDrawer,
             autoPrintOnSale = autoPrintOnSale,
@@ -194,6 +202,16 @@ private fun SellerPrinterConfigContent(
         SectionHeader(
             title = stringResource(R.string.printer_screen_title),
             subtitle = stringResource(R.string.printer_screen_subtitle)
+        )
+
+        // Real-Time Booth Paper Roll Consumption & Print History (in cm)
+        val boothPaperConfig = remember(uiState.scopedBoothPaperRollConfigs, myBooth?.id) {
+            myBooth?.let { b -> uiState.scopedBoothPaperRollConfigs.firstOrNull { it.boothId == b.id } }
+        }
+        SellerBoothPaperConsumptionCard(
+            booth = myBooth,
+            config = boothPaperConfig,
+            logs = uiState.scopedPaperRollConsumptionLogs
         )
 
         // Hero Active Printer Status & Quick Test Actions
@@ -749,36 +767,170 @@ private fun SellerPrinterConfigContent(
                     }
                 }
 
-                // Booth Logo Position Configuration
+                // Grouped Booth Logo Configuration Panel (Enable/Disable, Position, Physical Size & Original/Monochrome Mode)
                 HorizontalDivider()
-                Text(
-                    text = "Posición del Logo Asignado al Puesto ($boothDisplayName):",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold
-                )
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(BoothLogoPosition.entries) { pos ->
-                        FilterChip(
-                            selected = logoPosition == pos,
-                            onClick = {
-                                logoPosition = pos
-                                printLogo = pos != BoothLogoPosition.HIDDEN
-                            },
-                            label = { Text(pos.labelEs) },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = when (pos) {
-                                        BoothLogoPosition.TOP_CENTER -> Icons.Default.FormatAlignCenter
-                                        BoothLogoPosition.TOP_LEFT -> Icons.Default.FormatAlignLeft
-                                        BoothLogoPosition.TOP_RIGHT -> Icons.Default.FormatAlignRight
-                                        BoothLogoPosition.HIDDEN -> Icons.Default.VisibilityOff
-                                    },
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
+                val isLogoActive = printLogo && logoPosition != BoothLogoPosition.HIDDEN
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (isLogoActive) ImperialTeal.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("printer_logo_config_group")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            PreviewBoothLogoBadge(
+                                logoUri = boothLogoUri,
+                                sizeDp = 42,
+                                colorMode = logoColorMode
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Configuración del Logo del Puesto",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
-                            },
-                            modifier = Modifier.testTag("printer_logo_pos_${pos.name.lowercase()}")
-                        )
+                                Text(
+                                    text = if (isLogoActive) {
+                                        "$boothDisplayName • ${logoPosition.shortLabelEs} • ${logoSize.shortLabelEs} • ${logoColorMode.shortLabelEs}"
+                                    } else {
+                                        "$boothDisplayName • Oculto en impresión física"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = isLogoActive,
+                                onCheckedChange = { enabled ->
+                                    printLogo = enabled
+                                    if (enabled && logoPosition == BoothLogoPosition.HIDDEN) {
+                                        logoPosition = BoothLogoPosition.TOP_CENTER
+                                    } else if (!enabled) {
+                                        logoPosition = BoothLogoPosition.HIDDEN
+                                    }
+                                },
+                                modifier = Modifier.testTag("printer_logo_switch")
+                            )
+                        }
+
+                        AnimatedVisibility(visible = isLogoActive) {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+
+                                // 1. Logo Position
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = "Posición en el Boleto:",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        items(BoothLogoPosition.entries) { pos ->
+                                            FilterChip(
+                                                selected = logoPosition == pos,
+                                                onClick = {
+                                                    logoPosition = pos
+                                                    printLogo = pos != BoothLogoPosition.HIDDEN
+                                                },
+                                                label = { Text(pos.labelEs) },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        imageVector = when (pos) {
+                                                            BoothLogoPosition.TOP_CENTER -> Icons.Default.FormatAlignCenter
+                                                            BoothLogoPosition.TOP_LEFT -> Icons.Default.FormatAlignLeft
+                                                            BoothLogoPosition.TOP_RIGHT -> Icons.Default.FormatAlignRight
+                                                            BoothLogoPosition.HIDDEN -> Icons.Default.VisibilityOff
+                                                        },
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                },
+                                                modifier = Modifier.testTag("printer_logo_pos_${pos.name.lowercase()}")
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // 2. Logo Physical Size
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = "Tamaño del Logo en Impresión Física (${logoSize.labelEs}):",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        items(BoothLogoSize.entries) { sz ->
+                                            FilterChip(
+                                                selected = logoSize == sz,
+                                                onClick = { logoSize = sz },
+                                                label = { Text(sz.labelEs) },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        imageVector = Icons.Default.PhotoSizeSelectLarge,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                },
+                                                modifier = Modifier.testTag("printer_logo_size_${sz.name.lowercase()}")
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // 3. Logo Color Mode (Original vs Monochrome)
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = "Modo de Color del Logo:",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        BoothLogoColorMode.entries.forEach { mode ->
+                                            FilterChip(
+                                                selected = logoColorMode == mode,
+                                                onClick = { logoColorMode = mode },
+                                                label = { Text(mode.labelEs) },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        imageVector = if (mode == BoothLogoColorMode.ORIGINAL) {
+                                                            Icons.Default.Palette
+                                                        } else {
+                                                            Icons.Default.Contrast
+                                                        },
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                },
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("printer_logo_color_${mode.name.lowercase()}")
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = logoColorMode.descriptionEs,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -820,7 +972,9 @@ private fun SellerPrinterConfigContent(
                     receiptFooter = receiptFooter,
                     fontFamilyKey = fontFamily,
                     fontSizeSp = fontSizeSp,
-                    previewAsReprint = previewAsReprint
+                    previewAsReprint = previewAsReprint,
+                    qrPrintEnabled = boothQrPrintEnabled,
+                    raffleNamePrintEnabled = boothRaffleNamePrintEnabled
                 )
             }
         }
@@ -954,7 +1108,11 @@ private fun SellerPrinterConfigContent(
                     fontSizeSp != prefs.receiptFontSizeSp ||
                     soldItemFontSizeSp != savedCfg.soldItemFontSizeSp ||
                     rollSize != savedCfg.paperRollSize ||
-                    feedLines != savedCfg.feedLinesAfterPrint
+                    feedLines != savedCfg.feedLinesAfterPrint ||
+                    logoSize != savedCfg.logoSize ||
+                    logoColorMode != savedCfg.logoColorMode ||
+                    logoPosition != savedCfg.logoPosition ||
+                    printLogo != savedCfg.printLogoHeader
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = Color(0xFFFFFDF9),
@@ -997,7 +1155,14 @@ private fun SellerPrinterConfigContent(
                         )
                         HorizontalDivider(color = Color(0xFFCBD5E1))
                         Text(
-                            text = "#Fac: 9A4F2C10 • Sorteo Mañana",
+                            text = "Sorteo: Mañana",
+                            fontFamily = sampleFont,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = fontSizeSp.sp,
+                            color = Color(0xFF0F172A)
+                        )
+                        Text(
+                            text = "#Fac: 9A4F2C10",
                             fontFamily = sampleFont,
                             fontSize = fontSizeSp.sp,
                             color = Color(0xFF334155)
@@ -1084,27 +1249,55 @@ private fun SellerPrinterConfigContent(
                     onCheckedChange = { autoCut = it },
                     tag = "printer_autocut_switch"
                 )
-                PrinterToggleRow(
-                    title = "Imprimir Código QR de Verificación",
-                    subtitle = "Incluye QR legible con tamaño, grosor y fuente dedicados fijos (no modificables al ajustar el formato).",
-                    checked = printQr,
-                    onCheckedChange = { printQr = it },
-                    tag = "printer_qr_switch"
-                )
-                PrinterToggleRow(
-                    title = "Imprimir Logo del Puesto",
-                    subtitle = "Usa la posición configurada (${logoPosition.labelEs}).",
-                    checked = printLogo && logoPosition != BoothLogoPosition.HIDDEN,
-                    onCheckedChange = {
-                        printLogo = it
-                        if (it && logoPosition == BoothLogoPosition.HIDDEN) {
-                            logoPosition = BoothLogoPosition.TOP_CENTER
-                        } else if (!it) {
-                            logoPosition = BoothLogoPosition.HIDDEN
-                        }
+                Surface(
+                    color = if (boothQrPrintEnabled) {
+                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+                    } else {
+                        RiskAmberContainer.copy(alpha = 0.45f)
                     },
-                    tag = "printer_logo_switch"
-                )
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (boothQrPrintEnabled) ImperialTeal.copy(alpha = 0.45f) else RiskAmber.copy(alpha = 0.6f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("printer_qr_locked_spec_card")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = "Configuración QR controlada por el Administrador",
+                            tint = if (boothQrPrintEnabled) ImperialTeal else RiskAmber,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = if (boothQrPrintEnabled) {
+                                    "Impresión de QR: Activa • Tamaño Fijo 3×3 cm (${ImmutableQrPrintSpec.LOCKED_PHYSICAL_SIZE_MM}mm)"
+                                } else {
+                                    "Impresión de QR: Desactivada por el Administrador"
+                                },
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (boothQrPrintEnabled) {
+                                    "Habilitada desde Administración → Gestión → Puestos. El QR se imprime en tamaño fijo uniforme de 3×3 cm (${ImmutableQrPrintSpec.LOCKED_THERMAL_DOTS_SIZE} dots) y no puede ser modificado por ningún usuario."
+                                } else {
+                                    "El Administrador deshabilitó la impresión de QR para este puesto. Solo el Administrador puede reactivarla desde Gestión → Puestos (se conserva el tamaño fijo de 3×3 cm no modificable)."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
                 PrinterToggleRow(
                     title = "Agregar Pie de Página al Boleto",
                     subtitle = if (printFooter) "El pie de página se imprimirá al final del boleto." else "Desactivado: el boleto se imprimirá sin pie de página.",
@@ -1228,7 +1421,9 @@ private fun ThermalTicketLivePreviewCard(
     receiptFooter: String,
     fontFamilyKey: String,
     fontSizeSp: Int,
-    previewAsReprint: Boolean = false
+    previewAsReprint: Boolean = false,
+    qrPrintEnabled: Boolean = true,
+    raffleNamePrintEnabled: Boolean = true
 ) {
     val previewMaxWidth = when (config.paperRollSize) {
         ThermalRollSize.MM_58 -> 222.dp
@@ -1279,18 +1474,26 @@ private fun ThermalTicketLivePreviewCard(
                     HorizontalDivider(thickness = 1.dp, color = BurnishedGold)
                 }
 
-                // START OF TICKET: Logo in configured position + Raffle Name + Booth Name + Seller
+                // START OF TICKET: Logo in configured position, size & Original/Monochrome mode + Raffle Name + Booth Name + Seller
+                val centerLogoDp = (config.logoSize.previewCenterDp - if (isCompact) 8 else 0).coerceAtLeast(28)
+                val sideLogoDp = config.logoSize.previewSideDp
                 when (effectiveLogoPos) {
                     BoothLogoPosition.TOP_CENTER -> {
-                        PreviewBoothLogoBadge(logoUri = boothLogoUri, sizeDp = if (isCompact) 38 else 48)
-                        Text(
-                            text = raffleName.uppercase(),
-                            fontFamily = previewFont,
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = headerSp,
-                            color = textColor,
-                            textAlign = TextAlign.Center
+                        PreviewBoothLogoBadge(
+                            logoUri = boothLogoUri,
+                            sizeDp = centerLogoDp,
+                            colorMode = config.logoColorMode
                         )
+                        if (raffleNamePrintEnabled && raffleName.isNotBlank()) {
+                            Text(
+                                text = raffleName.uppercase(),
+                                fontFamily = previewFont,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = headerSp,
+                                color = textColor,
+                                textAlign = TextAlign.Center
+                            )
+                        }
                         Text(
                             text = "Puesto: $boothName",
                             fontFamily = previewFont,
@@ -1313,9 +1516,15 @@ private fun ThermalTicketLivePreviewCard(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            PreviewBoothLogoBadge(logoUri = boothLogoUri, sizeDp = 42)
+                            PreviewBoothLogoBadge(
+                                logoUri = boothLogoUri,
+                                sizeDp = sideLogoDp,
+                                colorMode = config.logoColorMode
+                            )
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(raffleName.uppercase(), fontFamily = previewFont, fontWeight = FontWeight.ExtraBold, fontSize = headerSp, color = textColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (raffleNamePrintEnabled && raffleName.isNotBlank()) {
+                                    Text(raffleName.uppercase(), fontFamily = previewFont, fontWeight = FontWeight.ExtraBold, fontSize = headerSp, color = textColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                                 Text("Puesto: $boothName", fontFamily = previewFont, fontWeight = FontWeight.Bold, fontSize = metaSp, color = accentColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text("Vend: $sellerName", fontFamily = previewFont, fontSize = metaSp, color = textColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
@@ -1328,22 +1537,38 @@ private fun ThermalTicketLivePreviewCard(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.End) {
-                                Text(raffleName.uppercase(), fontFamily = previewFont, fontWeight = FontWeight.ExtraBold, fontSize = headerSp, color = textColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (raffleNamePrintEnabled && raffleName.isNotBlank()) {
+                                    Text(raffleName.uppercase(), fontFamily = previewFont, fontWeight = FontWeight.ExtraBold, fontSize = headerSp, color = textColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                                 Text("Puesto: $boothName", fontFamily = previewFont, fontWeight = FontWeight.Bold, fontSize = metaSp, color = accentColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text("Vend: $sellerName", fontFamily = previewFont, fontSize = metaSp, color = textColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            PreviewBoothLogoBadge(logoUri = boothLogoUri, sizeDp = 42)
+                            PreviewBoothLogoBadge(
+                                logoUri = boothLogoUri,
+                                sizeDp = sideLogoDp,
+                                colorMode = config.logoColorMode
+                            )
                         }
                     }
                     BoothLogoPosition.HIDDEN -> {
-                        Text(raffleName.uppercase(), fontFamily = previewFont, fontWeight = FontWeight.ExtraBold, fontSize = headerSp, color = textColor, textAlign = TextAlign.Center)
+                        if (raffleNamePrintEnabled && raffleName.isNotBlank()) {
+                            Text(raffleName.uppercase(), fontFamily = previewFont, fontWeight = FontWeight.ExtraBold, fontSize = headerSp, color = textColor, textAlign = TextAlign.Center)
+                        }
                         Text("Puesto: $boothName", fontFamily = previewFont, fontWeight = FontWeight.Bold, fontSize = boothSp, color = accentColor, textAlign = TextAlign.Center)
                         Text("Vendedor: $sellerName", fontFamily = previewFont, fontSize = metaSp, color = textColor, textAlign = TextAlign.Center)
                     }
                 }
 
                 Text(
-                    text = "#Fac: 9A4F2C10 • Sorteo 11:00",
+                    text = "Sorteo: 11:00",
+                    fontFamily = previewFont,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = metaSp,
+                    color = textColor,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = "#Fac: 9A4F2C10",
                     fontFamily = previewFont,
                     fontSize = metaSp,
                     color = Color(0xFF334155),
@@ -1416,23 +1641,30 @@ private fun ThermalTicketLivePreviewCard(
                     )
                 }
 
-                if (config.printQrCode) {
-                    Spacer(Modifier.height(10.dp))
+                if (!previewAsReprint && qrPrintEnabled && ImmutableQrPrintSpec.LOCKED_PRINT_QR_ENABLED) {
+                    Spacer(Modifier.height(4.dp))
                     Surface(
                         color = Color(0xFFF1F5F9),
                         shape = RoundedCornerShape(6.dp),
-                        border = BorderStroke(1.dp, Color(0xFFCBD5E1)),
-                        modifier = Modifier.padding(top = 2.dp)
+                        border = BorderStroke(1.dp, Color(0xFFCBD5E1))
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Icon(Icons.Default.QrCode2, contentDescription = null, tint = MidnightNavy, modifier = Modifier.size(18.dp))
-                            Text("QR VERIFICACIÓN", fontFamily = JetBrainsMonoFontFamily, fontSize = 9.sp, color = MidnightNavy)
+                            Text("QR FIJO 3×3 cm", fontFamily = JetBrainsMonoFontFamily, fontSize = 9.sp, color = MidnightNavy)
                         }
                     }
+                } else if (!previewAsReprint && !qrPrintEnabled) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "(QR desactivado por Administrador)",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 8.5.sp,
+                        color = Color(0xFF64748B)
+                    )
                 }
                 if (config.ticketIdNoticeText.isNotBlank()) {
                     Text(
@@ -1483,7 +1715,18 @@ private fun ThermalTicketLivePreviewCard(
 }
 
 @Composable
-private fun PreviewBoothLogoBadge(logoUri: String, sizeDp: Int) {
+private fun PreviewBoothLogoBadge(
+    logoUri: String,
+    sizeDp: Int,
+    colorMode: BoothLogoColorMode = BoothLogoColorMode.ORIGINAL
+) {
+    val monoFilter = remember(colorMode) {
+        if (colorMode == BoothLogoColorMode.MONOCHROME) {
+            ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) })
+        } else {
+            null
+        }
+    }
     Surface(
         shape = RoundedCornerShape(8.dp),
         color = Color.White,
@@ -1495,12 +1738,13 @@ private fun PreviewBoothLogoBadge(logoUri: String, sizeDp: Int) {
                 logoData = logoUri,
                 contentDescription = "Logo del puesto en vista previa",
                 contentScale = ContentScale.Fit,
+                colorFilter = monoFilter,
                 modifier = Modifier.fillMaxSize()
             ) {
                 Icon(
                     imageVector = Icons.Default.Storefront,
                     contentDescription = "Logo por defecto del puesto",
-                    tint = ImperialTeal,
+                    tint = if (colorMode == BoothLogoColorMode.MONOCHROME) Color(0xFF0F172A) else ImperialTeal,
                     modifier = Modifier.size((sizeDp * 0.55f).dp)
                 )
             }

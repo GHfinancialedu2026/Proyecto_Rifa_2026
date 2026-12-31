@@ -18,7 +18,12 @@ import androidx.compose.ui.unit.dp
 import com.example.data.local.*
 import com.example.data.repository.SellerWinnersSearchEngine
 import com.example.ui.components.SectionHeader
+import com.example.ui.components.SystemNotificationKind
+import com.example.ui.components.SystemTitledPanel
 import com.example.ui.components.formatMoney
+import com.example.ui.components.notificationBodyTintColor
+import com.example.ui.components.notificationHeaderColor
+import com.example.ui.components.panelHeaderContentColor
 import com.example.ui.theme.*
 import com.example.viewmodel.MainUiState
 import com.example.viewmodel.MainViewModel
@@ -46,30 +51,23 @@ fun LazyListScope.cordobasCashReconciliationItem(
     val netProjectedAfterAllPrizes = totalCordobas - prizeEval.declaredPrizeTotal
 
     item {
-        ElevatedCard(
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("finance_cash_reconciliation_card")
-        ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Icon(Icons.Default.Payments, contentDescription = null, tint = ImperialTeal)
-                        Text("Conciliación de Caja Oficial (Córdobas C$)", style = MaterialTheme.typography.titleSmall)
-                    }
-                    Surface(color = RiskGreenContainer, shape = RoundedCornerShape(6.dp)) {
-                        Text(
-                            text = "SOLO C$ (NIO)",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = RiskGreen,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
+        SystemTitledPanel(
+            title = "Conciliación de Caja Oficial (Córdobas C$)",
+            icon = Icons.Default.Payments,
+            headerColor = MaterialTheme.colorScheme.primary,
+            headerTrailing = {
+                Surface(color = RiskGreenContainer, shape = RoundedCornerShape(6.dp)) {
+                    Text(
+                        text = "SOLO C$ (NIO)",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = RiskGreen,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
                 }
+            },
+            modifier = Modifier.testTag("finance_cash_reconciliation_card")
+        ) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("Efectivo: ${formatMoney(cashSales)}", style = MaterialTheme.typography.bodySmall)
                     Text("Digital/Tarjeta: ${formatMoney(digitalSales)}", style = MaterialTheme.typography.bodySmall)
@@ -203,7 +201,6 @@ fun LazyListScope.cordobasCashReconciliationItem(
                             color = if (netProjectedAfterAllPrizes >= 0.0) ImperialTeal else RiskRed
                         )
                     }
-                }
             }
         }
     }
@@ -223,74 +220,36 @@ fun LazyListScope.pendingPrizesHandoverCardItem(
     if (!hasAnyPending && actorRole != UserRole.ADMINISTRATOR) return
 
     item(key = "pending_prizes_handover_card") {
-        Card(
-            shape = MaterialTheme.shapes.medium,
-            colors = CardDefaults.cardColors(
-                containerColor = if (hasRemaining) {
-                    BurnishedGoldContainer.copy(alpha = 0.65f)
-                } else {
-                    RiskGreenContainer.copy(alpha = 0.55f)
-                }
-            ),
-            border = BorderStroke(
-                width = 1.5.dp,
-                color = if (hasRemaining) BurnishedGold else RiskGreen.copy(alpha = 0.65f)
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("finance_pending_prizes_handover_card")
-        ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+        val headerColor = if (hasRemaining) BurnishedGold else RiskGreen
+        SystemTitledPanel(
+            title = "Premios Pendientes de Pago → Entrega a Caja",
+            subtitle = if (hasRemaining) {
+                "Requerido por Administrador junto con Recaudación en puestos"
+            } else if (hasAnyPending) {
+                "Total de premios pendientes ya respaldado en entregas a Caja"
+            } else {
+                "Sin premios pendientes de pago en tus puestos"
+            },
+            icon = if (hasRemaining) Icons.Default.AccountBalanceWallet else Icons.Default.VerifiedUser,
+            headerColor = headerColor,
+            bodyContainerColor = MaterialTheme.colorScheme.surface,
+            borderWidth = 1.8.dp,
+            headerTrailing = {
+                Surface(
+                    color = if (hasRemaining) MidnightNavy else Color.White.copy(alpha = 0.2f),
+                    shape = RoundedCornerShape(6.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(
-                            imageVector = if (hasRemaining) Icons.Default.AccountBalanceWallet else Icons.Default.VerifiedUser,
-                            contentDescription = null,
-                            tint = if (hasRemaining) MidnightNavy else RiskGreen
-                        )
-                        Column {
-                            Text(
-                                text = "Premios Pendientes de Pago → Entrega a Caja",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = DeepInkText
-                            )
-                            Text(
-                                text = if (hasRemaining) {
-                                    "Requerido por Administrador junto con Recaudación en puestos"
-                                } else if (hasAnyPending) {
-                                    "Total de premios pendientes ya respaldado en entregas a Caja"
-                                } else {
-                                    "Sin premios pendientes de pago en tus puestos"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = DeepInkText.copy(alpha = 0.85f)
-                            )
-                        }
-                    }
-                    Surface(
-                        color = if (hasRemaining) MidnightNavy else RiskGreen,
-                        shape = RoundedCornerShape(6.dp)
-                    ) {
-                        Text(
-                            text = if (hasRemaining) "REQUERIDO" else "AL DÍA",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = if (hasRemaining) BurnishedGoldLight else Color.White,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
+                    Text(
+                        text = if (hasRemaining) "REQUERIDO" else "AL DÍA",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = if (hasRemaining) BurnishedGoldLight else Color.White,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
                 }
+            },
+            bodySpacing = 10.dp,
+            modifier = Modifier.testTag("finance_pending_prizes_handover_card")
+        ) {
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -407,7 +366,6 @@ fun LazyListScope.pendingPrizesHandoverCardItem(
                             fontWeight = FontWeight.Bold
                         )
                     }
-                }
             }
         }
     }
@@ -425,24 +383,19 @@ fun LazyListScope.cashThresholdAlertsItems(uiState: MainUiState) {
 
     if (breached.isNotEmpty()) {
         items(breached, key = { it.first.id }) { (admin, held, limit) ->
-            Surface(
-                color = RiskRedContainer,
-                border = BorderStroke(1.dp, RiskRed),
-                shape = MaterialTheme.shapes.medium,
-                modifier = Modifier.fillMaxWidth()
+            SystemTitledPanel(
+                title = "ALERTA UMBRAL DE EFECTIVO",
+                subtitle = admin.fullName,
+                icon = Icons.Default.NotificationImportant,
+                headerColor = notificationHeaderColor(SystemNotificationKind.ALERT),
+                bodyContainerColor = notificationBodyTintColor(SystemNotificationKind.ALERT),
+                borderWidth = 1.8.dp
             ) {
-                Row(
-                    modifier = Modifier.padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(Icons.Default.NotificationImportant, contentDescription = null, tint = RiskRed)
-                    Text(
-                        "ALERTA UMBRAL EFECTIVO: ${admin.fullName} retiene ${formatMoney(held)} (límite ${formatMoney(limit)}). Requerida entrega inmediata a Caja.",
-                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = DeepInkText
-                    )
-                }
+                Text(
+                    "${admin.fullName} retiene ${formatMoney(held)} (límite ${formatMoney(limit)}). Requerida entrega inmediata a Caja.",
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
             }
         }
     }
@@ -461,8 +414,12 @@ fun LazyListScope.cashierExpensesAndSuppliesItems(
             title = "Compras de Suministros y Pago de Servicios",
             subtitle = "Se deducen automáticamente en entregas de Caja a Gerencia/Dueño (Pendiente: ${formatMoney(pendingDeductTotal)})",
             action = {
-                Button(onClick = onOpenExpenseDialog, modifier = Modifier.testTag("open_cashier_expense_btn")) {
-                    Icon(Icons.Default.ReceiptLong, contentDescription = null, modifier = Modifier.size(16.dp))
+                Button(
+                    onClick = onOpenExpenseDialog,
+                    colors = com.example.ui.components.createActionButtonColors(),
+                    modifier = Modifier.testTag("open_cashier_expense_btn")
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Registrar")
                 }
@@ -517,8 +474,12 @@ fun LazyListScope.cashierExpensesAndSuppliesItems(
             title = "Consumo de Papel Térmico (58/80mm) e Inventario",
             subtitle = "Auditoría de consumo teórico por boletos emitidos vs. rollos asignados por puesto",
             action = {
-                FilledTonalButton(onClick = onOpenSupplyDialog, modifier = Modifier.testTag("open_supply_inv_btn")) {
-                    Icon(Icons.Default.Inventory2, contentDescription = null, modifier = Modifier.size(16.dp))
+                Button(
+                    onClick = onOpenSupplyDialog,
+                    colors = com.example.ui.components.createActionButtonColors(),
+                    modifier = Modifier.testTag("open_supply_inv_btn")
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Insumo")
                 }

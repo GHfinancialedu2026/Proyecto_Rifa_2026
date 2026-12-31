@@ -43,7 +43,8 @@ object FinishedDrawSnapshotBuilder {
         draw: DrawEntity,
         shiftDayKey: String,
         todayKey: String,
-        serverNowMillis: Long
+        serverNowMillis: Long,
+        timeZone: TimeZone = TimeZone.getDefault()
     ): Boolean {
         return when {
             shiftDayKey < todayKey -> true
@@ -51,7 +52,7 @@ object FinishedDrawSnapshotBuilder {
                 draw.isClosed ||
                     draw.isAutoBlocked ||
                     draw.winningNumber != null ||
-                    !RestrictedNumberValidator.isDrawSellingOpen(draw, serverNowMillis)
+                    !RestrictedNumberValidator.isDrawSellingOpen(draw, serverNowMillis, timeZone)
             }
             else -> false
         }
@@ -73,9 +74,9 @@ object FinishedDrawSnapshotBuilder {
         val existingById = existingSnapshots.associateBy { it.id }
         val todayKey = dayKeyOf(serverNowMillis, timeZone)
 
-        // Only non-voided tickets with positive sales belonging to Sellers or Rotators
+        // Only non-voided, finalized tickets with positive sales belonging to Sellers or Rotators
         val validSellerTickets = tickets.filter { ticket ->
-            if (ticket.isVoided || ticket.tenantId != tenantId || ticket.amount <= 0.0) return@filter false
+            if (ticket.isVoided || ticket.isPosDraft || ticket.tenantId != tenantId || ticket.amount <= 0.0) return@filter false
             if (ticket.drawId !in drawById) return@filter false
             val seller = userById[ticket.sellerId]
             seller == null || seller.roleEnum.isStandardSeller
@@ -101,7 +102,7 @@ object FinishedDrawSnapshotBuilder {
             }
             .mapNotNull { (key, shiftTickets) ->
                 val draw = drawById[key.drawId] ?: return@mapNotNull null
-                if (!isShiftFinished(draw, key.shiftDayKey, todayKey, serverNowMillis)) {
+                if (!isShiftFinished(draw, key.shiftDayKey, todayKey, serverNowMillis, timeZone)) {
                     return@mapNotNull null
                 }
 
@@ -188,6 +189,20 @@ object FinishedDrawSnapshotBuilder {
                     winningCell?.playCount ?: 0
                 }
 
+                val defaultCajaStatus = if (tenantId == SecurityConstants.TENANT_INTERNAL) {
+                    CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT.name
+                } else {
+                    CajaDrawPaymentStatus.NOT_APPLICABLE.name
+                }
+                val resolvedCajaPaymentStatus = if (tenantId == SecurityConstants.TENANT_INTERNAL) {
+                    existing?.cajaPaymentStatus?.takeIf {
+                        it == CajaDrawPaymentStatus.PAID_TO_CAJA.name ||
+                            it == CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT.name
+                    } ?: defaultCajaStatus
+                } else {
+                    CajaDrawPaymentStatus.NOT_APPLICABLE.name
+                }
+
                 FinishedDrawRecordEntity(
                     id = snapshotId,
                     tenantId = tenantId,
@@ -212,6 +227,8 @@ object FinishedDrawSnapshotBuilder {
                     equivalentPrize = equivalentPrize,
                     winningPlayCount = winningPlayCount,
                     collectionStatus = collectionStatus,
+                    cajaPaymentStatus = resolvedCajaPaymentStatus,
+                    paidToCajaAt = if (resolvedCajaPaymentStatus == CajaDrawPaymentStatus.PAID_TO_CAJA.name) existing?.paidToCajaAt else null,
                     finalizedAt = existing?.finalizedAt ?: serverNowMillis
                 )
             }
@@ -420,6 +437,12 @@ object FinishedDrawSnapshotBuilder {
                 equivalentPrize = calculatedPrize,
                 winningPlayCount = winningPlayCount,
                 collectionStatus = if (allSettled) STATUS_COLLECTED else STATUS_PENDING,
+                cajaPaymentStatus = if (recordTenantId == SecurityConstants.TENANT_INTERNAL) {
+                    CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT.name
+                } else {
+                    CajaDrawPaymentStatus.NOT_APPLICABLE.name
+                },
+                paidToCajaAt = null,
                 finalizedAt = serverNowMillis
             )
         }
@@ -653,6 +676,12 @@ object FinishedDrawSnapshotBuilder {
                 equivalentPrize = calculatedPrize,
                 winningPlayCount = winningPlayCount,
                 collectionStatus = STATUS_PENDING,
+                cajaPaymentStatus = if (shiftTickets.first().tenantId == SecurityConstants.TENANT_INTERNAL) {
+                    CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT.name
+                } else {
+                    CajaDrawPaymentStatus.NOT_APPLICABLE.name
+                },
+                paidToCajaAt = null,
                 finalizedAt = serverNowMillis
             )
             recordAdminCount(adminId, adminName, wasModified = true)

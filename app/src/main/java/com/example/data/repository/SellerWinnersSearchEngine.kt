@@ -53,7 +53,12 @@ data class WinningTicketGroup(
      * SECURITY: Never display these IDs (or their formatted NUM-XXXX-XXXX codes) in digital UI.
      */
     val winningLineSaleIds: List<String> = emptyList(),
-    val prizePayoutStatus: PrizePayoutStatus = if (isPrizePaid) PrizePayoutStatus.PAID else PrizePayoutStatus.PENDING_PAYOUT
+    val prizePayoutStatus: PrizePayoutStatus = if (isPrizePaid) PrizePayoutStatus.PAID else PrizePayoutStatus.PENDING_PAYOUT,
+    val isPrizeReclaimedByAdmin: Boolean = false,
+    val prizeReclaimedStatus: String = "",
+    val prizeReclaimedByAdminName: String = "",
+    val prizeReclaimedInvoiceFolio: String = "",
+    val prizeReclaimedAt: Long? = null
 ) {
     /** Regla General: solo se puede cambiar el estado de un número ganador si está en Pendiente de Pago. */
     val canChangeStatus: Boolean
@@ -363,6 +368,84 @@ object SellerWinnersSearchEngine {
             totalPrizeAmount = pendingPrizeTotal + paidPrizeTotal,
             hasResults = winningGroups.isNotEmpty()
         )
+    }
+
+    /**
+     * Returns ALL winning tickets still pending payout (`!isPrizePaid`) belonging to [booth]
+     * (matching booth ID or unique boothCode, including tickets sold by both Sellers and Rotators)
+     * across ALL dates and ALL draws, sorted newest first.
+     */
+    fun findAllPendingWinningTicketsForBooth(
+        booth: BoothEntity?,
+        draws: List<DrawEntity>,
+        allTenantTickets: List<TicketSaleEntity>,
+        allUsers: List<UserEntity>,
+        dailyRegistry: List<DailyDrawRegistryEntity>,
+        finishedRecords: List<FinishedDrawRecordEntity>,
+        serverNowMillis: Long,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): List<WinningTicketGroup> {
+        if (booth == null) return emptyList()
+
+        val targetBoothCode = booth.boothCode.trim()
+        val boothTickets = allTenantTickets.filter { t ->
+            !t.isVoided &&
+                !t.isPosDraft &&
+                (t.boothId == booth.id ||
+                    (targetBoothCode.isNotBlank() && t.boothCode.equals(targetBoothCode, ignoreCase = true)))
+        }
+        if (boothTickets.isEmpty()) return emptyList()
+
+        val drawsById = draws.associateBy { it.id }
+        val usersById = allUsers.associateBy { it.id }
+        val todayKey = SellerTicketsSearchEngine.dayKeyOf(serverNowMillis, timeZone)
+
+        // Cache resolved winning number per (drawId, dateKey)
+        val winningNumberCache = HashMap<Pair<String, String>, String?>()
+
+        return boothTickets
+            .groupBy { it.ticketFolioUuid }
+            .mapNotNull { (folioUuid, lines) ->
+                val first = lines.minByOrNull { it.createdAt } ?: return@mapNotNull null
+                val draw = drawsById[first.drawId] ?: return@mapNotNull null
+                val dateKey = SellerTicketsSearchEngine.dayKeyOf(first.createdAt, timeZone)
+                val cacheKey = draw.id to dateKey
+                val winningNumber = winningNumberCache.getOrPut(cacheKey) {
+                    resolveWinningNumberForDrawOnDate(
+                        draw = draw,
+                        targetDateKey = dateKey,
+                        dailyRegistry = dailyRegistry,
+                        finishedRecords = finishedRecords,
+                        todayKey = todayKey
+                    ) ?: lines.firstNotNullOfOrNull { line ->
+                        line.declaredWinningNumber?.trim()?.takeIf(String::isNotBlank)?.padStart(2, '0')
+                    }
+                } ?: return@mapNotNull null
+
+                val dateDisplay = SellerTicketsSearchEngine.displayDateOf(first.createdAt, timeZone)
+                val group = buildWinningGroupIfWinner(
+                    folioUuid = folioUuid,
+                    lines = lines,
+                    draw = draw,
+                    winningNumber = winningNumber,
+                    booth = booth,
+                    currentBoothId = booth.id,
+                    currentBoothCode = targetBoothCode,
+                    usersById = usersById,
+                    dateKey = dateKey,
+                    dateDisplay = dateDisplay
+                ) ?: return@mapNotNull null
+
+                if (!group.isPrizePaid && group.prizePayoutStatus != PrizePayoutStatus.PAID) {
+                    group
+                } else {
+                    null
+                }
+            }
+            .sortedWith(
+                compareByDescending<WinningTicketGroup> { it.drawDateKey }
+                    .thenByDescending { it.createdAt }
+            )
     }
 
     /**
@@ -880,6 +963,10 @@ object SellerWinnersSearchEngine {
 
         val paidLineMeta = sortedLines.firstOrNull { it.prizePaidByName.isNotBlank() || it.prizePaidNote.isNotBlank() || it.prizePaidAt != null } ?: first
         val paidByRoleEnum = UserRole.entries.firstOrNull { it.name == paidLineMeta.prizePaidByRole }
+        val reclaimedMeta = sortedLines.firstOrNull {
+            it.isPrizeReclaimedByAdmin || it.prizeReclaimedStatus.isNotBlank() || it.prizeReclaimedInvoiceFolio.isNotBlank()
+        }
+        val isReclaimed = sortedLines.any { it.isPrizeReclaimedByAdmin }
         return WinningTicketGroup(
             folioUuid = folioUuid,
             shortTicketId = SellerTicketsSearchEngine.formatShortTicketId(folioUuid),
@@ -917,7 +1004,12 @@ object SellerWinnersSearchEngine {
             createdAt = first.createdAt,
             belongsToCurrentBooth = matchesCurrentBooth,
             winningLineSaleIds = winningLines.map { it.id },
-            prizePayoutStatus = effectiveStatus
+            prizePayoutStatus = effectiveStatus,
+            isPrizeReclaimedByAdmin = isReclaimed,
+            prizeReclaimedStatus = reclaimedMeta?.prizeReclaimedStatus.orEmpty(),
+            prizeReclaimedByAdminName = reclaimedMeta?.prizeReclaimedByAdminName.orEmpty(),
+            prizeReclaimedInvoiceFolio = reclaimedMeta?.prizeReclaimedInvoiceFolio.orEmpty(),
+            prizeReclaimedAt = reclaimedMeta?.prizeReclaimedAt
         )
     }
 }

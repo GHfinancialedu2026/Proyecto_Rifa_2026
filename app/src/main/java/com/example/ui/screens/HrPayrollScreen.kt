@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -18,6 +20,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.local.*
+import com.example.data.repository.HrLiquidationPreview
+import com.example.data.repository.HrManagementEngine
+import com.example.data.repository.HrRotatorDetailEngine
+import com.example.data.repository.RotatorAssignmentEngine
+import com.example.data.repository.formatNetCurrency
 import com.example.security.BiometricAuthHelper
 import com.example.ui.components.*
 import com.example.ui.theme.*
@@ -26,79 +33,523 @@ import com.example.viewmodel.MainViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 @Composable
 fun HrPayrollScreen(
     uiState: MainUiState,
-    viewModel: MainViewModel
+    viewModel: MainViewModel,
+    forcedSubTab: Int? = null,
+    onRequestSubTabSwitch: ((Int) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val actor = uiState.currentUser ?: return
     val isExecutive = actor.roleEnum.isExecutive
 
-    var subTab by remember { mutableIntStateOf(0) } // 0=Nómina, 1=Suplentes, 2=Asist./Eval., 3=Préstamos
+    // 0=Usuarios, 1=Nómina, 2=Ingresos/Prestaciones, 3=Liquidación, 4=Análisis,
+    // 5=Feriados, 6=Historial, 7=Suplentes, 8=Asist./Eval., 9=Préstamos
+    var internalSubTab by remember(actor.id) { mutableIntStateOf(0) }
+    val subTab = forcedSubTab ?: internalSubTab
+    val switchSubTab: (Int) -> Unit = { target ->
+        if (onRequestSubTabSwitch != null) {
+            onRequestSubTabSwitch(target)
+        } else {
+            internalSubTab = target
+        }
+    }
     var showGeneratePayrollDialog by remember { mutableStateOf(false) }
-    var showAssignSubstituteDialog by remember { mutableStateOf(false) }
     var showRequestLoanDialog by remember { mutableStateOf(false) }
     var editingLoanTarget by remember { mutableStateOf<InternalLoanEntity?>(null) }
     var repayLoanTarget by remember { mutableStateOf<InternalLoanEntity?>(null) }
     var showEvalDialog by remember { mutableStateOf(false) }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        item {
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                SegmentedButton(
-                    selected = subTab == 0,
-                    onClick = { subTab = 0 },
-                    shape = SegmentedButtonDefaults.itemShape(0, 4),
-                    modifier = Modifier.testTag("hr_tab_payroll")
-                ) { Text("Nómina", maxLines = 1) }
-                SegmentedButton(
-                    selected = subTab == 1,
-                    onClick = { subTab = 1 },
-                    shape = SegmentedButtonDefaults.itemShape(1, 4),
-                    modifier = Modifier.testTag("hr_tab_substitutes")
-                ) { Text("Supl.", maxLines = 1) }
-                SegmentedButton(
-                    selected = subTab == 2,
-                    onClick = { subTab = 2 },
-                    shape = SegmentedButtonDefaults.itemShape(2, 4),
-                    modifier = Modifier.testTag("hr_tab_attendance")
-                ) { Text("Asist.", maxLines = 1) }
-                SegmentedButton(
-                    selected = subTab == 3,
-                    onClick = { subTab = 3 },
-                    shape = SegmentedButtonDefaults.itemShape(3, 4),
-                    modifier = Modifier.testTag("hr_tab_loans")
-                ) { Text("Prést.", maxLines = 1) }
-            }
-        }
+    val hrTimeZone = remember(uiState.authoritativeTimeZoneId) {
+        TimeZone.getTimeZone(uiState.authoritativeTimeZoneId)
+    }
+    val hrNowMillis = remember(uiState.serverClock, subTab, uiState.tickets.size) {
+        uiState.serverClock.currentServerMillis()
+    }
+    val currentYear = remember(hrNowMillis, hrTimeZone) {
+        HrManagementEngine.yearOf(hrNowMillis, hrTimeZone)
+    }
+    val todayKey = remember(hrNowMillis, hrTimeZone) {
+        HrManagementEngine.dateKeyOf(hrNowMillis, hrTimeZone)
+    }
+    val drawsById = remember(uiState.scopedDraws) { uiState.scopedDraws.associateBy { it.id } }
+    val boothsById = remember(uiState.booths) { uiState.booths.associateBy { it.id } }
 
-        if (subTab == 0) {
-            item {
-                SectionHeader(
-                    title = "Recibos de Pago Detallados (RRHH)",
-                    subtitle = "Admin paga Vendedores • Caja paga Admin/Gerencia • Bloqueo Liquidado anti-duplicado",
-                    action = {
-                        if (isExecutive || actor.roleEnum == UserRole.HR) {
-                            Button(
-                                onClick = { showGeneratePayrollDialog = true },
-                                modifier = Modifier.testTag("open_generate_payroll_btn")
-                            ) {
-                                Icon(Icons.Default.Receipt, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Generar")
+    // --- New HR Department Shared States ---
+    // Gestión de Usuarios filters & modals
+    var hrUserSearch by remember { mutableStateOf("") }
+    var hrUserCompFilter by remember { mutableStateOf<CompensationType?>(CompensationType.FIXED) }
+    var hrUserRoleFilter by remember { mutableStateOf<UserRole?>(UserRole.SELLER) }
+    var hrUserMonthFilter by remember { mutableStateOf<Int?>(null) }
+    var hrUserYearFilter by remember { mutableStateOf<Int?>(null) }
+    var showAdminsDeclaredScreen by remember { mutableStateOf(false) }
+    var selectedHrUserIdForDetail by remember { mutableStateOf<String?>(null) }
+    var editingHrUser by remember { mutableStateOf<UserEntity?>(null) }
+    var editingDailyWageUser by remember { mutableStateOf<UserEntity?>(null) }
+    var editingBenefitsUser by remember { mutableStateOf<UserEntity?>(null) }
+
+    // Ingresos / Prestaciones states
+    var incomeSelectedUserId by remember { mutableStateOf("") }
+    var incomeSelectedYear by remember { mutableIntStateOf(currentYear) }
+
+    // Feriados states
+    var holidaySelectedYear by remember { mutableIntStateOf(currentYear) }
+    var showHolidayFormDialog by remember { mutableStateOf(false) }
+    var editingHoliday by remember { mutableStateOf<HrHolidayEntity?>(null) }
+
+    // Liquidación + Ventana de Proceso + Acceso Independiente de Liquidados + Reporte Recibido
+    var liquidationSubView by remember { mutableIntStateOf(0) } // 0 = Liquidar Colaborador, 1 = Usuarios Liquidados
+    var liqActiveSearchQuery by remember { mutableStateOf("") }
+    var liqActiveRoleFilter by remember { mutableStateOf<UserRole?>(null) }
+    var liqSearchQuery by remember { mutableStateOf("") }
+    var liqRoleFilter by remember { mutableStateOf<UserRole?>(null) }
+    var processingLiquidationUserId by remember { mutableStateOf<String?>(null) }
+    var viewingLiquidationInvoice by remember { mutableStateOf<HrContractLiquidationEntity?>(null) }
+
+    // Análisis de Usuarios states
+    var analyticsStartDate by remember {
+        mutableStateOf(HrManagementEngine.dateKeyOf(hrNowMillis - 29L * 86_400_000L, hrTimeZone))
+    }
+    var analyticsEndDate by remember { mutableStateOf(todayKey) }
+    var analyticsSearch by remember { mutableStateOf("") }
+    var analyticsRoleFilter by remember { mutableStateOf<UserRole?>(null) }
+
+    // Nómina Semanal / Quincenal / Mensual + Categoría + Fondo Liquidaciones states
+    var payrollSubView by remember { mutableIntStateOf(0) } // 0=Planilla, 1=Fondo Liquidaciones
+    var batchPayrollCategory by remember { mutableStateOf(HrPayrollCategory.OPERATIONAL) }
+    var historyPayrollCategoryFilter by remember { mutableStateOf<HrPayrollCategory?>(null) }
+    var liqFundFilterMode by remember { mutableIntStateOf(0) }
+    var batchPayrollFrequency by remember { mutableStateOf(HrPayrollFrequency.BIWEEKLY) }
+    var batchPayrollStart by remember {
+        mutableStateOf(HrManagementEngine.dateKeyOf(hrNowMillis - 14L * 86_400_000L, hrTimeZone))
+    }
+    var batchPayrollEnd by remember { mutableStateOf(todayKey) }
+    var editingPayrollRun by remember { mutableStateOf<HrPayrollRunEntity?>(null) }
+    var deletingPayrollRun by remember { mutableStateOf<HrPayrollRunEntity?>(null) }
+    var selectedPayrollDetailUserId by remember { mutableStateOf<String?>(null) }
+
+    // Bitácora de Modificaciones y Eliminaciones states
+    var historySearch by remember { mutableStateOf("") }
+    var historyTypeFilter by remember { mutableStateOf<HrChangeType?>(null) }
+    var historyStartDateKey by remember { mutableStateOf("") }
+    var historyEndDateKey by remember { mutableStateOf("") }
+
+    // Préstamos Internos + Caja Chica de Préstamos states
+    var loanSubView by remember { mutableStateOf(HrLoanSubView.DASHBOARD) }
+    var loanCobranzaFilter by remember { mutableStateOf(HrCobranzaStatusFilter.ALL) }
+    var loanStatusFilter by remember { mutableStateOf(HrLoanStatusFilter.ACTIVE) }
+    var loanSearchQuery by remember { mutableStateOf("") }
+    var loanLedgerStartDate by remember { mutableStateOf("") }
+    var loanLedgerEndDate by remember { mutableStateOf("") }
+    var loanLedgerTypeFilter by remember { mutableStateOf(HrLedgerTypeFilter.ALL) }
+    var loanStatementSelectedId by remember { mutableStateOf("") }
+    var showFundFromCajaDialog by remember { mutableStateOf(false) }
+    var viewingCajaDebitReport by remember { mutableStateOf<com.example.data.repository.CajaToLoanFundDebitReport?>(null) }
+    var viewingLoanStatementTarget by remember { mutableStateOf<InternalLoanEntity?>(null) }
+    var viewingLoanDisbursementReceipt by remember { mutableStateOf<com.example.data.repository.LoanCreationResult?>(null) }
+    var viewingLoanPaymentReceipt by remember { mutableStateOf<com.example.data.repository.LoanPaymentReceiptData?>(null) }
+
+    // Suplentes / Rotadores states (Lista interactiva + Detalle completo RRHH con filtro por fechas)
+    var rotatorSearchQuery by remember { mutableStateOf("") }
+    var rotatorCompFilter by remember { mutableStateOf<CompensationType?>(null) }
+    var selectedRotatorDetailId by remember { mutableStateOf<String?>(null) }
+    var rotatorDetailStartDate by remember {
+        mutableStateOf(HrManagementEngine.dateKeyOf(hrNowMillis - 29L * 86_400_000L, hrTimeZone))
+    }
+    var rotatorDetailEndDate by remember { mutableStateOf(todayKey) }
+
+    val todayCobranzaBadgeCount = remember(
+        uiState.scopedLoans,
+        uiState.scopedHrLoanFundMovements,
+        uiState.scopedPayrollReceipts,
+        uiState.users,
+        uiState.booths,
+        uiState.scopedRotatorBoothAssignments,
+        todayKey
+    ) {
+        com.example.data.repository.HrLoanEngine.computeDailyCollectionSummary(
+            loans = uiState.scopedLoans,
+            movements = uiState.scopedHrLoanFundMovements,
+            receipts = uiState.scopedPayrollReceipts,
+            users = uiState.users,
+            booths = uiState.booths,
+            rotatorAssignments = uiState.scopedRotatorBoothAssignments,
+            serverNowMillis = hrNowMillis,
+            timeZone = hrTimeZone
+        ).totalInstallmentsCount
+    }
+
+    LaunchedEffect(uiState.activeTenantId, subTab) {
+        viewModel.syncRotatorAssignmentsLifecycle(uiState.serverClock.currentServerMillis())
+    }
+
+    val hrMenus = listOf(
+        Triple(0, "Usuarios", "hr_tab_users"),
+        Triple(1, "Nómina", "hr_tab_payroll"),
+        Triple(2, "Ingresos", "hr_tab_income"),
+        Triple(3, "Liquidación", "hr_tab_liquidation"),
+        Triple(4, "Análisis", "hr_tab_analytics"),
+        Triple(5, "Feriados", "hr_tab_holidays"),
+        Triple(6, "Bitácora", "hr_tab_history"),
+        Triple(7, "Suplentes", "hr_tab_substitutes"),
+        Triple(8, "Asist./Eval.", "hr_tab_attendance"),
+        Triple(9, "Préstamos", "hr_tab_loans")
+    )
+
+    val hrSubmenuItems = remember(hrMenus, uiState.pendingCajaLoanFundRequests.size, todayCobranzaBadgeCount) {
+        hrMenus.map { (tabId, label, tag) ->
+            val tabIcon = when (tabId) {
+                0 -> Icons.Default.People
+                1 -> Icons.Default.Payments
+                2 -> Icons.Default.TrendingUp
+                3 -> Icons.Default.PersonOff
+                4 -> Icons.Default.Analytics
+                5 -> Icons.Default.EventAvailable
+                6 -> Icons.Default.HistoryEdu
+                7 -> Icons.Default.SwapHoriz
+                8 -> Icons.Default.FactCheck
+                9 -> Icons.Default.RequestQuote
+                else -> Icons.Default.Dashboard
+            }
+            SubmenuNavItem(
+                key = tabId.toString(),
+                label = label,
+                icon = tabIcon,
+                testTag = tag,
+                badgeCount = if (tabId == 9) uiState.pendingCajaLoanFundRequests.size + todayCobranzaBadgeCount else 0
+            )
+        }
+    }
+
+    val selectedRotatorForDetail = remember(selectedRotatorDetailId, uiState.scopedUsers) {
+        selectedRotatorDetailId?.let { id ->
+            uiState.scopedUsers.firstOrNull { it.id == id && it.roleEnum == UserRole.ROTATOR }
+        }
+    }
+
+    if (showAdminsDeclaredScreen) {
+        HrAdminsDeclaredUsersScreen(
+            uiState = uiState,
+            currentYear = currentYear,
+            timeZone = hrTimeZone,
+            onSelectUser = { selectedHrUserIdForDetail = it.id },
+            onBack = { showAdminsDeclaredScreen = false }
+        )
+    } else if (selectedRotatorForDetail != null) {
+        val rotatorFullDetail = remember(
+            selectedRotatorForDetail,
+            rotatorDetailStartDate,
+            rotatorDetailEndDate,
+            uiState.users,
+            uiState.booths,
+            uiState.scopedDraws,
+            uiState.tickets,
+            uiState.finishedDrawRecords,
+            uiState.scopedRotatorBoothAssignments,
+            uiState.scopedSellerNonWorkedShifts,
+            uiState.scopedSubstituteShifts,
+            uiState.scopedRotatorCashCollections,
+            uiState.scopedLoans,
+            uiState.scopedHrLoanFundMovements,
+            uiState.scopedPayrollReceipts,
+            uiState.scopedAdminPayrollVerifications,
+            uiState.scopedHrHolidays,
+            uiState.scopedHrBenefitOverrides,
+            uiState.scopedHrBenefitSettlements,
+            uiState.scopedAttendanceLogs,
+            uiState.scopedPerformanceEvals,
+            uiState.scopedHandovers,
+            uiState.scopedCollectionInvoices,
+            uiState.scopedHrStaffAbsences,
+            hrNowMillis,
+            hrTimeZone.id
+        ) {
+            HrRotatorDetailEngine.buildRotatorFullDetail(
+                rotator = selectedRotatorForDetail,
+                startDateKey = rotatorDetailStartDate,
+                endDateKey = rotatorDetailEndDate,
+                users = uiState.users,
+                booths = uiState.booths,
+                draws = uiState.scopedDraws,
+                tickets = uiState.tickets,
+                finishedDrawRecords = uiState.finishedDrawRecords,
+                assignments = uiState.scopedRotatorBoothAssignments,
+                nonWorkedShifts = uiState.scopedSellerNonWorkedShifts,
+                substituteShifts = uiState.scopedSubstituteShifts,
+                rotatorCashCollections = uiState.scopedRotatorCashCollections,
+                loans = uiState.scopedLoans,
+                loanFundMovements = uiState.scopedHrLoanFundMovements,
+                payrollReceipts = uiState.scopedPayrollReceipts,
+                adminPayrollVerifications = uiState.scopedAdminPayrollVerifications,
+                holidays = uiState.scopedHrHolidays,
+                benefitOverrides = uiState.scopedHrBenefitOverrides,
+                benefitSettlements = uiState.scopedHrBenefitSettlements,
+                attendanceLogs = uiState.scopedAttendanceLogs,
+                evaluations = uiState.scopedPerformanceEvals,
+                handovers = uiState.scopedHandovers,
+                collectionInvoices = uiState.scopedCollectionInvoices,
+                staffAbsences = uiState.scopedHrStaffAbsences,
+                serverNowMillis = hrNowMillis,
+                timeZone = hrTimeZone
+            )
+        }
+        HrRotatorDetailScreen(
+            report = rotatorFullDetail,
+            startDateKey = rotatorDetailStartDate,
+            endDateKey = rotatorDetailEndDate,
+            todayKey = todayKey,
+            serverNowMillis = hrNowMillis,
+            timeZone = hrTimeZone,
+            onDateRangeChange = { newStart, newEnd ->
+                rotatorDetailStartDate = newStart
+                rotatorDetailEndDate = newEnd
+            },
+            onOpenLoanStatement = { loan -> viewingLoanStatementTarget = loan },
+            onPrintReport = {
+                val lines = HrRotatorDetailEngine.buildPrintableHrRotatorReportLines(rotatorFullDetail)
+                viewModel.printGeneralReport(
+                    printContext = context,
+                    title = "REPORTE RRHH — ROTADOR",
+                    subtitle = "${selectedRotatorForDetail.fullName} (${rotatorFullDetail.dateRangeDisplayLabel})",
+                    lines = lines,
+                    footer = "Generado por RRHH • ${actor.fullName}"
+                )
+            },
+            onBack = { selectedRotatorDetailId = null }
+        )
+    } else {
+        val hrContentBody: @Composable () -> Unit = {
+            val rotatorSummaries = remember(
+                subTab,
+                uiState.scopedUsers,
+                uiState.users,
+                uiState.booths,
+                uiState.scopedDraws,
+                uiState.tickets,
+                uiState.scopedRotatorBoothAssignments,
+                uiState.scopedSellerNonWorkedShifts,
+                uiState.scopedSubstituteShifts,
+                uiState.scopedLoans,
+                uiState.scopedHrLoanFundMovements,
+                uiState.scopedPayrollReceipts,
+                hrNowMillis,
+                hrTimeZone.id
+            ) {
+                if (subTab != 7) {
+                    emptyList()
+                } else {
+                    uiState.scopedUsers
+                        .filter { it.roleEnum == UserRole.ROTATOR }
+                        .sortedWith(compareByDescending<UserEntity> { it.isActive && !it.isLiquidated }.thenBy { it.fullName.lowercase() })
+                        .map { rot ->
+                            HrRotatorDetailEngine.buildRotatorListSummary(
+                                rotator = rot,
+                                users = uiState.users,
+                                booths = uiState.booths,
+                                draws = uiState.scopedDraws,
+                                tickets = uiState.tickets,
+                                assignments = uiState.scopedRotatorBoothAssignments,
+                                nonWorkedShifts = uiState.scopedSellerNonWorkedShifts,
+                                substituteShifts = uiState.scopedSubstituteShifts,
+                                loans = uiState.scopedLoans,
+                                loanFundMovements = uiState.scopedHrLoanFundMovements,
+                                payrollReceipts = uiState.scopedPayrollReceipts,
+                                serverNowMillis = hrNowMillis,
+                                timeZone = hrTimeZone
+                            )
+                        }
+                }
+            }
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (subTab == 0) {
+            hrUsersManagementItems(
+                uiState = uiState,
+                actor = actor,
+                searchQuery = hrUserSearch,
+                onSearchChange = { hrUserSearch = it },
+                compFilter = hrUserCompFilter,
+                onCompFilterChange = { hrUserCompFilter = it },
+                roleFilter = hrUserRoleFilter,
+                onRoleFilterChange = { hrUserRoleFilter = it },
+                selectedMonth = hrUserMonthFilter,
+                onSelectMonth = { hrUserMonthFilter = it },
+                selectedYear = hrUserYearFilter,
+                onSelectYear = { hrUserYearFilter = it },
+                currentYear = currentYear,
+                timeZone = hrTimeZone,
+                onSelectUser = { selectedHrUserIdForDetail = it.id },
+                onOpenAdminsDeclaredScreen = { showAdminsDeclaredScreen = true },
+                onOpenChangeHistory = { switchSubTab(6) }
+            )
+        } else if (subTab == 1) {
+            hrBatchPayrollRunItems(
+                uiState = uiState,
+                actor = actor,
+                payrollSubView = payrollSubView,
+                onSelectPayrollSubView = { payrollSubView = it },
+                category = batchPayrollCategory,
+                onSelectCategory = { batchPayrollCategory = it },
+                historyCategoryFilter = historyPayrollCategoryFilter,
+                onSelectHistoryCategoryFilter = { historyPayrollCategoryFilter = it },
+                frequency = batchPayrollFrequency,
+                onSelectFrequency = { freq ->
+                    batchPayrollFrequency = freq
+                    val daysBack = (freq.defaultDays - 1).coerceAtLeast(0).toLong()
+                    batchPayrollStart = HrManagementEngine.dateKeyOf(hrNowMillis - daysBack * 86_400_000L, hrTimeZone)
+                    batchPayrollEnd = todayKey
+                },
+                startDateKey = batchPayrollStart,
+                onStartDateChange = { batchPayrollStart = it },
+                endDateKey = batchPayrollEnd,
+                onEndDateChange = { batchPayrollEnd = it },
+                timeZone = hrTimeZone,
+                onSavePayrollRun = { comp ->
+                    viewModel.saveHrPayrollRun(comp)
+                },
+                onPrintPayrollRun = { comp ->
+                    val lines = buildList {
+                        add("CATEGORIA: ${comp.category.labelEs.uppercase()} (${comp.category.rolesSummaryEs})")
+                        add("PERIODO: ${comp.periodLabel}")
+                        add("COLABORADORES: ${comp.lines.size}")
+                        add("--------------------------------")
+                        comp.lines.forEach { l ->
+                            add("${l.user.fullName} (${l.user.roleEnum.labelEs}): Neto ${formatNetCurrency("C$", l.netPayable)} | Res ${formatNetCurrency("C$", l.totalLiquidationReserve)}")
+                        }
+                        add("--------------------------------")
+                        add("BRUTO + FERIADOS: ${formatNetCurrency("C$", comp.totalGrossEarned)}")
+                        add("DEDUCCIONES PREST.: -${formatNetCurrency("C$", comp.totalDeductions)}")
+                        add("TOTAL EXACTO A PAGAR: ${formatNetCurrency("C$", comp.totalNetPayable)}")
+                        add("================================")
+                        add("APARTADO CAJA -> FONDO LIQUIDACIONES:")
+                        add("  Aguinaldo: ${formatNetCurrency("C$", comp.totalAguinaldoReserve)}")
+                        add("  Vacaciones: ${formatNetCurrency("C$", comp.totalVacacionesReserve)}")
+                        add("  Indemnizacion: ${formatNetCurrency("C$", comp.totalIndemnizacionReserve)}")
+                        add("  TOTAL APARTAR: ${formatNetCurrency("C$", comp.totalLiquidationCajaReserve)}")
+                        add("TOTAL DEDUCIDO DE CAJA: ${formatNetCurrency("C$", comp.totalCajaDeducted)}")
+                    }
+                    viewModel.printGeneralReport(
+                        printContext = context,
+                        title = "NOMINA ${comp.category.labelEs.uppercase()} (${comp.frequency.labelEs.uppercase()})",
+                        subtitle = "${comp.startDateKey} al ${comp.endDateKey}",
+                        lines = lines,
+                        footer = "RRHH • Generado por ${actor.fullName}"
+                    )
+                },
+                onReprintSavedRun = { run ->
+                    val lines = buildList {
+                        add("FOLIO: ${run.folioNumber}")
+                        add("CATEGORIA: ${run.categoryEnum.labelEs}")
+                        add("MODALIDAD: ${run.frequencyEnum.labelEs}")
+                        add("PERIODO: ${run.startDateKey} al ${run.endDateKey}")
+                        add("COLABORADORES: ${run.employeeCount}")
+                        add("--------------------------------")
+                        add("TOTAL PAGADO NOMINA: ${formatNetCurrency("C$", run.totalNetPayable)}")
+                        add("APARTADO FONDO LIQUIDACIONES: ${formatNetCurrency("C$", run.totalLiquidationCajaReserve)}")
+                        add("TOTAL DEDUCIDO DE CAJA: ${formatNetCurrency("C$", run.effectiveTotalCajaDeducted)}")
+                        add("  Aguinaldo: ${formatNetCurrency("C$", run.totalAguinaldoReserve)}")
+                        add("  Vacaciones: ${formatNetCurrency("C$", run.totalVacacionesReserve)}")
+                        add("  Indemnizacion: ${formatNetCurrency("C$", run.totalIndemnizacionReserve)}")
+                        if (run.breakdownSummary.isNotBlank()) {
+                            add("--------------------------------")
+                            add(run.breakdownSummary)
+                        }
+                    }
+                    viewModel.printGeneralReport(
+                        printContext = context,
+                        title = "RESUMEN NOMINA ${run.folioNumber}",
+                        subtitle = run.periodLabel,
+                        lines = lines,
+                        footer = "RRHH • ${run.createdByName}"
+                    )
+                },
+                onEditSavedRun = { run ->
+                    if (isExecutive) editingPayrollRun = run
+                },
+                onDeleteSavedRun = { run ->
+                    if (isExecutive) deletingPayrollRun = run
+                },
+                onSelectPayrollUser = { u ->
+                    selectedPayrollDetailUserId = u.id
+                }
+            )
+
+            if (payrollSubView == 1) {
+                hrLiquidationReserveItems(
+                    uiState = uiState,
+                    filterMode = liqFundFilterMode,
+                    onSelectFilterMode = { liqFundFilterMode = it },
+                    timeZone = hrTimeZone,
+                    onPrintFundReport = {
+                        val savedRuns = uiState.scopedHrPayrollRuns
+                        val liquidations = uiState.scopedHrContractLiquidations
+                        val benefitSettlements = uiState.scopedHrBenefitSettlements
+                        val totalAccrued = savedRuns.sumOf { it.totalLiquidationCajaReserve }
+                        val totalDisbursed = liquidations.sumOf {
+                            it.aguinaldoAmount + it.vacacionesAmount + it.indemnizacionAmount
+                        } + benefitSettlements.sumOf { it.totalAmount }
+                        val lines = buildList {
+                            add("SALDO EXACTO EN CAJA LIQUIDACIONES: ${formatNetCurrency("C$", uiState.systemPrefs.benefitsReserveBalance)}")
+                            add("TOTAL APARTADO EN NOMINAS: +${formatNetCurrency("C$", totalAccrued)}")
+                            add("TOTAL PAGADO EN LIQUIDACIONES: -${formatNetCurrency("C$", totalDisbursed)}")
+                            add("--------------------------------")
+                            add("Aguinaldo acumulado: ${formatNetCurrency("C$", savedRuns.sumOf { it.totalAguinaldoReserve })}")
+                            add("Vacaciones acumuladas: ${formatNetCurrency("C$", savedRuns.sumOf { it.totalVacacionesReserve })}")
+                            add("Indemnizacion acumulada: ${formatNetCurrency("C$", savedRuns.sumOf { it.totalIndemnizacionReserve })}")
+                            add("--------------------------------")
+                            savedRuns.forEach { r ->
+                                add("+ ${r.folioNumber} (${r.categoryEnum.labelEs} ${r.startDateKey}..${r.endDateKey}): ${formatNetCurrency("C$", r.totalLiquidationCajaReserve)}")
+                            }
+                            liquidations.forEach { l ->
+                                val paid = l.aguinaldoAmount + l.vacacionesAmount + l.indemnizacionAmount
+                                add("- ${l.folioNumber} (${l.userFullName}): ${formatNetCurrency("C$", paid)}")
+                            }
+                            benefitSettlements.forEach { s ->
+                                add("- ${s.folioNumber} (${s.userFullName} • ${s.benefitTypeEnum.labelEs}): ${formatNetCurrency("C$", s.totalAmount)}")
                             }
                         }
+                        viewModel.printGeneralReport(
+                            printContext = context,
+                            title = "FONDO DE LIQUIDACIONES (CAJA)",
+                            subtitle = "Estado e historial al $todayKey",
+                            lines = lines,
+                            footer = "RRHH • Emitido por ${actor.fullName}"
+                        )
                     }
                 )
             }
 
-            if (uiState.scopedPayrollReceipts.isEmpty()) {
+            if (payrollSubView == 0) {
+                item(key = "hr_individual_receipts_divider") {
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                }
+
+                item {
+                    SectionHeader(
+                        title = "Recibos Individuales Detallados (RRHH)",
+                        subtitle = "Admin paga Vendedores • Caja paga Admin/Gerencia • Bloqueo Liquidado anti-duplicado",
+                        action = {
+                            if (isExecutive || actor.roleEnum == UserRole.HR) {
+                                Button(
+                                    onClick = { showGeneratePayrollDialog = true },
+                                    modifier = Modifier.testTag("open_generate_payroll_btn")
+                                ) {
+                                    Icon(Icons.Default.Receipt, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Generar")
+                                }
+                            }
+                        }
+                    )
+                }
+
+                if (uiState.scopedPayrollReceipts.isEmpty()) {
                 item {
                     OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                         Text(
@@ -126,229 +577,171 @@ fun HrPayrollScreen(
                     " • Puesto: ${bName.ifBlank { "Sin puesto" }}"
                 } else ""
 
-                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                SystemTitledPanel(
+                    title = "${r.employeeName} • ${r.periodLabel}",
+                    subtitle = "Días: ${r.daysWorked} • Ejecuta pago: ${r.paidByRole}$empBoothLabel",
+                    icon = Icons.Default.ReceiptLong,
+                    headerColor = statusColor,
+                    bodyPadding = PaddingValues(14.dp),
+                    bodySpacing = 8.dp,
+                    headerTrailing = { onHdr ->
+                        Surface(
+                            color = onHdr.copy(alpha = 0.18f),
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, onHdr.copy(alpha = 0.35f))
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("${r.employeeName} • ${r.periodLabel}", style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    "Días: ${r.daysWorked} • Ejecuta pago: ${r.paidByRole}$empBoothLabel",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Surface(color = statusColor.copy(alpha = 0.16f), shape = RoundedCornerShape(6.dp)) {
-                                Text(
-                                    text = r.statusEnum.labelEs,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = statusColor,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
-                            }
+                            Text(
+                                text = r.statusEnum.labelEs,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = onHdr,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
                         }
-
-                        HorizontalDivider()
+                    }
+                ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Base: ${formatMoney(r.baseSalary)}", style = MaterialTheme.typography.bodySmall)
+                        Text("Comisiones: ${formatMoney(r.commissions)}", style = MaterialTheme.typography.bodySmall)
+                        Text("Bono/Fer: ${formatMoney(r.holidayAndBonus)}", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (r.shiftDeductions > 0.0 || r.substituteCredits > 0.0) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("Base: ${formatMoney(r.baseSalary)}", style = MaterialTheme.typography.bodySmall)
-                            Text("Comisiones: ${formatMoney(r.commissions)}", style = MaterialTheme.typography.bodySmall)
-                            Text("Bono/Fer: ${formatMoney(r.holidayAndBonus)}", style = MaterialTheme.typography.bodySmall)
+                            Text("Ausencias Sorteo: -${formatMoney(r.shiftDeductions)}", style = MaterialTheme.typography.bodySmall, color = RiskRed)
+                            Text("Suplencias: +${formatMoney(r.substituteCredits)}", style = MaterialTheme.typography.bodySmall, color = RiskGreen)
                         }
-                        if (r.shiftDeductions > 0.0 || r.substituteCredits > 0.0) {
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("Ausencias Sorteo: -${formatMoney(r.shiftDeductions)}", style = MaterialTheme.typography.bodySmall, color = RiskRed)
-                                Text("Suplencias: +${formatMoney(r.substituteCredits)}", style = MaterialTheme.typography.bodySmall, color = RiskGreen)
-                            }
-                        }
-                        if (r.loanCapitalDeduction > 0.0 || r.loanInterestDeduction > 0.0) {
-                            Text(
-                                "Préstamo Interno: Capital -${formatMoney(r.loanCapitalDeduction)} • Interés -${formatMoney(r.loanInterestDeduction)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = RiskRed
-                            )
-                        }
+                    }
+                    if (r.loanCapitalDeduction > 0.0 || r.loanInterestDeduction > 0.0) {
                         Text(
-                            "Reserva Ley (Caja Prestaciones): Vac ${formatMoney(r.vacationAccrual)} • Aguin ${formatMoney(r.aguinaldoAccrual)} • Prest ${formatMoney(r.severanceAccrual)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            "Préstamo Interno: Capital -${formatMoney(r.loanCapitalDeduction)} • Interés -${formatMoney(r.loanInterestDeduction)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = RiskRed
                         )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("NETO A PAGAR", style = MaterialTheme.typography.labelLarge)
-                            Text(
-                                formatMoney(r.netPayable),
-                                style = MaterialTheme.typography.titleLarge.copy(fontFamily = JetBrainsMonoFontFamily),
-                                color = RiskGreen
-                            )
-                        }
-
-                        if (r.statusEnum == PayrollStatus.PENDING_APPROVAL && isExecutive) {
-                            SwipeToConfirmBar(
-                                label = "Deslizar para Aprobar Recibo (Gerencia)",
-                                confirmColor = InfoBlue,
-                                onConfirmed = { viewModel.approvePayrollReceipt(r) },
-                                testTagPrefix = "approve_payroll_${r.id}"
-                            )
-                        } else if (canExecute) {
-                            SwipeToConfirmBar(
-                                label = "Deslizar para Liquidar y Bloquear Pago",
-                                confirmColor = RiskGreen,
-                                onConfirmed = { viewModel.executePayrollDisbursement(r) },
-                                testTagPrefix = "pay_payroll_${r.id}"
-                            )
-                        }
                     }
-                }
-            }
-        } else if (subTab == 1) {
-            // Dedicated Substitute / Rotator Movement History & Earnings Panel
-            item {
-                SectionHeader(
-                    title = "Historial de Movimientos y Sorteos de Rotadores",
-                    subtitle = "Control RRHH de puestos asignados, historial de movimientos del rotador para cálculo de pago y viáticos deducibles en Caja",
-                    action = {
-                        if (actor.roleEnum in listOf(UserRole.OWNER, UserRole.MANAGEMENT, UserRole.ADMINISTRATOR, UserRole.HR)) {
-                            Button(
-                                onClick = { showAssignSubstituteDialog = true },
-                                modifier = Modifier.testTag("open_assign_substitute_btn")
-                            ) {
-                                Icon(Icons.Default.SwapCalls, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Asignar")
-                            }
-                        }
-                    }
-                )
-            }
+                    Text(
+                        "Reserva Ley (Caja Prestaciones): Vac ${formatMoney(r.vacationAccrual)} • Aguin ${formatMoney(r.aguinaldoAccrual)} • Prest ${formatMoney(r.severanceAccrual)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
 
-            // Summary per Rotator (Assigned Booth + Movement History Totals)
-            val rotators = uiState.scopedUsers.filter { it.roleEnum == UserRole.ROTATOR }
-            if (rotators.isNotEmpty()) {
-                items(rotators, key = { "summary_${it.id}" }) { rot ->
-                    val shifts = uiState.scopedSubstituteShifts.filter { it.rotatorId == rot.id }
-                    val totalEarned = shifts.sumOf { it.shiftWageAmount }
-                    val totalMinutes = shifts.sumOf { it.durationMinutes }
-                    val boothsVisited = shifts.map { it.boothName }.distinct().joinToString(", ").ifBlank { "Sin movimientos aún" }
-                    val totalExpenses = shifts.sumOf { it.totalLogisticalExpenses }
-                    val currentBoothName = rot.assignedBoothName.ifBlank {
-                        uiState.booths.firstOrNull { it.assignedSellerId == rot.id }?.name.orEmpty()
-                    }
-
-                    ElevatedCard(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("rotator_summary_${rot.username}")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(rot.fullName, style = MaterialTheme.typography.titleMedium)
-                                    Text(
-                                        text = if (currentBoothName.isNotBlank()) "Puesto actual: $currentBoothName" else "Puesto actual: Sin puesto asignado",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = if (currentBoothName.isNotBlank()) ImperialTeal else RiskAmber,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-                                RoleChip(role = UserRole.ROTATOR)
-                            }
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("Movimientos: ${shifts.size}", style = MaterialTheme.typography.labelLarge)
-                                Text("Duración: ${totalMinutes / 60}h ${totalMinutes % 60}m", style = MaterialTheme.typography.labelLarge)
-                                Text("Pago Mov.: ${formatMoney(totalEarned)}", style = MaterialTheme.typography.labelLarge, color = RiskGreen)
-                            }
-                            Text("Historial de puestos visitados: $boothsVisited", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            if (totalExpenses > 0.0) {
-                                Text(
-                                    "Comida/Viáticos/Transporte (a Caja, no salario): ${formatMoney(totalExpenses)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = BurnishedGold
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (uiState.scopedSubstituteShifts.isEmpty()) {
-                item {
-                    OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                        Text("NETO A PAGAR", style = MaterialTheme.typography.labelLarge)
                         Text(
-                            text = "No hay movimientos o suplencias de rotadores registrados todavía. Cuando un Administrador asigne un Rotador a un puesto, su historial aparecerá automáticamente aquí.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.padding(16.dp)
+                            formatMoney(r.netPayable),
+                            style = MaterialTheme.typography.titleLarge.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = RiskGreen
+                        )
+                    }
+
+                    if (r.statusEnum == PayrollStatus.PENDING_APPROVAL && isExecutive) {
+                        SwipeToConfirmBar(
+                            label = "Deslizar para Aprobar Recibo (Gerencia)",
+                            confirmColor = InfoBlue,
+                            onConfirmed = { viewModel.approvePayrollReceipt(r) },
+                            testTagPrefix = "approve_payroll_${r.id}"
+                        )
+                    } else if (canExecute) {
+                        SwipeToConfirmBar(
+                            label = "Deslizar para Liquidar y Bloquear Pago",
+                            confirmColor = RiskGreen,
+                            onConfirmed = { viewModel.executePayrollDisbursement(r) },
+                            testTagPrefix = "pay_payroll_${r.id}"
                         )
                     }
                 }
-            } else {
-                val movementDateFmt = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault())
-                items(uiState.scopedSubstituteShifts, key = { it.id }) { s ->
-                    val isAbsenceCoverage = s.absentSellerId.isNotBlank()
-                    val dateStr = movementDateFmt.format(Date(s.createdAt))
-                    OutlinedCard(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("rotator_movement_${s.id}")
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = if (isAbsenceCoverage) {
-                                        "${s.rotatorName} cubrió ${s.shiftName} de ${s.absentSellerName}"
-                                    } else {
-                                        "${s.rotatorName} • ${s.shiftName} → ${s.boothName}"
-                                    },
-                                    style = MaterialTheme.typography.titleSmall,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    text = dateStr,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Text(
-                                text = if (isAbsenceCoverage) {
-                                    "${s.boothName} • ${s.durationMinutes} min • Transferido: ${formatMoney(s.shiftWageAmount)}"
-                                } else {
-                                    "${s.absentSellerName} • ${s.durationMinutes} min • Crédito RRHH: ${formatMoney(s.shiftWageAmount)}"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            if (s.totalLogisticalExpenses > 0.0) {
-                                Text(
-                                    "Caja: Comida ${formatMoney(s.foodExpense)} | Viáticos ${formatMoney(s.viaticosExpense)} | Transp. ${formatMoney(s.transportExpense)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = ImperialTeal
-                                )
-                            }
-                        }
-                    }
-                }
+            }
             }
         } else if (subTab == 2) {
+            hrIncomeAndBenefitsItems(
+                uiState = uiState,
+                actor = actor,
+                selectedUserId = incomeSelectedUserId,
+                onSelectUserId = { incomeSelectedUserId = it },
+                selectedYear = incomeSelectedYear,
+                onSelectYear = { incomeSelectedYear = it },
+                timeZone = hrTimeZone,
+                serverNowMillis = hrNowMillis,
+                onEditBenefitsForUser = { editingBenefitsUser = it }
+            )
+        } else if (subTab == 3) {
+            hrLiquidationItems(
+                uiState = uiState,
+                actor = actor,
+                liquidationSubView = liquidationSubView,
+                onSelectLiquidationSubView = { liquidationSubView = it },
+                activeSearchQuery = liqActiveSearchQuery,
+                onActiveSearchChange = { liqActiveSearchQuery = it },
+                activeRoleFilter = liqActiveRoleFilter,
+                onActiveRoleFilterChange = { liqActiveRoleFilter = it },
+                liquidatedSearchQuery = liqSearchQuery,
+                onLiquidatedSearchChange = { liqSearchQuery = it },
+                liquidatedRoleFilter = liqRoleFilter,
+                onLiquidatedRoleFilterChange = { liqRoleFilter = it },
+                timeZone = hrTimeZone,
+                onOpenProcessLiquidationWindow = { u -> processingLiquidationUserId = u.id },
+                onOpenInvoiceDialog = { viewingLiquidationInvoice = it }
+            )
+        } else if (subTab == 4) {
+            hrUserAnalyticsItems(
+                uiState = uiState,
+                startDateKey = analyticsStartDate,
+                onStartDateChange = { analyticsStartDate = it },
+                endDateKey = analyticsEndDate,
+                onEndDateChange = { analyticsEndDate = it },
+                searchQuery = analyticsSearch,
+                onSearchChange = { analyticsSearch = it },
+                roleFilter = analyticsRoleFilter,
+                onRoleFilterChange = { analyticsRoleFilter = it },
+                timeZone = hrTimeZone,
+                serverNowMillis = hrNowMillis
+            )
+        } else if (subTab == 5) {
+            hrHolidaysManagementItems(
+                uiState = uiState,
+                actor = actor,
+                selectedYear = holidaySelectedYear,
+                onSelectYear = { holidaySelectedYear = it },
+                onSeedDefaultYear = { yr -> viewModel.seedDefaultHrHolidaysForYear(yr) },
+                onAddHoliday = {
+                    editingHoliday = null
+                    showHolidayFormDialog = true
+                },
+                onEditHoliday = { hol ->
+                    editingHoliday = hol
+                    showHolidayFormDialog = true
+                },
+                onDeleteHoliday = { hol -> viewModel.deleteHrHoliday(hol) },
+                timeZone = hrTimeZone,
+                serverNowMillis = hrNowMillis
+            )
+        } else if (subTab == 6) {
+            hrUserChangeHistoryItems(
+                uiState = uiState,
+                searchQuery = historySearch,
+                onSearchChange = { historySearch = it },
+                typeFilter = historyTypeFilter,
+                onTypeFilterChange = { historyTypeFilter = it },
+                startDateKey = historyStartDateKey,
+                onStartDateChange = { historyStartDateKey = it },
+                endDateKey = historyEndDateKey,
+                onEndDateChange = { historyEndDateKey = it },
+                serverNowMillis = hrNowMillis,
+                timeZone = hrTimeZone
+            )
+        } else if (subTab == 7) {
+            hrRotatorsListItems(
+                allSummaries = rotatorSummaries,
+                searchQuery = rotatorSearchQuery,
+                onSearchChange = { rotatorSearchQuery = it },
+                compFilter = rotatorCompFilter,
+                onCompFilterChange = { rotatorCompFilter = it },
+                onSelectRotator = { rot -> selectedRotatorDetailId = rot.id }
+            )
+        } else if (subTab == 8) {
             // Biometric Attendance Registration + Staff Performance Evaluations
             item {
                 SectionHeader(
@@ -462,162 +855,55 @@ fun HrPayrollScreen(
                 }
             }
         } else {
-            // Benefits & Severance Reserve Fund + Internal Loans
-            item {
-                StatMetricCard(
-                    title = "Caja de Prestaciones y Beneficios (Fondo Acumulativo)",
-                    value = formatMoney(uiState.systemPrefs.benefitsReserveBalance),
-                    subtitle = "Segregado del flujo operativo • Financia préstamos internos",
-                    icon = Icons.Default.Savings,
-                    accentColor = RiskGreen,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-
-            item {
-                SectionHeader(
-                    title = "Préstamos Internos de Personal",
-                    subtitle = if (actor.roleEnum == UserRole.ADMINISTRATOR) {
-                        "Facultad exclusiva de Administrador • ID: ${actor.id.take(8).uppercase()} • Solo Vendedores/Rotadores propios"
-                    } else {
-                        "Emisión exclusiva del Administrador asignado • Supervisión y deducción automática en planilla"
-                    },
-                    action = {
-                        if (actor.roleEnum == UserRole.ADMINISTRATOR) {
-                            Button(
-                                onClick = { showRequestLoanDialog = true },
-                                modifier = Modifier.testTag("open_request_loan_btn")
-                            ) {
-                                Icon(Icons.Default.RequestQuote, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Préstamo")
-                            }
-                        }
-                    }
-                )
-            }
-
-            item {
-                Surface(
-                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
-                    shape = MaterialTheme.shapes.small,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(Icons.Default.Policy, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text(
-                            text = if (actor.roleEnum == UserRole.ADMINISTRATOR) {
-                                "Vinculación por defecto (administrator_id = ${actor.id.take(8).uppercase()}): Solo puede ver, gestionar y generar préstamos a los Vendedores y Rotadores registrados bajo su cuenta."
-                            } else {
-                                "Normativa General: Únicamente el rol Administrador puede generar y gestionar préstamos internos para sus Vendedores y Rotadores vinculados por administrator_id."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer
-                        )
-                    }
-                }
-            }
-
-            if (uiState.scopedLoans.isEmpty()) {
-                item {
-                    OutlinedCard(modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            text = if (actor.roleEnum == UserRole.ADMINISTRATOR) {
-                                "No hay préstamos registrados para sus Vendedores/Rotadores vinculados."
-                            } else {
-                                "No hay préstamos internos registrados. Solo cada Administrador puede generar préstamos para sus usuarios vinculados."
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.padding(16.dp)
-                        )
-                    }
-                }
-            }
-
-            items(uiState.scopedLoans, key = { it.id }) { loan ->
-                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column {
-                                Text(loan.employeeName, style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    "Capital: ${formatMoney(loan.principalAmount)} • Interés: ${loan.interestRatePct}% • ${loan.totalInstallments} cuotas" +
-                                        if (loan.administratorId.isNotBlank()) " • Admin: ${loan.administratorId.take(8).uppercase()}" else "",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Text(
-                                text = "Saldo: ${formatMoney(loan.remainingBalance)}",
-                                style = MaterialTheme.typography.labelLarge.copy(fontFamily = JetBrainsMonoFontFamily),
-                                color = if (loan.remainingBalance > 0.01) BurnishedGold else RiskGreen
-                            )
-                        }
-                        Text(
-                            "Cuota nómina: Cap ${formatMoney(loan.installmentCapital)} + Int ${formatMoney(loan.installmentInterest)} • Estado: ${loan.statusEnum.labelEs}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-
-                        val isOwningAdmin = actor.roleEnum == UserRole.ADMINISTRATOR && loan.administratorId == actor.id
-                        if (loan.statusEnum == ApprovalStatus.LOCKED_PENDING && isOwningAdmin) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.End
-                            ) {
-                                TextButton(
-                                    onClick = { editingLoanTarget = loan },
-                                    modifier = Modifier.testTag("edit_loan_terms_${loan.id}")
-                                ) {
-                                    Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Ajustar Cuotas / Interés")
-                                }
-                            }
-                            SwipeToConfirmBar(
-                                label = "Deslizar para Desembolsar Préstamo",
-                                confirmColor = RiskGreen,
-                                onConfirmed = { viewModel.approveInternalLoan(loan, approve = true) },
-                                onRejected = { viewModel.approveInternalLoan(loan, approve = false) },
-                                testTagPrefix = "approve_loan_${loan.id}"
-                            )
-                        } else if (loan.statusEnum == ApprovalStatus.APPROVED && loan.remainingBalance > 0.01 && isOwningAdmin) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = { repayLoanTarget = loan },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 48.dp)
-                                        .testTag("repay_loan_${loan.id}")
-                                ) {
-                                    Icon(Icons.Default.Payments, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Registrar Abono / Cuota")
-                                }
-                            }
-                        } else if (loan.statusEnum == ApprovalStatus.APPROVED && loan.remainingBalance <= 0.01) {
-                            Text(
-                                text = "Préstamo saldado en su totalidad",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = RiskGreen
-                            )
-                        }
-                    }
-                }
+            hrLoansManagementItems(
+                uiState = uiState,
+                viewModel = viewModel,
+                actor = actor,
+                timeZone = hrTimeZone,
+                selectedSubView = loanSubView,
+                onSelectSubView = { loanSubView = it },
+                statusFilter = loanStatusFilter,
+                onSelectStatusFilter = { loanStatusFilter = it },
+                searchQuery = loanSearchQuery,
+                onSearchQueryChange = { loanSearchQuery = it },
+                ledgerStartDateKey = loanLedgerStartDate,
+                ledgerEndDateKey = loanLedgerEndDate,
+                onLedgerStartDateChange = { loanLedgerStartDate = it },
+                onLedgerEndDateChange = { loanLedgerEndDate = it },
+                ledgerTypeFilter = loanLedgerTypeFilter,
+                onLedgerTypeFilterChange = { loanLedgerTypeFilter = it },
+                statementSelectedLoanId = loanStatementSelectedId,
+                onSelectStatementLoanId = { loanStatementSelectedId = it },
+                onOpenNewLoanDialog = { showRequestLoanDialog = true },
+                onOpenFundFromCajaDialog = { showFundFromCajaDialog = true },
+                onOpenRecordPaymentDialog = { repayLoanTarget = it },
+                onOpenEditTermsDialog = { editingLoanTarget = it },
+                onOpenLoanStatementDialog = { viewingLoanStatementTarget = it },
+                onOpenDisbursementReceipt = { loan ->
+                    viewingLoanDisbursementReceipt = com.example.data.repository.LoanCreationResult(loan = loan)
+                },
+                onOpenPaymentReceipt = { receiptData ->
+                    viewingLoanPaymentReceipt = receiptData
+                },
+                onTransferApprovedReport = { viewingCajaDebitReport = it },
+                cobranzaFilter = loanCobranzaFilter,
+                onSelectCobranzaFilter = { loanCobranzaFilter = it }
+            )
+        }
+    }
+        }
+        if (forcedSubTab != null) {
+            hrContentBody()
+        } else {
+            DockableSubmenuLayout(
+                screenKey = "hr",
+                screenTitle = "RRHH",
+                items = hrSubmenuItems,
+                selectedKey = subTab.toString(),
+                onSelect = { key -> switchSubTab(key.toIntOrNull() ?: 0) },
+                asPrimaryMainMenu = false
+            ) {
+                hrContentBody()
             }
         }
     }
@@ -646,10 +932,17 @@ fun HrPayrollScreen(
                         val selectedEmp = employees.firstOrNull { it.id == empId }
                         if (selectedEmp?.roleEnum == UserRole.ROTATOR) {
                             val rotMovements = uiState.scopedSubstituteShifts.filter { it.rotatorId == selectedEmp.id }
-                            val rotCredits = rotMovements.sumOf { it.shiftWageAmount }
-                            val rotBooth = selectedEmp.assignedBoothName.ifBlank {
-                                uiState.booths.firstOrNull { it.assignedSellerId == selectedEmp.id }?.name.orEmpty()
-                            }
+                            val legacyCredits = rotMovements.sumOf { it.shiftWageAmount }
+                            val rotSummary = RotatorAssignmentEngine.buildRotatorSummary(
+                                rotator = selectedEmp,
+                                assignments = uiState.scopedRotatorBoothAssignments,
+                                shifts = uiState.scopedSellerNonWorkedShifts,
+                                tickets = uiState.scopedTickets,
+                                drawsById = drawsById,
+                                boothsById = boothsById,
+                                serverNowMillis = hrNowMillis,
+                                timeZone = hrTimeZone
+                            )
                             Surface(
                                 color = ImperialTeal.copy(alpha = 0.12f),
                                 shape = RoundedCornerShape(8.dp),
@@ -660,16 +953,52 @@ fun HrPayrollScreen(
                                     verticalArrangement = Arrangement.spacedBy(2.dp)
                                 ) {
                                     Text(
-                                        "Control RRHH Rotador • Puesto actual: ${rotBooth.ifBlank { "Sin puesto" }}",
+                                        "Control RRHH Rotador • Pago por Sorteos Vendidos",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = ImperialTeal,
                                         fontWeight = FontWeight.SemiBold
                                     )
                                     Text(
-                                        "Historial: ${rotMovements.size} movimiento(s) • Créditos acumulados: ${formatMoney(rotCredits)}",
+                                        "Sorteos vendidos: ${rotSummary.drawsSoldCount} • Venta total: ${formatMoney(rotSummary.totalSalesAmount)}",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurface
                                     )
+                                    Text(
+                                        "Generado por sorteos vendidos: ${formatMoney(rotSummary.totalEarnedByDrawsSold + legacyCredits)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = RiskGreen
+                                    )
+                                }
+                            }
+                        } else if (selectedEmp?.roleEnum == UserRole.SELLER) {
+                            val sellerAbs = RotatorAssignmentEngine.buildSellerNonWorkedSummary(
+                                seller = selectedEmp,
+                                shifts = uiState.scopedSellerNonWorkedShifts
+                            )
+                            if (sellerAbs.nonWorkedShiftsCount > 0) {
+                                Surface(
+                                    color = RiskAmberContainer,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            "Turnos No Trabajados (BD RRHH): ${sellerAbs.nonWorkedShiftsCount}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = DeepInkText,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            "Deducción acumulada en planilla: -${formatMoney(sellerAbs.totalWageDeduction)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = RiskRed,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -704,159 +1033,102 @@ fun HrPayrollScreen(
         )
     }
 
-    // --- Dialog: Assign Substitute Shift + Logistical Expenses ---
-    if (showAssignSubstituteDialog) {
-        val rotators = uiState.scopedUsers.filter { it.roleEnum == UserRole.ROTATOR }
-        val sellers = uiState.scopedUsers.filter { it.roleEnum == UserRole.SELLER }
-        var rotId by remember { mutableStateOf(rotators.firstOrNull()?.id ?: "") }
-        var selId by remember { mutableStateOf(sellers.firstOrNull()?.id ?: "") }
-        var boothId by remember { mutableStateOf(uiState.scopedBooths.firstOrNull()?.id ?: "") }
-        var shiftIdx by remember { mutableIntStateOf(1) }
-        var durTxt by remember { mutableStateOf("240") }
-        var foodTxt by remember { mutableStateOf("8") }
-        var viatTxt by remember { mutableStateOf("5") }
-        var transTxt by remember { mutableStateOf("4") }
-
-        AlertDialog(
-            onDismissRequest = { showAssignSubstituteDialog = false },
-            title = { Text("Asignar Suplencia de Sorteo") },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    if (rotators.isEmpty() || sellers.isEmpty()) {
-                        Text("Requiere al menos un Vendedor y un Rotador/Suplente creados en Operaciones → Usuarios.", color = RiskRed, style = MaterialTheme.typography.bodySmall)
-                    } else {
-                        Text("Vendedor Ausente:", style = MaterialTheme.typography.labelLarge)
-                        sellers.forEach { s ->
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { selId = s.id }) {
-                                RadioButton(selected = selId == s.id, onClick = { selId = s.id })
-                                Text("${s.fullName} (S1:C$ ${s.shift1Wage.toInt()} / S2:C$ ${s.shift2Wage.toInt()} / S3:C$ ${s.shift3Wage.toInt()})")
-                            }
-                        }
-                        Text("Suplente / Rotador Asignado:", style = MaterialTheme.typography.labelLarge)
-                        rotators.forEach { r ->
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { rotId = r.id }) {
-                                RadioButton(selected = rotId == r.id, onClick = { rotId = r.id })
-                                Text(r.fullName)
-                            }
-                        }
-                        Text("Sorteo Cubierto:", style = MaterialTheme.typography.labelLarge)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(1 to "Mañana", 2 to "Tarde", 3 to "Noche").forEach { (idx, lbl) ->
-                                FilterChip(selected = shiftIdx == idx, onClick = { shiftIdx = idx }, label = { Text(lbl) })
-                            }
-                        }
-                        OutlinedTextField(value = durTxt, onValueChange = { durTxt = it.filter { c -> c.isDigit() } }, label = { Text("Duración (minutos)") }, singleLine = true)
-                        Text("Gastos Logísticos (Deducibles en Caja, NO del Salario):", style = MaterialTheme.typography.labelSmall, color = BurnishedGold)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedTextField(value = foodTxt, onValueChange = { foodTxt = it.filter { c -> c.isDigit() || c == '.' } }, label = { Text("Comida") }, modifier = Modifier.weight(1f), singleLine = true)
-                            OutlinedTextField(value = viatTxt, onValueChange = { viatTxt = it.filter { c -> c.isDigit() || c == '.' } }, label = { Text("Viát.") }, modifier = Modifier.weight(1f), singleLine = true)
-                            OutlinedTextField(value = transTxt, onValueChange = { transTxt = it.filter { c -> c.isDigit() || c == '.' } }, label = { Text("Transp.") }, modifier = Modifier.weight(1f), singleLine = true)
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    enabled = rotators.isNotEmpty() && sellers.isNotEmpty(),
-                    onClick = {
-                        val rot = rotators.firstOrNull { it.id == rotId }
-                        val sel = sellers.firstOrNull { it.id == selId }
-                        val booth = uiState.scopedBooths.firstOrNull { it.id == boothId }
-                        if (rot != null && sel != null) {
-                            viewModel.recordSubstituteShift(
-                                rotator = rot,
-                                absentSeller = sel,
-                                booth = booth,
-                                shiftIndex = shiftIdx,
-                                durationMinutes = durTxt.toIntOrNull() ?: 240,
-                                foodExpense = foodTxt.toDoubleOrNull() ?: 0.0,
-                                viaticosExpense = viatTxt.toDoubleOrNull() ?: 0.0,
-                                transportExpense = transTxt.toDoubleOrNull() ?: 0.0
-                            )
-                            showAssignSubstituteDialog = false
-                        }
-                    }
-                ) { Text("Registrar Suplencia") }
-            },
-            dismissButton = { TextButton(onClick = { showAssignSubstituteDialog = false }) { Text("Cancelar") } }
+    // --- Dialog: Create Internal Loan (RRHH / Management / Owner / Admin) ---
+    if (showRequestLoanDialog) {
+        HrNewLoanDialog(
+            uiState = uiState,
+            viewModel = viewModel,
+            actor = actor,
+            onDismiss = { showRequestLoanDialog = false },
+            onLoanCreated = { result ->
+                showRequestLoanDialog = false
+                viewingLoanDisbursementReceipt = result
+            }
         )
     }
 
-    // --- Dialog: Generate Internal Loan (Strictly Administrator-Exclusive for Linked Sellers/Rotators) ---
-    if (showRequestLoanDialog && actor.roleEnum == UserRole.ADMINISTRATOR) {
-        val linkedEmployees = uiState.scopedUsers.filter {
-            it.roleEnum.isStandardSeller && (it.administratorId == actor.id || it.createdByUserId == actor.id)
-        }
-        var empId by remember { mutableStateOf(linkedEmployees.firstOrNull()?.id ?: "") }
-        var principalTxt by remember { mutableStateOf("300") }
-        var rateTxt by remember { mutableStateOf("5") }
-        var instTxt by remember { mutableStateOf("6") }
-
-        AlertDialog(
-            onDismissRequest = { showRequestLoanDialog = false },
-            title = { Text("Generar Préstamo Interno") },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text("Fondo disponible: ${formatMoney(uiState.systemPrefs.benefitsReserveBalance)}", style = MaterialTheme.typography.labelLarge, color = RiskGreen)
-                    Text(
-                        "Solo puede generar préstamos a Vendedores/Rotadores vinculados a su ID (${actor.id.take(8).uppercase()}).",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    if (linkedEmployees.isEmpty()) {
-                        Text(
-                            "Aún no tiene Vendedores o Rotadores registrados bajo su cuenta. Créelos en Gestión → Usuarios primero.",
-                            color = RiskRed,
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    } else {
-                        OutlinedTextField(value = principalTxt, onValueChange = { principalTxt = it.filter { c -> c.isDigit() || c == '.' } }, label = { Text("Monto Principal (C$)") }, singleLine = true)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(value = rateTxt, onValueChange = { rateTxt = it.filter { c -> c.isDigit() || c == '.' } }, label = { Text("Interés (%)") }, modifier = Modifier.weight(1f), singleLine = true)
-                            OutlinedTextField(value = instTxt, onValueChange = { instTxt = it.filter { c -> c.isDigit() } }, label = { Text("Cuotas") }, modifier = Modifier.weight(1f), singleLine = true)
-                        }
-                        Text("Vendedor / Rotador Vinculado:", style = MaterialTheme.typography.labelLarge)
-                        linkedEmployees.forEach { e ->
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { empId = e.id }) {
-                                RadioButton(selected = empId == e.id, onClick = { empId = e.id })
-                                Text("${e.fullName} (${e.roleEnum.labelEs})")
-                            }
-                        }
-                    }
-                }
+    // --- Dialog: Physical Loan Disbursement Receipt with Dual Signatures (Colaborador + RRHH) ---
+    viewingLoanDisbursementReceipt?.let { creationResult ->
+        val emp = uiState.users.firstOrNull { it.id == creationResult.loan.employeeId }
+        HrLoanDisbursementReceiptDialog(
+            loan = creationResult.loan,
+            employee = emp,
+            hrActorName = actor.fullName,
+            hrActorRole = actor.roleEnum.labelEs,
+            timeZone = hrTimeZone,
+            viewModel = viewModel,
+            cajaDebitReport = creationResult.cajaDebitReport,
+            onOpenCajaDebitReport = { debitReport ->
+                viewingLoanDisbursementReceipt = null
+                viewingCajaDebitReport = debitReport
             },
-            confirmButton = {
-                Button(
-                    enabled = linkedEmployees.isNotEmpty() && empId.isNotBlank(),
-                    onClick = {
-                        val target = linkedEmployees.firstOrNull { it.id == empId }
-                        if (target != null) {
-                            viewModel.requestInternalLoan(
-                                employee = target,
-                                principal = principalTxt.toDoubleOrNull() ?: 0.0,
-                                interestPct = rateTxt.toDoubleOrNull() ?: 5.0,
-                                installments = instTxt.toIntOrNull() ?: 6
-                            )
-                            showRequestLoanDialog = false
-                        }
-                    }
-                ) { Text("Generar Préstamo") }
-            },
-            dismissButton = { TextButton(onClick = { showRequestLoanDialog = false }) { Text("Cancelar") } }
+            onDismiss = { viewingLoanDisbursementReceipt = null }
         )
     }
 
-    // --- Dialog: Adjust Pending Loan Terms (Supervising Administrator Exclusive) ---
+    // --- Dialog: Installment Payment Receipt OR Full Loan Cancellation Certificate ---
+    viewingLoanPaymentReceipt?.let { paymentReceipt ->
+        HrLoanPaymentOrCancellationReceiptDialog(
+            receipt = paymentReceipt,
+            timeZone = hrTimeZone,
+            viewModel = viewModel,
+            onDismiss = { viewingLoanPaymentReceipt = null }
+        )
+    }
+
+    // --- Dialog: Standalone Transfer from Finanzas de Caja -> Fondo para Préstamos ---
+    if (showFundFromCajaDialog) {
+        HrTransferCajaToLoanFundDialog(
+            cajaBalance = uiState.systemPrefs.capitalBancaBalance,
+            loanFundBalance = uiState.systemPrefs.loanFundBalance,
+            onDismiss = { showFundFromCajaDialog = false },
+            onConfirm = { amount, reason ->
+                viewModel.transferCajaToLoanFund(amount = amount, reason = reason) { report ->
+                    showFundFromCajaDialog = false
+                    viewingCajaDebitReport = report
+                }
+            }
+        )
+    }
+
+    // --- Dialog: Printable / PDF Caja Debit Report for Loan Administration ---
+    viewingCajaDebitReport?.let { debitReport ->
+        HrCajaLoanDebitReportDialog(
+            report = debitReport,
+            timeZone = hrTimeZone,
+            viewModel = viewModel,
+            onDismiss = { viewingCajaDebitReport = null }
+        )
+    }
+
+    // --- Dialog: Printable / PDF Loan Account Statement ---
+    viewingLoanStatementTarget?.let { stmtLoan ->
+        HrLoanStatementDialog(
+            loan = stmtLoan,
+            employee = uiState.users.firstOrNull { it.id == stmtLoan.employeeId },
+            movements = uiState.scopedHrLoanFundMovements,
+            receipts = uiState.scopedPayrollReceipts,
+            timeZone = hrTimeZone,
+            viewModel = viewModel,
+            hrActorName = actor.fullName,
+            hrActorRole = actor.roleEnum.labelEs,
+            onOpenDisbursementReceipt = { targetLoan ->
+                viewingLoanDisbursementReceipt = com.example.data.repository.LoanCreationResult(loan = targetLoan)
+            },
+            onOpenPaymentReceipt = { receiptData ->
+                viewingLoanPaymentReceipt = receiptData
+            },
+            onDismiss = { viewingLoanStatementTarget = null }
+        )
+    }
+
+    // --- Dialog: Adjust Pending Loan Terms ---
     editingLoanTarget?.let { targetLoan ->
-        if (actor.roleEnum == UserRole.ADMINISTRATOR && targetLoan.administratorId == actor.id) {
+        val canEditLoan = actor.roleEnum in listOf(UserRole.HR, UserRole.MANAGEMENT, UserRole.OWNER) ||
+            (actor.roleEnum == UserRole.ADMINISTRATOR && targetLoan.administratorId == actor.id)
+        if (canEditLoan) {
             var rateTxt by remember(targetLoan.id) { mutableStateOf(targetLoan.interestRatePct.toString()) }
-            var instTxt by remember(targetLoan.id) { mutableStateOf(targetLoan.totalInstallments.toString()) }
+            var instTxt by remember(targetLoan.id) { mutableStateOf(targetLoan.effectiveDurationPeriods.toString()) }
             AlertDialog(
                 onDismissRequest = { editingLoanTarget = null },
                 title = { Text("Gestionar Condiciones del Préstamo") },
@@ -877,7 +1149,7 @@ fun HrPayrollScreen(
                             OutlinedTextField(
                                 value = instTxt,
                                 onValueChange = { instTxt = it.filter { c -> c.isDigit() } },
-                                label = { Text("Cuotas") },
+                                label = { Text("Periodos") },
                                 modifier = Modifier.weight(1f),
                                 singleLine = true
                             )
@@ -890,68 +1162,39 @@ fun HrPayrollScreen(
                             viewModel.updateLoanTermsByAdmin(
                                 loan = targetLoan,
                                 interestPct = rateTxt.toDoubleOrNull() ?: targetLoan.interestRatePct,
-                                installments = instTxt.toIntOrNull() ?: targetLoan.totalInstallments
+                                installments = instTxt.toIntOrNull() ?: targetLoan.effectiveDurationPeriods
                             )
                             editingLoanTarget = null
                         },
-                        modifier = Modifier.testTag("confirm_edit_loan_terms_btn")
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("confirm_edit_loan_terms_btn")
                     ) { Text("Guardar Cambios") }
                 },
-                dismissButton = { TextButton(onClick = { editingLoanTarget = null }) { Text("Cancelar") } }
+                dismissButton = { TextButton(onClick = { editingLoanTarget = null }, modifier = Modifier.heightIn(min = 48.dp)) { Text("Cancelar") } }
             )
         }
     }
 
-    // --- Dialog: Record Manual Loan Repayment (Supervising Administrator Exclusive) ---
+    // --- Dialog: Record Loan Payment / Abono (RRHH / Executive / Owning Admin) ---
     repayLoanTarget?.let { targetLoan ->
-        if (actor.roleEnum == UserRole.ADMINISTRATOR && targetLoan.administratorId == actor.id) {
-            val defaultInstallment = (targetLoan.installmentCapital + targetLoan.installmentInterest)
-                .coerceAtMost(targetLoan.remainingBalance)
-            var amountTxt by remember(targetLoan.id) { mutableStateOf("%.2f".format(Locale.US, defaultInstallment)) }
-            AlertDialog(
-                onDismissRequest = { repayLoanTarget = null },
-                title = { Text("Registrar Abono a Préstamo") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(
-                            "${targetLoan.employeeName} • Saldo Pendiente: ${formatMoney(targetLoan.remainingBalance)}",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = BurnishedGold
-                        )
-                        OutlinedTextField(
-                            value = amountTxt,
-                            onValueChange = { amountTxt = it.filter { c -> c.isDigit() || c == '.' } },
-                            label = { Text("Monto del Abono (C$)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth().testTag("repay_loan_amount_input")
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = false,
-                                onClick = { amountTxt = "%.2f".format(Locale.US, defaultInstallment) },
-                                label = { Text("1 Cuota (${formatMoney(defaultInstallment)})") }
-                            )
-                            FilterChip(
-                                selected = false,
-                                onClick = { amountTxt = "%.2f".format(Locale.US, targetLoan.remainingBalance) },
-                                label = { Text("Liquidar Total") }
-                            )
-                        }
-                    }
-                },
-                confirmButton = {
-                    Button(
-                        onClick = {
-                            val amt = amountTxt.toDoubleOrNull() ?: 0.0
-                            viewModel.recordLoanRepaymentByAdmin(targetLoan, amt)
-                            repayLoanTarget = null
-                        },
-                        modifier = Modifier.testTag("confirm_repay_loan_btn")
-                    ) { Text("Aplicar Abono") }
-                },
-                dismissButton = { TextButton(onClick = { repayLoanTarget = null }) { Text("Cancelar") } }
-            )
-        }
+        HrRecordLoanPaymentDialog(
+            loan = targetLoan,
+            onDismiss = { repayLoanTarget = null },
+            onConfirm = { kind, capAmt, intAmt, periodLbl, notes ->
+                viewModel.recordLoanPayment(
+                    loan = targetLoan,
+                    paymentKind = kind,
+                    capitalAmount = capAmt,
+                    interestAmount = intAmt,
+                    periodLabel = periodLbl,
+                    notes = notes
+                ) { paymentReceipt ->
+                    repayLoanTarget = null
+                    viewingLoanPaymentReceipt = paymentReceipt
+                }
+            }
+        )
     }
 
     // --- Dialog: Staff Performance Evaluation ---
@@ -1000,5 +1243,280 @@ fun HrPayrollScreen(
             },
             dismissButton = { TextButton(onClick = { showEvalDialog = false }) { Text("Cancelar") } }
         )
+    }
+
+    // --- Dialog: Full HR User Profile + Live Earnings / Benefits + Non-Worked Draws ---
+    selectedHrUserIdForDetail?.let { uid ->
+        val freshUser = uiState.scopedUsers.firstOrNull { it.id == uid }
+        if (freshUser != null) {
+            HrUserDetailDialog(
+                user = freshUser,
+                uiState = uiState,
+                actor = actor,
+                timeZone = hrTimeZone,
+                serverNowMillis = hrNowMillis,
+                onEditUser = {
+                    editingHrUser = freshUser
+                },
+                onEditDailyWage = {
+                    editingDailyWageUser = freshUser
+                },
+                onEditBenefits = {
+                    editingBenefitsUser = freshUser
+                },
+                onStartLiquidation = {
+                    selectedHrUserIdForDetail = null
+                    showAdminsDeclaredScreen = false
+                    switchSubTab(3)
+                    liquidationSubView = 0
+                    processingLiquidationUserId = freshUser.id
+                },
+                onExecutiveDelete = { twoFa ->
+                    viewModel.deleteUserByOwner(freshUser, twoFa)
+                    selectedHrUserIdForDetail = null
+                },
+                onDismiss = { selectedHrUserIdForDetail = null }
+            )
+        } else {
+            selectedHrUserIdForDetail = null
+        }
+    }
+
+    // --- Dialog: Full Edit User (Start Date strictly restricted to Management & Owner) ---
+    editingHrUser?.let { target ->
+        HrEditUserDialog(
+            target = target,
+            actor = actor,
+            timeZone = hrTimeZone,
+            onDismiss = { editingHrUser = null },
+            onSave = { fullName, idNum, wa, role, comp, period, commPct, monthly, biweekly, daily, s1, s2, s3, goalBonus, goalTarget, cashLimit, isActive, newStartMillis ->
+                viewModel.updateUserByHrOrExecutive(
+                    target = target,
+                    fullName = fullName,
+                    idNumber = idNum,
+                    whatsappContact = wa,
+                    role = role,
+                    compensationType = comp,
+                    fixedSalaryPeriod = period,
+                    commissionPct = commPct,
+                    monthlyFixedSalary = monthly,
+                    biweeklyFixedSalary = biweekly,
+                    dailyWage = daily,
+                    shift1Wage = s1,
+                    shift2Wage = s2,
+                    shift3Wage = s3,
+                    goalBonusAmount = goalBonus,
+                    salesGoalTarget = goalTarget,
+                    cashHoldingLimit = cashLimit,
+                    isActive = isActive,
+                    newStartDateMillis = newStartMillis,
+                    onSaved = { editingHrUser = null }
+                )
+            }
+        )
+    }
+
+    // --- Dialog: Quick Edit Daily Wage (Base 3 Main Daily Draws: Mañana / Tarde / Noche) ---
+    editingDailyWageUser?.let { target ->
+        HrEditDailyWageDialog(
+            target = target,
+            onDismiss = { editingDailyWageUser = null },
+            onSave = { newDaily, s1, s2, s3 ->
+                viewModel.updateUserDailyWageByHr(
+                    target = target,
+                    newDailyWage = newDaily,
+                    customShift1Wage = s1,
+                    customShift2Wage = s2,
+                    customShift3Wage = s3,
+                    onSaved = { editingDailyWageUser = null }
+                )
+            }
+        )
+    }
+
+    // --- Dialog: Aguinaldo & Vacaciones Accrued To Date + Settlement & History ---
+    editingBenefitsUser?.let { target ->
+        val freshTarget = uiState.scopedUsers.firstOrNull { it.id == target.id } ?: target
+        HrAguinaldoVacacionesDialog(
+            user = freshTarget,
+            uiState = uiState,
+            actor = actor,
+            timeZone = hrTimeZone,
+            serverNowMillis = hrNowMillis,
+            onSettleBenefits = { benefitType, cutoffDateKey, avgMonthly, avgDaily, agAmount, vacAmount, notes ->
+                viewModel.settleAguinaldoOrVacaciones(
+                    targetUser = freshTarget,
+                    benefitType = benefitType,
+                    cutoffDateKey = cutoffDateKey,
+                    averageMonthlyPay = avgMonthly,
+                    averageDailyPay = avgDaily,
+                    aguinaldoAmount = agAmount,
+                    vacacionesAmount = vacAmount,
+                    notes = notes
+                )
+            },
+            onPrintSettlement = { record ->
+                viewModel.printGeneralReport(
+                    printContext = context,
+                    title = "LIQUIDACION ${record.benefitTypeEnum.labelEs.uppercase()}",
+                    subtitle = "${record.userFullName} • ${record.folioNumber}",
+                    lines = HrManagementEngine.buildBenefitSettlementReceiptLines(record, hrTimeZone),
+                    footer = "RRHH • Emitido por ${actor.fullName}"
+                )
+            },
+            onDismiss = { editingBenefitsUser = null }
+        )
+    }
+
+    // --- Dialog: Add / Edit Annual Holiday ---
+    if (showHolidayFormDialog) {
+        HrHolidayFormDialog(
+            defaultYear = holidaySelectedYear,
+            editingHoliday = editingHoliday,
+            onDismiss = {
+                showHolidayFormDialog = false
+                editingHoliday = null
+            },
+            onSave = { dateKey, name, multiplier, appliesToFixed, notes ->
+                viewModel.saveHrHoliday(
+                    existingId = editingHoliday?.id,
+                    dateKey = dateKey,
+                    name = name,
+                    payMultiplier = multiplier,
+                    appliesToFixedSalary = appliesToFixed,
+                    notes = notes,
+                    onSaved = {
+                        showHolidayFormDialog = false
+                        editingHoliday = null
+                    }
+                )
+            }
+        )
+    }
+
+    // --- Separate Window: Manage Contract Liquidation Process for Selected User ---
+    processingLiquidationUserId?.let { targetUid ->
+        val freshTarget = uiState.scopedUsers.firstOrNull { it.id == targetUid && !it.isLiquidated }
+        if (freshTarget != null) {
+            HrProcessLiquidationDialog(
+                user = freshTarget,
+                uiState = uiState,
+                actor = actor,
+                timeZone = hrTimeZone,
+                serverNowMillis = hrNowMillis,
+                onConfirmLiquidation = { preview, notes ->
+                    viewModel.executeContractLiquidation(
+                        preview = preview,
+                        notes = notes,
+                        onLiquidated = { record ->
+                            processingLiquidationUserId = null
+                            viewingLiquidationInvoice = record
+                        }
+                    )
+                },
+                onDismiss = { processingLiquidationUserId = null }
+            )
+        } else {
+            processingLiquidationUserId = null
+        }
+    }
+
+    // --- Dialog: Printable & Shareable Liquidation Report & Signed Receipt ("Recibido") ---
+    viewingLiquidationInvoice?.let { record ->
+        HrLiquidationInvoiceDialog(
+            record = record,
+            timeZone = hrTimeZone,
+            onPrintInvoice = { rec ->
+                val lines = HrManagementEngine.buildLiquidationInvoiceLines(rec, hrTimeZone)
+                viewModel.printGeneralReport(
+                    printContext = context,
+                    title = "REPORTE DE LIQUIDACION Y RECIBIDO",
+                    subtitle = "Folio ${rec.folioNumber} • ${rec.userFullName} • Cédula: ${rec.userIdNumber.ifBlank { "N/D" }}",
+                    lines = lines,
+                    footer = "Documento oficial de liquidación y recibido conforme RRHH"
+                )
+            },
+            onSharePdfReport = { rec ->
+                val lines = HrManagementEngine.buildLiquidationInvoiceLines(rec, hrTimeZone)
+                viewModel.shareGeneralReportAsPdf(
+                    context = context,
+                    title = "REPORTE DE LIQUIDACION Y RECIBIDO",
+                    subtitle = "Folio ${rec.folioNumber} • ${rec.userFullName} • Cédula: ${rec.userIdNumber.ifBlank { "N/D" }}",
+                    lines = lines,
+                    footer = "Documento oficial de liquidación y recibido conforme RRHH",
+                    filePrefix = "recibido_${rec.folioNumber}"
+                )
+            },
+            onDismiss = { viewingLiquidationInvoice = null }
+        )
+    }
+
+    // --- Dialog: Executive-Only Edit Generated Payroll Run ---
+    editingPayrollRun?.let { runToEdit ->
+        if (isExecutive) {
+            HrEditPayrollRunDialog(
+                run = runToEdit,
+                allSavedRuns = uiState.scopedHrPayrollRuns,
+                timeZone = hrTimeZone,
+                onConfirm = { startKey, endKey, net, ag, vac, ind, notes ->
+                    viewModel.updateHrPayrollRunByExecutive(
+                        existingRun = runToEdit,
+                        newStartDateKey = startKey,
+                        newEndDateKey = endKey,
+                        newTotalNetPayable = net,
+                        newTotalAguinaldoReserve = ag,
+                        newTotalVacacionesReserve = vac,
+                        newTotalIndemnizacionReserve = ind,
+                        newNotes = notes,
+                        onUpdated = { editingPayrollRun = null }
+                    )
+                },
+                onDismiss = { editingPayrollRun = null }
+            )
+        }
+    }
+
+    // --- Dialog: Executive-Only Delete Generated Payroll Run ---
+    deletingPayrollRun?.let { runToDelete ->
+        if (isExecutive) {
+            HrDeletePayrollRunDialog(
+                run = runToDelete,
+                onConfirm = { reason ->
+                    viewModel.deleteHrPayrollRunByExecutive(
+                        run = runToDelete,
+                        reason = reason,
+                        onDeleted = { deletingPayrollRun = null }
+                    )
+                },
+                onDismiss = { deletingPayrollRun = null }
+            )
+        }
+    }
+
+    // --- Dialog: User Payroll Period History & Detail (based on queried payroll date range) ---
+    selectedPayrollDetailUserId?.let { targetUid ->
+        val targetUser = uiState.scopedUsers.firstOrNull { it.id == targetUid }
+        if (targetUser != null) {
+            HrPayrollUserDetailDialog(
+                user = targetUser,
+                startDateKey = batchPayrollStart,
+                endDateKey = batchPayrollEnd,
+                uiState = uiState,
+                timeZone = hrTimeZone,
+                serverNowMillis = hrNowMillis,
+                onPrintDetail = { detail ->
+                    viewModel.printGeneralReport(
+                        printContext = context,
+                        title = "DETALLE NOMINA • ${detail.user.fullName.uppercase()}",
+                        subtitle = "${detail.startDateKey} al ${detail.endDateKey}",
+                        lines = HrManagementEngine.buildPayrollUserDetailReportLines(detail, hrTimeZone),
+                        footer = "RRHH • Emitido por ${actor.fullName}"
+                    )
+                },
+                onDismiss = { selectedPayrollDetailUserId = null }
+            )
+        } else {
+            selectedPayrollDetailUserId = null
+        }
     }
 }

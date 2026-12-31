@@ -1,6 +1,7 @@
 package com.example.data.local
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 import java.util.UUID
 
@@ -33,6 +34,11 @@ enum class CompensationType(val labelEs: String) {
     FIXED("Salario Fijo + Meta")
 }
 
+enum class FixedSalaryPeriod(val labelEs: String) {
+    STANDARD("Salario Fijo"),
+    BIWEEKLY("Salario Fijo Quincenal")
+}
+
 enum class PaymentMethod(val labelEs: String) {
     CASH("Efectivo"),
     CARD("Tarjeta"),
@@ -51,6 +57,7 @@ enum class ShiftAccountingState(val labelEs: String) {
 
 enum class HandoverType(val labelEs: String) {
     ADMIN_TO_CASHIER("Entrega Admin → Caja"),
+    CASHIER_TO_MANAGEMENT("Entrega Caja → Gerencia"),
     CASHIER_TO_HR("Desembolso Caja → RRHH"),
     MGMT_TO_OWNER("Entrega Gerencia → Dueño (Capital Banca)"),
     OWNER_CAPITAL_ALLOCATION("Asignación Capital Banca"),
@@ -121,6 +128,7 @@ data class UserEntity(
     val username: String,
     val fullName: String,
     val idNumber: String = "", // Número de cédula / identificación obligatorio
+    val whatsappContact: String = "", // Contacto WhatsApp (solo números)
     val role: String, // UserRole.name
     val passwordHash: String,
     val passwordSalt: String,
@@ -133,9 +141,13 @@ data class UserEntity(
     val isExternalRental: Boolean = false,
     val externalCompanyName: String = "",
     val maxBoothQuota: Int = 5,
+    val maxRotatorsQuota: Int = 1,
     val operationalExpensePct: Double = 3.0,
     val compensationType: String = CompensationType.PERCENTAGE.name,
+    val fixedSalaryPeriod: String = FixedSalaryPeriod.STANDARD.name,
     val commissionPct: Double = 10.0,
+    val monthlyFixedSalary: Double = 0.0,
+    val biweeklyFixedSalary: Double = 0.0,
     val dailyWage: Double = 30.0,
     val shift1Wage: Double = 10.0,
     val shift2Wage: Double = 10.0,
@@ -149,10 +161,21 @@ data class UserEntity(
     val assignedBoothId: String = "",
     val assignedBoothName: String = "",
     val createdByUserId: String = "",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val startDateMillis: Long = createdAt,
+    val isLiquidated: Boolean = false,
+    val liquidatedAt: Long? = null
 ) {
     val roleEnum: UserRole get() = UserRole.entries.firstOrNull { it.name == role } ?: UserRole.SELLER
     val compEnum: CompensationType get() = CompensationType.entries.firstOrNull { it.name == compensationType } ?: CompensationType.PERCENTAGE
+    val fixedSalaryPeriodEnum: FixedSalaryPeriod
+        get() = FixedSalaryPeriod.entries.firstOrNull { it.name == fixedSalaryPeriod } ?: FixedSalaryPeriod.STANDARD
+    val isBiweeklyFixedSalary: Boolean
+        get() = compEnum == CompensationType.FIXED && fixedSalaryPeriodEnum == FixedSalaryPeriod.BIWEEKLY
+    val compensationDisplayLabel: String
+        get() = if (isBiweeklyFixedSalary) FixedSalaryPeriod.BIWEEKLY.labelEs else compEnum.labelEs
+    val effectiveStartDateMillis: Long
+        get() = if (startDateMillis > 0L) startDateMillis else createdAt
 }
 
 @Entity(tableName = "draws")
@@ -172,17 +195,55 @@ data class DrawEntity(
     val isAutoBlocked: Boolean = false,
     val winningNumber: String? = null,
     val isClosed: Boolean = false,
+    val cajaPaymentStatus: String = "", // "" (sin ventas), "PENDING_CAJA_PAYMENT" ("Pendiente de pagar a Caja"), "PAID_TO_CAJA"
     val createdAt: Long = System.currentTimeMillis()
-)
+) {
+    val isInternalCorporate: Boolean get() = tenantId == com.example.security.SecurityConstants.TENANT_INTERNAL
+    val cajaPaymentStatusEnum: CajaDrawPaymentStatus?
+        get() = when {
+            !isInternalCorporate -> null
+            cajaPaymentStatus == CajaDrawPaymentStatus.PAID_TO_CAJA.name -> CajaDrawPaymentStatus.PAID_TO_CAJA
+            cajaPaymentStatus == CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT.name -> CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT
+            else -> null
+        }
+    val isPendingCajaPayment: Boolean get() = cajaPaymentStatusEnum == CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT
+    val isPaidToCaja: Boolean get() = cajaPaymentStatusEnum == CajaDrawPaymentStatus.PAID_TO_CAJA
+}
 
-@Entity(tableName = "number_rules", primaryKeys = ["drawId", "number"])
+@Entity(
+    tableName = "number_rules",
+    primaryKeys = ["drawId", "number"],
+    indices = [
+        Index(name = "idx_number_rules_tenant_draw", value = ["tenantId", "drawId"])
+    ]
+)
 data class NumberRuleEntity(
     val drawId: String,
     val tenantId: String,
     val number: String, // "00".."99"
     val isRestricted: Boolean = false,
-    val customCap: Double? = null
-)
+    val customCap: Double? = null,
+    val restrictionSource: String = SOURCE_NONE // "" (normal), "SYSTEM" (automático 5 días), "OWNER" (dueño/gerencia)
+) {
+    val isSystemAutoRestricted: Boolean
+        get() = isRestricted && restrictionSource == SOURCE_SYSTEM
+
+    val isOwnerRestricted: Boolean
+        get() = isRestricted && restrictionSource != SOURCE_SYSTEM
+
+    val restrictionOriginLabelEs: String
+        get() = when {
+            !isRestricted -> "Normal"
+            restrictionSource == SOURCE_SYSTEM -> "Sistema"
+            else -> "Dueño"
+        }
+
+    companion object {
+        const val SOURCE_NONE = ""
+        const val SOURCE_SYSTEM = "SYSTEM"
+        const val SOURCE_OWNER = "OWNER"
+    }
+}
 
 @Entity(tableName = "booths")
 data class BoothEntity(
@@ -205,9 +266,13 @@ data class BoothEntity(
     val capMode: String = CapMode.DYNAMIC.name,
     val salesRegime: String = SalesRegime.CONDITIONAL.name,
     val physicalPrintEnabled: Boolean = true,
+    val qrPrintEnabled: Boolean = true,
+    val raffleNamePrintEnabled: Boolean = true,
     val isSuspended: Boolean = false,
     val isExternalRental: Boolean = false,
     val externalCompanyName: String = "",
+    val monthlyRentAmount: Double = 0.0,
+    val monthlyElectricityAmount: Double = 0.0,
     val createdAt: Long = System.currentTimeMillis()
 ) {
     val displayBoothCode: String
@@ -262,17 +327,31 @@ data class CustomerEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
     val tenantId: String,
     val sellerId: String,
-    val uniqueCode: String, // e.g., CLI-4821
+    val uniqueCode: String, // e.g., CL-4821 (auto-generated, globally unique)
     val nameEnc: String,
     val phoneEnc: String,
-    val referralCode: String, // e.g., REF-4821
+    val referralCode: String = "",
     val referredByCode: String = "",
     val loyaltyPoints: Int = 0,
     val totalSpent: Double = 0.0,
+    val createdByUserId: String = "",
+    val createdByUserName: String = "",
+    val createdByBoothId: String = "",
+    val createdByBoothCode: String = "",
+    val createdByBoothName: String = "",
     val createdAt: Long = System.currentTimeMillis()
 )
 
-@Entity(tableName = "ticket_sales")
+@Entity(
+    tableName = "ticket_sales",
+    indices = [
+        Index(name = "idx_ticket_sales_tenant_draw_created", value = ["tenantId", "drawId", "createdAt"]),
+        Index(name = "idx_ticket_sales_folio", value = ["ticketFolioUuid"]),
+        Index(name = "idx_ticket_sales_qr", value = ["qrCodeHash"]),
+        Index(name = "idx_ticket_sales_booth_shift", value = ["boothId", "shiftState"]),
+        Index(name = "idx_ticket_sales_seller_created", value = ["sellerId", "createdAt"])
+    ]
+)
 data class TicketSaleEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
     val ticketFolioUuid: String = UUID.randomUUID().toString(),
@@ -313,6 +392,11 @@ data class TicketSaleEntity(
     val originalPrintedAt: Long? = null,
     val lastPrintError: String = "",
     val printAttemptCount: Int = 0,
+    val isPrizeReclaimedByAdmin: Boolean = false,
+    val prizeReclaimedStatus: String = "",
+    val prizeReclaimedByAdminName: String = "",
+    val prizeReclaimedInvoiceFolio: String = "",
+    val prizeReclaimedAt: Long? = null,
     val createdAt: Long = System.currentTimeMillis()
 ) {
     val paymentEnum: PaymentMethod get() = PaymentMethod.entries.firstOrNull { it.name == paymentMethod } ?: PaymentMethod.CASH
@@ -325,6 +409,14 @@ data class TicketSaleEntity(
     /** Regla General: solo se puede cambiar el estado si el número ganador está en Pendiente de Pago. */
     val canChangeWinningPayoutStatus: Boolean
         get() = !isVoided && !isPrizePaid && prizePayoutStatusEnum.canChangeWinningNumberStatus()
+
+    /** True while this line is validated & reserved in real time inside an open digital POS invoice prior to "Cobrar y Emitir". */
+    val isPosDraft: Boolean
+        get() = qrCodeHash.startsWith(POS_DRAFT_QR_PREFIX)
+
+    companion object {
+        const val POS_DRAFT_QR_PREFIX = "DRAFT-POS-"
+    }
 }
 
 @Entity(tableName = "cash_handovers")
@@ -477,9 +569,52 @@ data class InternalLoanEntity(
     val installmentInterest: Double,
     val status: String = ApprovalStatus.LOCKED_PENDING.name,
     val approvedByUserId: String? = null,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val folioNumber: String = "",
+    val paymentFrequency: String = LoanPaymentFrequency.BIWEEKLY.name,
+    val repaymentMode: String = LoanRepaymentMode.AMORTIZED.name,
+    val durationPeriods: Int = 0,
+    val totalCapitalPaid: Double = 0.0,
+    val totalInterestPaid: Double = 0.0,
+    val lastPaymentAt: Long? = null,
+    val notes: String = ""
 ) {
     val statusEnum: ApprovalStatus get() = ApprovalStatus.entries.firstOrNull { it.name == status } ?: ApprovalStatus.LOCKED_PENDING
+
+    val frequencyEnum: LoanPaymentFrequency
+        get() = LoanPaymentFrequency.entries.firstOrNull { it.name == paymentFrequency }
+            ?: LoanPaymentFrequency.BIWEEKLY
+
+    val repaymentModeEnum: LoanRepaymentMode
+        get() = LoanRepaymentMode.entries.firstOrNull { it.name == repaymentMode }
+            ?: LoanRepaymentMode.AMORTIZED
+
+    val effectiveDurationPeriods: Int
+        get() = if (durationPeriods > 0) durationPeriods else totalInstallments.coerceAtLeast(1)
+
+    val displayFolio: String
+        get() = folioNumber.ifBlank { "PREST-${id.take(6).uppercase()}" }
+
+    val hasAnyMovement: Boolean
+        get() = totalCapitalPaid > 0.005 || totalInterestPaid > 0.005 || lastPaymentAt != null
+
+    val isSettled: Boolean
+        get() = statusEnum == ApprovalStatus.APPROVED && remainingBalance <= 0.01
+
+    val isActiveOutstanding: Boolean
+        get() = statusEnum == ApprovalStatus.APPROVED && remainingBalance > 0.01
+
+    val isWithoutMovements: Boolean
+        get() = isActiveOutstanding && !hasAnyMovement
+
+    val periodicDeductionAmount: Double
+        get() = if (!isActiveOutstanding) {
+            0.0
+        } else if (repaymentModeEnum == LoanRepaymentMode.INTEREST_ONLY) {
+            installmentInterest.coerceAtLeast(0.0)
+        } else {
+            (installmentCapital + installmentInterest).coerceAtMost(remainingBalance)
+        }
 }
 
 @Entity(tableName = "fraud_alerts")
@@ -524,9 +659,26 @@ data class AuditLogEntity(
 )
 
 /**
+ * Corporate Internal Caja payment status for finished draws that recorded sales:
+ * - [PENDING_CAJA_PAYMENT]: "Pendiente de pagar a Caja" — assigned automatically once an internal
+ *   corporate draw with sales finishes its cutoff time. Remains unchanged even after the
+ *   Administrator collects the money from the Seller; only changes when the Administrator
+ *   delivers the money to the Caja department.
+ * - [PAID_TO_CAJA]: "Pagado a Caja" — set ONLY once the Administrator delivers the money for this
+ *   draw to the Caja department.
+ * - [NOT_APPLICABLE]: External rental draws (separate external accounting).
+ */
+enum class CajaDrawPaymentStatus(val labelEs: String, val shortLabelEs: String) {
+    PENDING_CAJA_PAYMENT("Pendiente de pagar a Caja", "Pend. Pagar a Caja"),
+    PAID_TO_CAJA("Pagado a Caja", "Pagado a Caja"),
+    NOT_APPLICABLE("No aplica (Externo)", "Externo")
+}
+
+/**
  * Persistent snapshot of a finished draw shift for a Seller or Rotator who recorded valid sales (> 0).
  * Captures draw ID, raffle name, booth name, administrator, seller/rotator, total sold,
- * winning number, equivalent prize, and collection status (COLLECTED / PENDING).
+ * winning number, equivalent prize, Admin collection status (COLLECTED / PENDING),
+ * and internal corporate Caja payment status (PENDING_CAJA_PAYMENT / PAID_TO_CAJA).
  */
 @Entity(tableName = "finished_draw_records")
 data class FinishedDrawRecordEntity(
@@ -552,18 +704,30 @@ data class FinishedDrawRecordEntity(
     val winningNumber: String? = null,
     val equivalentPrize: Double = 0.0,
     val winningPlayCount: Int = 0,
-    val collectionStatus: String = "PENDING", // "COLLECTED" or "PENDING"
+    val collectionStatus: String = "PENDING", // "COLLECTED" or "PENDING" (Seller -> Admin)
+    val cajaPaymentStatus: String = CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT.name, // Admin -> Caja (Internal Corporate)
+    val paidToCajaAt: Long? = null,
     val finalizedAt: Long = System.currentTimeMillis()
 ) {
     val isCollected: Boolean get() = collectionStatus == "COLLECTED"
     val sellerRoleEnum: UserRole get() = UserRole.entries.firstOrNull { it.name == sellerRole } ?: UserRole.SELLER
+    val isInternalCorporate: Boolean get() = tenantId == com.example.security.SecurityConstants.TENANT_INTERNAL
+    val cajaPaymentStatusEnum: CajaDrawPaymentStatus
+        get() = if (!isInternalCorporate) {
+            CajaDrawPaymentStatus.NOT_APPLICABLE
+        } else {
+            CajaDrawPaymentStatus.entries.firstOrNull { it.name == cajaPaymentStatus }
+                ?: CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT
+        }
+    val isPaidToCaja: Boolean get() = isInternalCorporate && cajaPaymentStatusEnum == CajaDrawPaymentStatus.PAID_TO_CAJA
+    val isPendingCajaPayment: Boolean get() = isInternalCorporate && cajaPaymentStatusEnum == CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT
 }
 
 /**
  * Automatic daily registry of every draw declared/configured by Owner or Management.
  * Each calendar day, the system automatically creates one entry per draw with the current date
  * and a unique daily identifier (e.g., SRT-20261126-A1B2) so Owner & Management can inspect
- * the complete historical log of daily draws.
+ * the complete historical log of daily draws and their corporate Caja payment status.
  */
 @Entity(tableName = "daily_draw_registry")
 data class DailyDrawRegistryEntity(
@@ -582,9 +746,22 @@ data class DailyDrawRegistryEntity(
     val declaredByUserId: String? = null,
     val declaredByName: String? = null,
     val status: String = "ACTIVO", // "ACTIVO", "CERRADO", "DECLARADO"
+    val cajaPaymentStatus: String = "", // "" (active/no sales), "PENDING_CAJA_PAYMENT", "PAID_TO_CAJA"
+    val paidToCajaAt: Long? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
-)
+) {
+    val isInternalCorporate: Boolean get() = tenantId == com.example.security.SecurityConstants.TENANT_INTERNAL
+    val cajaPaymentStatusEnum: CajaDrawPaymentStatus?
+        get() = when {
+            !isInternalCorporate -> null
+            cajaPaymentStatus == CajaDrawPaymentStatus.PAID_TO_CAJA.name -> CajaDrawPaymentStatus.PAID_TO_CAJA
+            cajaPaymentStatus == CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT.name -> CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT
+            else -> null
+        }
+    val isPendingCajaPayment: Boolean get() = cajaPaymentStatusEnum == CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT
+    val isPaidToCaja: Boolean get() = cajaPaymentStatusEnum == CajaDrawPaymentStatus.PAID_TO_CAJA
+}
 
 /**
  * Notification sent to internal Administrators whenever the Owner modifies the winning number
@@ -750,6 +927,11 @@ data class WinningNumberSaleEntity(
     val paidByName: String = "",
     val paidByRole: String = "",
     val paidNote: String = "",
+    val isPrizeReclaimedByAdmin: Boolean = false,
+    val prizeReclaimedStatus: String = "",
+    val prizeReclaimedByAdminName: String = "",
+    val prizeReclaimedInvoiceFolio: String = "",
+    val prizeReclaimedAt: Long? = null,
     val saleCreatedAt: Long,
     val updatedAt: Long = System.currentTimeMillis()
 ) {
@@ -796,8 +978,248 @@ data class ExecutiveWinningDrawSummaryEntity(
     val updatedAt: Long = System.currentTimeMillis()
 )
 
+/**
+ * Manual temporary assignment created by an Administrator so a Rotator/Substitute user
+ * can sell in a specific booth for either a single draw or all booth draws, strictly within
+ * specific dates [startDateKey..endDateKey]. Once validity expires, the booth automatically
+ * reverts to its permanent titular seller ([previousSellerId]).
+ */
+@Entity(tableName = "rotator_booth_assignments")
+data class RotatorBoothAssignmentEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val tenantId: String,
+    val adminId: String,
+    val adminName: String,
+    val boothId: String,
+    val boothCode: String = "",
+    val boothName: String,
+    val previousSellerId: String,
+    val previousSellerName: String,
+    val rotatorId: String,
+    val rotatorName: String,
+    val allDraws: Boolean,
+    val targetDrawIdsCsv: String,
+    val targetDrawNames: String,
+    val startDateKey: String, // yyyy-MM-dd
+    val endDateKey: String,   // yyyy-MM-dd
+    val ratePerDraw: Double = 0.0,
+    val status: String = STATUS_ACTIVE, // "ACTIVE", "COMPLETED", "CANCELLED"
+    val notes: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val completedAt: Long? = null
+) {
+    val targetDrawIds: List<String>
+        get() = targetDrawIdsCsv.split(",").map { it.trim() }.filter { it.isNotBlank() }
 
+    val isActiveStatus: Boolean get() = status == STATUS_ACTIVE
+    val isCompletedStatus: Boolean get() = status == STATUS_COMPLETED
+    val isCancelledStatus: Boolean get() = status == STATUS_CANCELLED
 
+    companion object {
+        const val STATUS_ACTIVE = "ACTIVE"
+        const val STATUS_COMPLETED = "COMPLETED"
+        const val STATUS_CANCELLED = "CANCELLED"
+    }
+}
 
+/**
+ * Persistent HR/RRHH ledger row recording every draw shift NOT worked by a booth's titular
+ * Seller because a Rotator was manually assigned to cover that booth/draw/date.
+ * Used by RRHH to:
+ * 1) Calculate salary deductions for the Seller's non-worked shifts, and
+ * 2) Calculate earnings generated by the Rotator based on actual draws sold.
+ */
+@Entity(tableName = "seller_non_worked_shifts")
+data class SellerNonWorkedShiftEntity(
+    @PrimaryKey val id: String, // Deterministic: "${assignmentId}_${drawId}_${shiftDateKey}"
+    val tenantId: String,
+    val assignmentId: String,
+    val adminId: String,
+    val boothId: String,
+    val boothCode: String = "",
+    val boothName: String,
+    val sellerId: String,
+    val sellerName: String,
+    val rotatorId: String,
+    val rotatorName: String,
+    val drawId: String,
+    val drawName: String,
+    val cutoffTime: String,
+    val shiftDateKey: String, // yyyy-MM-dd
+    val shiftDateMillis: Long,
+    val sellerShiftWageDeduction: Double = 0.0,
+    val rotatorRatePerDraw: Double = 0.0,
+    val rotatorSalesTotal: Double = 0.0,
+    val rotatorTicketCount: Int = 0,
+    val rotatorSoldInDraw: Boolean = false,
+    val rotatorEarnedAmount: Double = 0.0,
+    val status: String = STATUS_SCHEDULED, // "PROGRAMADO", "CUBIERTO", "EXPIRADO_SIN_VENTA", "CANCELADO"
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+) {
+    val isCancelled: Boolean get() = status == STATUS_CANCELLED
 
+    companion object {
+        const val STATUS_SCHEDULED = "PROGRAMADO"
+        const val STATUS_COVERED = "CUBIERTO"
+        const val STATUS_EXPIRED_NO_SALES = "EXPIRADO_SIN_VENTA"
+        const val STATUS_CANCELLED = "CANCELADO"
+    }
+}
 
+/**
+ * Per-booth thermal paper roll inventory & minimum threshold configuration declared by the Administrator.
+ * Stores roll dimensions in CM (width x length per roll), assigned rolls count, minimum rolls alert
+ * threshold, total assigned paper in cm, and cumulative printed consumption in cm.
+ */
+@Entity(tableName = "booth_paper_roll_configs")
+data class BoothPaperRollConfigEntity(
+    @PrimaryKey val boothId: String,
+    val tenantId: String,
+    val adminId: String,
+    val boothCode: String = "",
+    val boothName: String,
+    val rollWidthCm: Double = 5.8,
+    val rollLengthCm: Double = 3000.0,
+    val assignedRollsCount: Int = 0,
+    val minRollsThreshold: Double = 1.0,
+    val totalAssignedCm: Double = 0.0,
+    val totalConsumedCm: Double = 0.0,
+    val unitCostPerRoll: Double = 0.0,
+    val paperTypeDetail: String = "",
+    val lastRestockedAt: Long = System.currentTimeMillis(),
+    val lastRestockedByUserId: String = "",
+    val lastRestockedByName: String = "",
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+/**
+ * Granular ledger row saved every time a physical ticket, reprint, report, or test receipt is printed
+ * in the Sales department, recording exact paper length consumed in cm and remaining stock afterward.
+ */
+@Entity(tableName = "paper_roll_consumption_logs")
+data class PaperRollConsumptionLogEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val tenantId: String,
+    val adminId: String,
+    val boothId: String,
+    val boothCode: String = "",
+    val boothName: String,
+    val sellerId: String,
+    val sellerName: String,
+    val documentType: String, // "BOLETO_ORIGINAL", "REIMPRESION", "REPORTE", "PRUEBA"
+    val referenceId: String = "",
+    val description: String = "",
+    val printedCm: Double,
+    val copiesCount: Int = 1,
+    val remainingCmAfter: Double = 0.0,
+    val remainingRollsAfter: Double = 0.0,
+    val triggeredEmergencyAlert: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis()
+) {
+    companion object {
+        const val DOC_ORIGINAL_TICKET = "BOLETO_ORIGINAL"
+        const val DOC_REPRINT = "REIMPRESION"
+        const val DOC_REPORT = "REPORTE"
+        const val DOC_TEST_PRINT = "PRUEBA"
+    }
+}
+
+/**
+ * Batch of thermal paper rolls assigned by the Cashier/Treasury department (Caja) to an Administrator,
+ * including exact dimensions, paper details, unit cost per roll (for internal corporate operating
+ * expense evaluation), and remaining stock available for the Administrator to distribute to booths.
+ */
+@Entity(tableName = "admin_paper_roll_assignments")
+data class AdminPaperRollAssignmentEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val tenantId: String,
+    val adminId: String,
+    val adminName: String,
+    val isExternalAdmin: Boolean = false,
+    val assignedByUserId: String,
+    val assignedByName: String,
+    val assignedByRole: String,
+    val rollWidthCm: Double = 5.8,
+    val rollLengthCm: Double = 3000.0,
+    val paperTypeDetail: String = "",
+    val quantityRolls: Int,
+    val distributedRolls: Int = 0,
+    val unitCostPerRoll: Double = 0.0,
+    val totalCost: Double = 0.0,
+    val notes: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+) {
+    val remainingRollsToDistribute: Int
+        get() = (quantityRolls - distributedRolls).coerceAtLeast(0)
+
+    val remainingStockCost: Double
+        get() = remainingRollsToDistribute * unitCostPerRoll
+
+    val distributedStockCost: Double
+        get() = distributedRolls * unitCostPerRoll
+}
+
+/**
+ * Audit & inventory log recording every distribution of thermal paper rolls from an Administrator's
+ * Caja-assigned stock into a specific Booth.
+ */
+@Entity(tableName = "admin_paper_roll_distributions")
+data class AdminPaperRollDistributionLogEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val tenantId: String,
+    val assignmentId: String = "",
+    val adminId: String,
+    val adminName: String,
+    val boothId: String,
+    val boothCode: String = "",
+    val boothName: String,
+    val quantityRolls: Int,
+    val rollWidthCm: Double = 5.8,
+    val rollLengthCm: Double = 3000.0,
+    val unitCostPerRoll: Double = 0.0,
+    val totalCost: Double = 0.0,
+    val paperTypeDetail: String = "",
+    val notes: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+enum class UtileriaItemType(val labelEs: String) {
+    ROLLOS("Rollos"),
+    RENTA("Renta"),
+    RECARGA("Recarga"),
+    MARCADORES("Marcadores"),
+    BOLSAS("Bolsas"),
+    PIZARRA("Pizarra"),
+    BAJILLA("Bujía"),
+    EXTENSION("Extensión"),
+    SILLA("Silla"),
+    MESA("Mesa"),
+    IMPRESORA("Impresora")
+}
+
+/**
+ * Persistent table recording operating utility expenses (Utilería) logged by a Commission-based
+ * Administrator per booth and date, used to evaluate spending by date range against total
+ * operating expense commission generated across all of their assigned booths.
+ */
+@Entity(tableName = "admin_utileria_expenses")
+data class AdminUtileriaExpenseEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val tenantId: String,
+    val adminId: String,
+    val adminName: String,
+    val boothId: String,
+    val boothCode: String = "",
+    val boothName: String,
+    val expenseDateKey: String,
+    val expenseDateMillis: Long,
+    val itemType: String,
+    val amount: Double,
+    val description: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+) {
+    val itemTypeEnum: UtileriaItemType
+        get() = UtileriaItemType.entries.firstOrNull { it.name == itemType } ?: UtileriaItemType.ROLLOS
+}

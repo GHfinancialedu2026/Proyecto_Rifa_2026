@@ -98,6 +98,44 @@ data class MultiDrawSaleReceiptResult(
     val timestamp: Long
 )
 
+/**
+ * Direct POS sale request for a single independent (draw + date) invoice with its own
+ * list of number/amount lines. Used when selling for other active draws and/or future dates
+ * and charging the combined total of all prepared invoices.
+ */
+data class MultiDrawDirectInvoiceRequest(
+    val draw: DrawEntity,
+    val targetDateKey: String,
+    val targetDateMillis: Long,
+    val items: List<CartLineItem>
+) {
+    val selectionKey: String
+        get() = "${draw.id}|$targetDateKey"
+
+    val invoiceTotal: Double
+        get() = round(items.sumOf { it.amount } * 100.0) / 100.0
+}
+
+/**
+ * Complete multi-invoice evaluation & combined total summary for direct multi-draw / future-date sales.
+ */
+data class DirectMultiInvoiceChargeSummary(
+    val dateDisplay: String,
+    val evaluatedInvoices: List<ActiveDrawReplicationCandidate>,
+    val totalInvoicesCount: Int,
+    val validInvoicesCount: Int,
+    val invalidInvoicesCount: Int,
+    val totalLinesCount: Int,
+    val grandTotalToCharge: Double,
+    val boothName: String,
+    val salesRegime: SalesRegime,
+    val capMode: CapMode,
+    val perNumberLimit: Double
+) {
+    val allValid: Boolean
+        get() = evaluatedInvoices.isNotEmpty() && invalidInvoicesCount == 0
+}
+
 object TicketReplicationEvaluator {
 
     private val pr1CodeRegex = Regex("""PR1-[A-Za-z0-9]+-[A-Za-z0-9]+""", RegexOption.IGNORE_CASE)
@@ -306,7 +344,7 @@ object TicketReplicationEvaluator {
                     if (buyerPrevRestricted + cartRestrictedAmt > draw.maxRestrictedPerBuyer + 0.0001) {
                         return fail(
                             "Límite por comprador (${customer.uniqueCode}) en restringidos excedido " +
-                                "(C$ ${"%.2f".format(buyerPrevRestricted + cartRestrictedAmt)} / C$ ${"%.2f".format(draw.maxRestrictedPerBuyer)})."
+                                "(${formatNetCordobas(buyerPrevRestricted + cartRestrictedAmt)} / ${formatNetCordobas(draw.maxRestrictedPerBuyer)})."
                         )
                     }
                 }
@@ -326,7 +364,7 @@ object TicketReplicationEvaluator {
                 if (ticketNumTotal > booth.salesLimit + 0.0001) {
                     return fail(
                         "Nº ${line.number} excede el límite por número del puesto '${booth.name}' " +
-                            "(C$ ${"%.2f".format(ticketNumTotal)} / máx. C$ ${"%.2f".format(booth.salesLimit)})."
+                            "(${formatNetCordobas(ticketNumTotal)} / máx. ${formatNetCordobas(booth.salesLimit)})."
                     )
                 }
                 ticketAmountByNumber[line.number] = ticketNumTotal
@@ -336,7 +374,7 @@ object TicketReplicationEvaluator {
                 if (customCap != null && customCap > 0.0 && projected > customCap + 0.0001) {
                     return fail(
                         "Tope manual excedido para Nº ${line.number} " +
-                            "(C$ ${"%.2f".format(projected)} / máx. C$ ${"%.2f".format(customCap)})."
+                            "(${formatNetCordobas(projected)} / máx. ${formatNetCordobas(customCap)})."
                     )
                 }
                 volumeByNumber[line.number] = projected
@@ -360,8 +398,8 @@ object TicketReplicationEvaluator {
                 val maxLocalSale = localCap / draw.payoutMultiplier.coerceAtLeast(1.0)
                 return fail(
                     "Tope de premio local del puesto excedido en Nº $badNum " +
-                        "(C$ ${"%.2f".format(projectedBoothEqPrize)} > C$ ${"%.2f".format(localCap)}; " +
-                        "máx. C$ ${"%.2f".format(maxLocalSale)}/Nº)."
+                        "(${formatNetCordobas(projectedBoothEqPrize)} > ${formatNetCordobas(localCap)}; " +
+                        "máx. ${formatNetCordobas(maxLocalSale)}/Nº)."
                 )
             }
         } else {
@@ -379,9 +417,15 @@ object TicketReplicationEvaluator {
             val maxGlobalSale = draw.maxTotalRiskCap / draw.payoutMultiplier.coerceAtLeast(1.0)
             return fail(
                 "Tope máximo de premio del sorteo excedido en Nº $badNum " +
-                    "(C$ ${"%.2f".format(projectedEqPrize)} > C$ ${"%.2f".format(draw.maxTotalRiskCap)}; " +
-                    "máx. C$ ${"%.2f".format(maxGlobalSale)}/Nº)."
+                    "(${formatNetCordobas(projectedEqPrize)} > ${formatNetCordobas(draw.maxTotalRiskCap)}; " +
+                    "máx. ${formatNetCordobas(maxGlobalSale)}/Nº)."
             )
+        }
+
+        // 4. General Sales Department Rule: > C$ 40 cannot be sold alone without at least another distinct number >= C$ 40
+        val highValueRuleValidation = RestrictedNumberValidator.validateHighValueCompanionRule(normalizedItems)
+        if (!highValueRuleValidation.isValid) {
+            return fail(highValueRuleValidation.message)
         }
 
         val okMsg = if (restrictedInCart.isNotEmpty() && regime == SalesRegime.CONDITIONAL) {
@@ -540,6 +584,82 @@ object TicketReplicationEvaluator {
             linesPerTicket = sourceTicket.items.size,
             selectedDraws = ordered,
             totalDrawsCount = count,
+            grandTotalToCharge = grandTotal,
+            boothName = booth.name,
+            salesRegime = booth.salesRegimeEnum,
+            capMode = booth.capModeEnum,
+            perNumberLimit = booth.salesLimit
+        )
+    }
+
+    /**
+     * Evaluates a batch of direct multi-draw / future-date invoice requests (each with its own
+     * draw, target date, and line items) and computes the combined grand total across all invoices.
+     */
+    fun evaluateDirectMultiInvoices(
+        requests: List<MultiDrawDirectInvoiceRequest>,
+        booth: BoothEntity,
+        allTenantNumberRules: List<NumberRuleEntity>,
+        allTenantTickets: List<TicketSaleEntity>,
+        dailyRegistryEntries: List<DailyDrawRegistryEntity>,
+        serverNowMillis: Long,
+        globalOperationsPaused: Boolean = false,
+        customer: CustomerEntity? = null,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): DirectMultiInvoiceChargeSummary {
+        val orderedRequests = requests
+            .filter { it.items.isNotEmpty() }
+            .sortedWith(
+                compareBy<MultiDrawDirectInvoiceRequest> { it.targetDateKey }
+                    .thenBy { it.draw.cutoffTime }
+                    .thenBy { it.draw.name }
+            )
+        val rulesByDraw = allTenantNumberRules.groupBy { it.drawId }
+        val registryByDrawAndDate = dailyRegistryEntries.associateBy { "${it.drawId}|${it.drawDateKey}" }
+
+        val evaluated = orderedRequests.map { req ->
+            val effectiveMillis = resolveEffectiveSaleTimestampForDate(req.targetDateMillis, serverNowMillis, timeZone)
+            val dateKey = DailyDrawRegistryBuilder.dayKeyOf(effectiveMillis, timeZone)
+            val dateScopedTickets = allTenantTickets.filter {
+                it.drawId == req.draw.id &&
+                    !it.isVoided &&
+                    DailyDrawRegistryBuilder.dayKeyOf(it.createdAt, timeZone) == dateKey
+            }
+            evaluateCandidateDraw(
+                draw = req.draw,
+                booth = booth,
+                items = req.items,
+                rulesForDraw = rulesByDraw[req.draw.id].orEmpty(),
+                existingActiveTicketsForDraw = dateScopedTickets,
+                todayRegistryEntry = registryByDrawAndDate["${req.draw.id}|$dateKey"],
+                serverNowMillis = serverNowMillis,
+                globalOperationsPaused = globalOperationsPaused,
+                customer = customer,
+                timeZone = timeZone,
+                targetDateMillis = effectiveMillis
+            )
+        }
+
+        val validCount = evaluated.count { it.isEligible }
+        val invalidCount = evaluated.size - validCount
+        val totalLines = evaluated.sumOf { it.normalizedItems.size }
+        val grandTotal = round(
+            evaluated.sumOf { cand -> cand.normalizedItems.sumOf { it.amount } } * 100.0
+        ) / 100.0
+        val distinctDates = evaluated.map { it.drawDateDisplay }.distinct()
+        val dateSummary = when {
+            distinctDates.isEmpty() -> DailyDrawRegistryBuilder.displayDateOf(serverNowMillis, timeZone)
+            distinctDates.size == 1 -> distinctDates.first()
+            else -> distinctDates.joinToString(" • ")
+        }
+
+        return DirectMultiInvoiceChargeSummary(
+            dateDisplay = dateSummary,
+            evaluatedInvoices = evaluated,
+            totalInvoicesCount = evaluated.size,
+            validInvoicesCount = validCount,
+            invalidInvoicesCount = invalidCount,
+            totalLinesCount = totalLines,
             grandTotalToCharge = grandTotal,
             boothName = booth.name,
             salesRegime = booth.salesRegimeEnum,

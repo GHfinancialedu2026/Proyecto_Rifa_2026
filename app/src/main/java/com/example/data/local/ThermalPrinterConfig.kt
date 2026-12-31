@@ -82,7 +82,7 @@ enum class ThermalRollSize(
         columnsPerLine = 32,
         pdfWidthPoints = 164,
         bitmapWidthPx = 540,
-        qrSizePx = 300,
+        qrSizePx = ImmutableQrPrintSpec.LOCKED_THERMAL_DOTS_SIZE,
         thermalHeadDotsWidth = 384
     ),
     MM_76(
@@ -91,7 +91,7 @@ enum class ThermalRollSize(
         columnsPerLine = 42,
         pdfWidthPoints = 215,
         bitmapWidthPx = 680,
-        qrSizePx = 360,
+        qrSizePx = ImmutableQrPrintSpec.LOCKED_THERMAL_DOTS_SIZE,
         thermalHeadDotsWidth = 512
     ),
     MM_80(
@@ -100,7 +100,7 @@ enum class ThermalRollSize(
         columnsPerLine = 48,
         pdfWidthPoints = 226,
         bitmapWidthPx = 760,
-        qrSizePx = 390,
+        qrSizePx = ImmutableQrPrintSpec.LOCKED_THERMAL_DOTS_SIZE,
         thermalHeadDotsWidth = 576
     ),
     MM_112(
@@ -109,7 +109,7 @@ enum class ThermalRollSize(
         columnsPerLine = 64,
         pdfWidthPoints = 317,
         bitmapWidthPx = 960,
-        qrSizePx = 450,
+        qrSizePx = ImmutableQrPrintSpec.LOCKED_THERMAL_DOTS_SIZE,
         thermalHeadDotsWidth = 832
     );
 
@@ -179,6 +179,48 @@ enum class BoothLogoPosition(
     }
 }
 
+enum class BoothLogoSize(
+    val labelEs: String,
+    val shortLabelEs: String,
+    val scaleFactor: Float,
+    val previewCenterDp: Int,
+    val previewSideDp: Int
+) {
+    SMALL("Pequeño (70%)", "Pequeño", 0.70f, 34, 30),
+    MEDIUM("Mediano (100%)", "Mediano", 1.00f, 48, 42),
+    LARGE("Grande (135%)", "Grande", 1.35f, 64, 54),
+    EXTRA_LARGE("Extra Grande (170%)", "Extra", 1.70f, 80, 64);
+
+    companion object {
+        fun fromKey(key: String?): BoothLogoSize {
+            return entries.firstOrNull { it.name.equals(key?.trim(), ignoreCase = true) } ?: MEDIUM
+        }
+    }
+}
+
+enum class BoothLogoColorMode(
+    val labelEs: String,
+    val shortLabelEs: String,
+    val descriptionEs: String
+) {
+    ORIGINAL(
+        labelEs = "Original",
+        shortLabelEs = "Original",
+        descriptionEs = "Mantiene los colores y tonos originales del logo."
+    ),
+    MONOCHROME(
+        labelEs = "Monocromático",
+        shortLabelEs = "Monocromático",
+        descriptionEs = "Convierte el logo a blanco y negro de alto contraste para impresión térmica."
+    );
+
+    companion object {
+        fun fromKey(key: String?): BoothLogoColorMode {
+            return entries.firstOrNull { it.name.equals(key?.trim(), ignoreCase = true) } ?: ORIGINAL
+        }
+    }
+}
+
 enum class ReceiptPrintFont(
     val key: String,
     val labelEs: String,
@@ -235,6 +277,8 @@ data class ThermalPrinterConfig(
     val printDensity: PrinterDensity = PrinterDensity.NORMAL,
     val printStyle: ThermalTicketPrintStyle = ThermalTicketPrintStyle.CLASSIC_POS,
     val logoPosition: BoothLogoPosition = BoothLogoPosition.TOP_CENTER,
+    val logoSize: BoothLogoSize = BoothLogoSize.MEDIUM,
+    val logoColorMode: BoothLogoColorMode = BoothLogoColorMode.ORIGINAL,
     val soldItemFontSizeSp: Int = 18,
     val printFooter: Boolean = true,
     val copiesCount: Int = 1,
@@ -291,13 +335,22 @@ data class DiscoveredPrinterDevice(
  * modified by any user print-style, typography, font-size, paper-roll-size, or print-density setting.
  */
 object ImmutableQrPrintSpec {
-    /** Fixed native thermal size in 203-DPI dots (+10% over 240 -> 264 dots ≈ 33mm including quiet zone; ~29-31mm QR matrix). */
-    const val LOCKED_THERMAL_DOTS_SIZE: Int = 264
+    /** Fixed native thermal size in 203-DPI dots (240 dots = 30.0mm = exact 3x3 cm square) — uniform across ALL tickets and rolls. */
+    const val LOCKED_THERMAL_DOTS_SIZE: Int = 240
 
-    /** Fixed ESC/POS native QR module thickness (+10% over 6 -> 7 dots per module) — non-modifiable by any user. */
+    /** Fixed physical QR print size in millimeters (30mm x 30mm = 3x3 cm) — cannot be modified by any user or role. */
+    const val LOCKED_PHYSICAL_SIZE_MM: Int = 30
+
+    /** Fixed PDF vector QR size in PostScript points (85 pt = 29.99mm = 3x3 cm) for Android System Print. */
+    const val LOCKED_PDF_QR_SIZE_PT: Float = 85f
+
+    /** QR printing on original physical tickets is permanently enabled and non-modifiable by any user. */
+    const val LOCKED_PRINT_QR_ENABLED: Boolean = true
+
+    /** Fixed ESC/POS fallback module size (~3x3 cm on 203-DPI heads; legacy fallback only; primary ESC/POS uses uniform 240-dot raster QR). */
     const val LOCKED_ESC_POS_MODULE_SIZE: Int = 7
 
-    /** Fixed QR quiet zone border in modules for reliable optical scanner detection. */
+    /** Fixed QR quiet zone border in modules for reliable optical scanner detection while minimizing external vertical paper margins. */
     const val LOCKED_QUIET_ZONE_MODULES: Int = 2
 
     /** Fixed binary luminance midpoint so PrinterDensity (LIGHT/NORMAL/DARK) never bloats or thins QR modules. */
@@ -310,12 +363,12 @@ object ImmutableQrPrintSpec {
     const val LOCKED_QR_FONT_KEY: String = "MONO"
 
     /**
-     * Exact canvas pixel size on a receipt bitmap that maps to [LOCKED_THERMAL_DOTS_SIZE] on a
-     * 203-DPI thermal head, keeping the physical QR size identical across 58/76/80/112mm rolls.
+     * Exact canvas pixel size on a receipt bitmap that maps 1:1 to [LOCKED_THERMAL_DOTS_SIZE] (3x3 cm) on a
+     * 203-DPI thermal head, keeping the physical QR size 100% identical across 58/76/80/112mm rolls.
      */
     fun lockedBitmapQrSizePx(rollSize: ThermalRollSize): Int {
         val ratioOfRoll = LOCKED_THERMAL_DOTS_SIZE.toFloat() / rollSize.thermalHeadDotsWidth.toFloat()
-        return (rollSize.bitmapWidthPx * ratioOfRoll).toInt().coerceIn(220, rollSize.bitmapWidthPx - 48)
+        return (rollSize.bitmapWidthPx * ratioOfRoll).toInt().coerceIn(160, rollSize.bitmapWidthPx - 48)
     }
 
     /**

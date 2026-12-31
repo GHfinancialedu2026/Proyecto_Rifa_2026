@@ -9,16 +9,69 @@ import kotlin.math.abs
 import kotlin.math.round
 
 /**
- * Pure calculator implementing the general Dynamic Local Draw Cap rule:
+ * Pure calculator implementing the General Dynamic Maximum Prize Cap rule (`CapMode.DYNAMIC`):
  * - For each local draw enabled on a booth (`CapMode.DYNAMIC`), finds the finished draws
  *   belonging to that booth with the same draw name (case-insensitive), grouped per draw date.
- * - Takes the last 3 finished draws (most recent first), computes their total sum and resulting average.
- * - If the resulting average is < 5,000.0, adjusts the dynamic cap to 5,000.0.
+ * - Takes the last 3 finished sales of each draw (most recent first) and computes their average.
+ * - Automatically assigns the maximum prize cap according to the 9-tier sales average schedule:
+ *   - avg < 1,000          -> C$ 5,000
+ *   - 1,000 <= avg < 1,500 -> C$ 6,500
+ *   - 1,500 <= avg < 2,000 -> C$ 8,500
+ *   - 2,000 <= avg < 2,500 -> C$ 9,000
+ *   - 2,500 <= avg < 3,000 -> C$ 10,500
+ *   - 3,000 <= avg < 4,000 -> C$ 12,000
+ *   - 4,000 <= avg < 5,000 -> C$ 15,000
+ *   - 5,000 <= avg < 7,000 -> C$ 18,000
+ *   - avg >= 7,000         -> C$ 50,000
+ * - Executed automatically each day when the system generates the daily draws.
  */
 object DynamicBoothCapCalculator {
 
-    const val MIN_DYNAMIC_CAP = 5000.0
+    const val MIN_DYNAMIC_CAP = 5_000.0
+    const val MAX_DYNAMIC_CAP = 50_000.0
     const val LOOKBACK_DRAWS_COUNT = 3
+
+    val VALID_TIER_CAPS: Set<Double> = setOf(
+        5_000.0,
+        6_500.0,
+        8_500.0,
+        9_000.0,
+        10_500.0,
+        12_000.0,
+        15_000.0,
+        18_000.0,
+        50_000.0
+    )
+
+    /**
+     * Maps the average of the last 3 sales of a draw to the corresponding automatic maximum prize cap.
+     */
+    fun resolveTieredDynamicPrizeCap(averageSales: Double): Double = when {
+        averageSales < 1_000.0 -> 5_000.0
+        averageSales < 1_500.0 -> 6_500.0
+        averageSales < 2_000.0 -> 8_500.0
+        averageSales < 2_500.0 -> 9_000.0
+        averageSales < 3_000.0 -> 10_500.0
+        averageSales < 4_000.0 -> 12_000.0
+        averageSales < 5_000.0 -> 15_000.0
+        averageSales < 7_000.0 -> 18_000.0
+        else -> 50_000.0
+    }
+
+    /**
+     * Compact human-readable Spanish description of the applied sales average bracket.
+     */
+    fun tierBracketLabel(averageSales: Double): String = when {
+        averageSales < 1_000.0 -> "< C$ 1,000"
+        averageSales < 1_500.0 -> "C$ 1,000 – 1,500"
+        averageSales < 2_000.0 -> "C$ 1,500 – 2,000"
+        averageSales < 2_500.0 -> "C$ 2,000 – 2,500"
+        averageSales < 3_000.0 -> "C$ 2,500 – 3,000"
+        averageSales < 4_000.0 -> "C$ 3,000 – 4,000"
+        averageSales < 5_000.0 -> "C$ 4,000 – 5,000"
+        averageSales < 7_000.0 -> "C$ 5,000 – 7,000"
+        else -> "≥ C$ 7,000"
+    }
 
     data class DynamicDrawCapEvaluation(
         val drawId: String,
@@ -59,7 +112,7 @@ object DynamicBoothCapCalculator {
         val avg = if (sampleCount > 0) sum / sampleCount.toDouble() else 0.0
         val roundedSum = round(sum * 100.0) / 100.0
         val roundedAvg = round(avg * 100.0) / 100.0
-        val adjusted = if (roundedAvg < MIN_DYNAMIC_CAP) MIN_DYNAMIC_CAP else roundedAvg
+        val adjusted = resolveTieredDynamicPrizeCap(roundedAvg)
 
         return DynamicDrawCapEvaluation(
             drawId = draw.id,

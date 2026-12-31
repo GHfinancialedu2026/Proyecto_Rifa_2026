@@ -61,9 +61,10 @@ fun LazyListScope.adminOversightItems(
             action = {
                 Button(
                     onClick = onCreateAdminClick,
+                    colors = createActionButtonColors(),
                     modifier = Modifier.testTag("admin_oversight_create_btn")
                 ) {
-                    Icon(Icons.Default.AdminPanelSettings, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Admin")
                 }
@@ -140,15 +141,19 @@ fun LazyListScope.adminOversightItems(
         items(filteredAdmins, key = { it.id }) { admin ->
             val supervisedBooths = uiState.booths.filter { it.adminId == admin.id }
             val supervisedBoothIds = supervisedBooths.map { it.id }.toSet()
-            val assignedSellers = uiState.users.filter {
-                it.roleEnum.isStandardSeller && (it.administratorId == admin.id || it.createdByUserId == admin.id)
+            val assignedRegularSellers = uiState.users.filter {
+                it.roleEnum == UserRole.SELLER && (it.administratorId == admin.id || it.createdByUserId == admin.id)
             }
+            val assignedRotators = uiState.users.filter {
+                it.roleEnum == UserRole.ROTATOR && (it.administratorId == admin.id || it.createdByUserId == admin.id)
+            }
+            val assignedSellers = assignedRegularSellers + assignedRotators
             val adminTickets = validTickets.filter { it.boothId in supervisedBoothIds }
             val grossCollections = adminTickets.sumOf { it.amount }
             val accruedComp = if (admin.compEnum == CompensationType.PERCENTAGE) {
                 grossCollections * (admin.commissionPct / 100.0)
             } else {
-                admin.dailyWage
+                if (admin.monthlyFixedSalary > 0.0) admin.monthlyFixedSalary else (admin.dailyWage * 30.0)
             }
             val maxDeductibleOpExpense = grossCollections * (admin.operationalExpensePct / 100.0)
             val tenant = tenantMap[admin.tenantId]
@@ -180,6 +185,13 @@ fun LazyListScope.adminOversightItems(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (admin.isActive) RiskGreen else RiskRed
                             )
+                            if (admin.whatsappContact.isNotBlank()) {
+                                Text(
+                                    text = "WhatsApp: ${admin.whatsappContact}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                             Text(
                                 text = "Rifa Oficial: ${admin.assignedRaffleName.ifBlank { "Sin asignar" }}",
                                 style = MaterialTheme.typography.labelMedium,
@@ -194,6 +206,10 @@ fun LazyListScope.adminOversightItems(
                             ClassificationBadge(
                                 isExternal = admin.isExternalRental,
                                 companyName = admin.externalCompanyName
+                            )
+                            AdminCompensationChip(
+                                compType = admin.compEnum,
+                                modifier = Modifier.testTag("admin_oversight_comp_${admin.username}")
                             )
                             if (admin.isExternalRental) {
                                 Surface(
@@ -226,18 +242,29 @@ fun LazyListScope.adminOversightItems(
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(
-                                    text = "Cuota Puestos: ${supervisedBooths.size}/${admin.maxBoothQuota}",
+                                    text = "Puestos: ${supervisedBooths.size}/${admin.maxBoothQuota}",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = "Vendedores 1:1: ${assignedSellers.size}/${admin.maxBoothQuota}",
+                                    text = "Vendedores: ${assignedRegularSellers.size}/${admin.maxBoothQuota}",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold
                                 )
+                                Text(
+                                    text = "Rotadores: ${assignedRotators.size}/${admin.maxRotatorsQuota}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ImperialTeal
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
                                 Text(
                                     text = "Gastos Op: ${admin.operationalExpensePct}%",
-                                    style = MaterialTheme.typography.labelMedium,
+                                    style = MaterialTheme.typography.labelSmall,
                                     color = BurnishedGold,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -257,7 +284,7 @@ fun LazyListScope.adminOversightItems(
                                 }
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     Text(
-                                        if (admin.compEnum == CompensationType.PERCENTAGE) "Comisión (${admin.commissionPct}%)" else "Salario Fijo",
+                                        if (admin.compEnum == CompensationType.PERCENTAGE) "Comisión (${admin.commissionPct}%)" else "Salario Mensual Fijo",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -331,9 +358,10 @@ fun LazyListScope.adminOversightItems(
                         }
                         OutlinedButton(
                             onClick = { onToggleAdminAccess(admin, !admin.isActive) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             modifier = Modifier.weight(1f).testTag("admin_oversight_access_${admin.username}")
                         ) {
-                            Text(if (admin.isActive) "Revocar" else "Activar", maxLines = 1)
+                            Text(if (admin.isActive) "Suspender" else "Activar", maxLines = 1)
                         }
                     }
 

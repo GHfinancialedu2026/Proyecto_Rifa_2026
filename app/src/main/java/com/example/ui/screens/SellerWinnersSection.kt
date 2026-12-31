@@ -10,6 +10,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -22,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -29,6 +31,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.data.local.*
+import com.example.data.repository.DailyDrawRegistryBuilder
 import com.example.data.repository.RestrictedNumberValidator
 import com.example.data.repository.SellerTicketsSearchEngine
 import com.example.data.repository.SellerWinnersSearchEngine
@@ -36,6 +39,7 @@ import com.example.data.repository.SellerWinnersTabMode
 import com.example.data.repository.TicketNumberIdCodec
 import com.example.data.repository.WinningTicketGroup
 import com.example.ui.components.SectionHeader
+import com.example.ui.components.SystemTitledPanel
 import com.example.ui.components.formatMoney
 import com.example.ui.components.formatTimestampEs
 import com.example.ui.theme.*
@@ -144,6 +148,33 @@ private fun SellerWinnersContent(
     var qrWinnerLookupError by remember { mutableStateOf<String?>(null) }
     var directPhysicalCodeInput by remember { mutableStateOf("") }
     var directVerifyError by remember { mutableStateOf<String?>(null) }
+    var showAllBoothPendingDialog by remember { mutableStateOf(false) }
+    var showDeclareLocalWinnerDialog by remember { mutableStateOf(false) }
+
+    val allBoothPendingWinners = remember(
+        myBooth,
+        uiState.scopedDraws,
+        tenantTickets,
+        uiState.users,
+        tenantDailyRegistry,
+        tenantFinishedRecords,
+        serverNowMillis / 5_000L,
+        effectiveTimeZone.id
+    ) {
+        SellerWinnersSearchEngine.findAllPendingWinningTicketsForBooth(
+            booth = myBooth,
+            draws = uiState.scopedDraws,
+            allTenantTickets = tenantTickets,
+            allUsers = uiState.users,
+            dailyRegistry = tenantDailyRegistry,
+            finishedRecords = tenantFinishedRecords,
+            serverNowMillis = serverNowMillis,
+            timeZone = effectiveTimeZone
+        )
+    }
+    val allBoothPendingTotalPrize = remember(allBoothPendingWinners) {
+        allBoothPendingWinners.sumOf { it.prizeAmount }
+    }
 
     val searchResult = remember(
         myBooth,
@@ -250,18 +281,28 @@ private fun SellerWinnersContent(
             return
         }
 
+        // --- 0. OPCIÓN RÁPIDA: VER LISTADO EMERGENTE DE TODOS LOS BOLETOS PENDIENTES POR PAGAR DEL PUESTO ---
+        AllBoothPendingWinnersTriggerCard(
+            pendingCount = allBoothPendingWinners.size,
+            totalPendingPrize = allBoothPendingTotalPrize,
+            onClick = { showAllBoothPendingDialog = true }
+        )
+
+        // --- 0.5 OPCIÓN: REGISTRAR NÚMERO GANADOR DE SORTEOS LOCALES VENDIDOS DEL PUESTO ---
+        RegisterLocalBoothWinnerTriggerCard(
+            boothName = myBooth.name,
+            onClick = { showDeclareLocalWinnerDialog = true }
+        )
+
         // --- 1. PANEL DE BÚSQUEDA (Estilo Tickets + Escaneo QR Ganador) ---
-        ElevatedCard(
-            colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surface),
-            elevation = CardDefaults.elevatedCardElevation(defaultElevation = 2.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("winners_search_panel")
+        SystemTitledPanel(
+            title = "Búsqueda y Verificación de Boletos Ganadores",
+            icon = Icons.Default.EmojiEvents,
+            headerColor = MaterialTheme.colorScheme.primary,
+            bodyPadding = PaddingValues(14.dp),
+            bodySpacing = 10.dp,
+            modifier = Modifier.testTag("winners_search_panel")
         ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
                 // Date Picker Field + Quick Date Chips
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
@@ -600,7 +641,6 @@ private fun SellerWinnersContent(
                         }
                     }
                 }
-            }
         }
 
         // --- 2. PANEL SUPERIOR DE RESUMEN (Pendientes por Pagar vs Pagados y Totales de Premio) ---
@@ -1183,6 +1223,62 @@ private fun SellerWinnersContent(
             }
         )
     }
+
+    // --- Popup Dialog: All Pending-Payout Winning Tickets of the Booth (All Dates & Draws) ---
+    val activeDialogBooth = myBooth
+    if (showAllBoothPendingDialog && activeDialogBooth != null) {
+        AllBoothPendingWinningTicketsDialog(
+            booth = activeDialogBooth,
+            pendingTickets = allBoothPendingWinners,
+            totalPendingPrize = allBoothPendingTotalPrize,
+            onSelectTicket = { chosenTicket ->
+                showAllBoothPendingDialog = false
+                val ticketDayStart = SellerFinishedDrawsEngine.startOfDayMillis(chosenTicket.createdAt)
+                selectedDateMillis = ticketDayStart
+                appliedDateMillis = ticketDayStart
+                selectedDrawId = chosenTicket.drawId
+                appliedDrawId = chosenTicket.drawId
+                activeTabMode = SellerWinnersTabMode.PENDING
+                inspectedVerifiedViaQr = false
+                inspectedQrRawPayload = ""
+                inspectedPrevalidatedNumberId = ""
+                inspectedTicketFolio = chosenTicket.folioUuid
+            },
+            onDismiss = { showAllBoothPendingDialog = false }
+        )
+    }
+
+    // --- Popup Dialog: Register Winning Number for Local Sold Draws of this Booth ---
+    if (showDeclareLocalWinnerDialog && activeDialogBooth != null) {
+        DeclareLocalBoothWinnerDialog(
+            booth = activeDialogBooth,
+            scopedDraws = uiState.scopedDraws,
+            tenantTickets = tenantTickets,
+            dailyRegistry = tenantDailyRegistry,
+            finishedRecords = tenantFinishedRecords,
+            initialDateMillis = selectedDateMillis,
+            serverNowMillis = serverNowMillis,
+            timeZone = effectiveTimeZone,
+            onConfirm = { chosenDraw, chosenDateMillis, winningNum ->
+                viewModel.declareBoothLocalWinningNumberForDate(
+                    booth = activeDialogBooth,
+                    draw = chosenDraw,
+                    winningNumber = winningNum,
+                    targetDateMillis = chosenDateMillis,
+                    onSuccess = {
+                        showDeclareLocalWinnerDialog = false
+                        val dayStart = SellerFinishedDrawsEngine.startOfDayMillis(chosenDateMillis)
+                        selectedDateMillis = dayStart
+                        appliedDateMillis = dayStart
+                        selectedDrawId = chosenDraw.id
+                        appliedDrawId = chosenDraw.id
+                        activeTabMode = SellerWinnersTabMode.PENDING
+                    }
+                )
+            },
+            onDismiss = { showDeclareLocalWinnerDialog = false }
+        )
+    }
 }
 
 @Composable
@@ -1329,6 +1425,47 @@ private fun SellerWinnerListRowCard(
                             fontWeight = FontWeight.ExtraBold,
                             color = if (ticket.isPrizePaid) RiskGreen else RiskAmber,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+
+            if (ticket.isPrizeReclaimedByAdmin) {
+                val listCustodyEnum = ReclaimedPrizeCustodyStatus.entries.firstOrNull {
+                    it.name == ticket.prizeReclaimedStatus
+                }
+                val listStatusLabel = listCustodyEnum?.labelEs ?: "Retenido por el Administrador"
+                Surface(
+                    color = RiskRedContainer.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(1.dp, RiskRed),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("winner_reclaimed_badge_${ticket.shortTicketId}")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.WarningAmber,
+                            contentDescription = listStatusLabel,
+                            tint = RiskRed,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = buildString {
+                                append(listStatusLabel)
+                                if (ticket.prizeReclaimedByAdminName.isNotBlank()) {
+                                    append(" (${ticket.prizeReclaimedByAdminName})")
+                                }
+                                append(" • Vendedor no cuenta con este dinero")
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            fontWeight = FontWeight.ExtraBold,
+                            color = RiskRed,
+                            maxLines = 2
                         )
                     }
                 }
@@ -1542,6 +1679,63 @@ private fun SellerWinnerDetailPayoutDialog(
                         }
                     }
 
+                    // Reclaimed Cash Custody Alert Banner (when Admin required the unpaid prize cash from Seller)
+                    val reclaimedCustodyEnum = ReclaimedPrizeCustodyStatus.entries.firstOrNull {
+                        it.name == ticket.prizeReclaimedStatus
+                    }
+                    if (ticket.isPrizeReclaimedByAdmin) {
+                        Surface(
+                            color = RiskRedContainer.copy(alpha = 0.78f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.5.dp, RiskRed),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("winner_detail_reclaimed_banner")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.AccountBalanceWallet,
+                                        contentDescription = "Dinero requerido por Administrador",
+                                        tint = RiskRed,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = (reclaimedCustodyEnum?.labelEs ?: "Retenido por el Administrador").uppercase(),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = RiskRed
+                                    )
+                                }
+                                Text(
+                                    text = "El vendedor NO cuenta con este dinero en mano. Gestionado por ${ticket.prizeReclaimedByAdminName.ifBlank { "Administrador" }}${if (ticket.prizeReclaimedInvoiceFolio.isNotBlank()) " en factura ${ticket.prizeReclaimedInvoiceFolio}" else ""}.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = DeepInkText
+                                )
+                                if (reclaimedCustodyEnum != null) {
+                                    Text(
+                                        text = "Estado actual: ${reclaimedCustodyEnum.labelEs}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = RiskRed
+                                    )
+                                }
+                                Text(
+                                    text = "Si pagas este premio al cliente, podrás descontar exactamente ${formatMoney(ticket.prizeAmount)} en el apartado de Descuentos de tu próxima factura de cobro.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = DeepInkText.copy(alpha = 0.88f)
+                                )
+                            }
+                        }
+                    }
+
                     // Metadata Info Card (shows ONLY Ticket ID; sold number unique ID is strictly hidden)
                     OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                         Column(
@@ -1556,6 +1750,18 @@ private fun SellerWinnerDetailPayoutDialog(
                             WinnerDetailRow("Cliente", customerDisplayName)
                             WinnerDetailRow("Método de Pago", ticket.paymentMethod.labelEs)
                             WinnerDetailRow("Total Boleto", formatMoney(ticket.ticketTotalBet))
+                            WinnerDetailRow(
+                                "Efectivo del Premio",
+                                when {
+                                    ticket.isPrizeReclaimedByAdmin ->
+                                        "${reclaimedCustodyEnum?.labelEs ?: "Retenido por el Administrador"} (${ticket.prizeReclaimedByAdminName.ifBlank { "Admin" }}) • Vendedor sin dinero"
+                                    reclaimedCustodyEnum == ReclaimedPrizeCustodyStatus.SETTLED_VIA_SELLER_DISCOUNT ->
+                                        "Descontado en Factura (${ticket.prizeReclaimedInvoiceFolio})"
+                                    reclaimedCustodyEnum == ReclaimedPrizeCustodyStatus.RETURNED_TO_SELLER ->
+                                        "Revertido y devuelto al Vendedor"
+                                    else -> "En caja del Puesto / Vendedor"
+                                }
+                            )
                         }
                     }
 
@@ -1687,20 +1893,39 @@ private fun SellerWinnerDetailPayoutDialog(
                                 if (ticket.belongsToCurrentBooth) {
                                     Spacer(Modifier.height(4.dp))
                                     if (!isEditingPaidNote) {
-                                        OutlinedButton(
-                                            onClick = { isEditingPaidNote = true },
-                                            enabled = isInternetConnected,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .heightIn(min = 48.dp)
-                                                .testTag("winner_edit_paid_note_btn")
-                                        ) {
-                                            Icon(Icons.Default.EditNote, contentDescription = null, modifier = Modifier.size(18.dp))
-                                            Spacer(Modifier.width(6.dp))
-                                            Text(
-                                                text = if (ticket.prizePaidNote.isBlank()) "Agregar Registro de Pago" else "Editar Registro de Pago",
-                                                style = MaterialTheme.typography.labelLarge
-                                            )
+                                        if (ticket.prizePaidNote.isBlank()) {
+                                            Button(
+                                                onClick = { isEditingPaidNote = true },
+                                                enabled = isInternetConnected,
+                                                colors = com.example.ui.components.createActionButtonColors(),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("winner_edit_paid_note_btn")
+                                            ) {
+                                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text(
+                                                    text = "Agregar Registro de Pago",
+                                                    style = MaterialTheme.typography.labelLarge
+                                                )
+                                            }
+                                        } else {
+                                            OutlinedButton(
+                                                onClick = { isEditingPaidNote = true },
+                                                enabled = isInternetConnected,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("winner_edit_paid_note_btn")
+                                            ) {
+                                                Icon(Icons.Default.EditNote, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text(
+                                                    text = "Editar Registro de Pago",
+                                                    style = MaterialTheme.typography.labelLarge
+                                                )
+                                            }
                                         }
                                     } else {
                                         OutlinedTextField(
@@ -2151,5 +2376,585 @@ private fun WinnerDetailRow(label: String, value: String) {
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+    }
+}
+
+private data class BoothLocalSoldDrawOption(
+    val draw: DrawEntity,
+    val ticketCount: Int,
+    val totalSold: Double,
+    val existingWinner: String?
+)
+
+@Composable
+private fun RegisterLocalBoothWinnerTriggerCard(
+    boothName: String,
+    onClick: () -> Unit
+) {
+    ElevatedCard(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.elevatedCardColors(
+            containerColor = ActionCreateGreen
+        ),
+        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 2.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 64.dp)
+            .testTag("winners_open_declare_local_btn")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Surface(
+                color = Color.White.copy(alpha = 0.2f),
+                shape = CircleShape,
+                modifier = Modifier.size(40.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = "Agregar número ganador local",
+                        tint = Color.White,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Agregar Número Ganador Local",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+                Text(
+                    text = "Selecciona fecha y sorteo local finalizado vendido en $boothName para registrar el número ganador (00–99)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.88f)
+                )
+            }
+            Icon(
+                imageVector = Icons.Default.ChevronRight,
+                contentDescription = "Abrir registro de ganador local",
+                tint = Color.White
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DeclareLocalBoothWinnerDialog(
+    booth: BoothEntity,
+    scopedDraws: List<DrawEntity>,
+    tenantTickets: List<TicketSaleEntity>,
+    dailyRegistry: List<DailyDrawRegistryEntity>,
+    finishedRecords: List<FinishedDrawRecordEntity>,
+    initialDateMillis: Long,
+    serverNowMillis: Long,
+    timeZone: TimeZone,
+    onConfirm: (draw: DrawEntity, targetDateMillis: Long, winningNumber: String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val todayStart = remember(serverNowMillis / 60_000L) {
+        SellerFinishedDrawsEngine.startOfDayMillis(serverNowMillis)
+    }
+    val yesterdayStart = remember(todayStart) { todayStart - 86_400_000L }
+    val todayKey = remember(serverNowMillis / 60_000L, timeZone.id) {
+        DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis, timeZone)
+    }
+
+    var targetDateMillis by remember(initialDateMillis) {
+        mutableLongStateOf(initialDateMillis.coerceAtMost(todayStart))
+    }
+    var showDatePicker by remember { mutableStateOf(false) }
+    var drawMenuExpanded by remember { mutableStateOf(false) }
+    var winningNumberInput by remember { mutableStateOf("") }
+
+    val targetDateKey = remember(targetDateMillis, timeZone.id) {
+        DailyDrawRegistryBuilder.dayKeyOf(targetDateMillis, timeZone)
+    }
+    val targetDateDisplay = remember(targetDateMillis, timeZone.id) {
+        SellerTicketsSearchEngine.displayDateOf(targetDateMillis, timeZone)
+    }
+    val isFutureDate = targetDateKey > todayKey
+
+    val boothCodeNorm = remember(booth.boothCode) { booth.boothCode.trim() }
+
+    val boothTicketsForDate = remember(tenantTickets, booth.id, boothCodeNorm, targetDateKey, timeZone.id) {
+        tenantTickets.filter { t ->
+            if (t.isVoided || t.isPosDraft || t.amount <= 0.0) return@filter false
+            val matchesBooth = t.boothId == booth.id ||
+                (boothCodeNorm.isNotBlank() && t.boothCode.equals(boothCodeNorm, ignoreCase = true))
+            matchesBooth && DailyDrawRegistryBuilder.dayKeyOf(t.createdAt, timeZone) == targetDateKey
+        }
+    }
+
+    val soldLocalDrawsEvaluation = remember(
+        scopedDraws,
+        boothTicketsForDate,
+        finishedRecords,
+        dailyRegistry,
+        booth.id,
+        targetDateKey,
+        todayKey,
+        serverNowMillis / 30_000L,
+        timeZone.id
+    ) {
+        val ticketsByDraw = boothTicketsForDate.groupBy { it.drawId }
+        val finishedByDraw = finishedRecords
+            .filter { it.boothId == booth.id && it.shiftDayKey == targetDateKey && it.totalSold > 0.0 }
+            .groupBy { it.drawId }
+
+        val soldDrawIds = (ticketsByDraw.keys + finishedByDraw.keys).toSet()
+        val allSoldDraws = RestrictedNumberValidator.sortDrawsByCutoffAscending(
+            scopedDraws.filter { it.id in soldDrawIds }
+        )
+        val (finalizedDraws, stillOpenDraws) = allSoldDraws.partition { draw ->
+            DailyDrawRegistryBuilder.isLocalDrawFinalizedForWinnerDeclaration(
+                draw = draw,
+                targetDateKey = targetDateKey,
+                serverNowMillis = serverNowMillis,
+                timeZone = timeZone
+            )
+        }
+
+        val options = finalizedDraws.map { draw ->
+            val drawLines = ticketsByDraw[draw.id].orEmpty()
+            val drawSnapshots = finishedByDraw[draw.id].orEmpty()
+            val folioCount = if (drawLines.isNotEmpty()) {
+                drawLines.map { it.ticketFolioUuid }.distinct().size
+            } else {
+                drawSnapshots.sumOf { it.playCount }
+            }
+            val totalSold = if (drawLines.isNotEmpty()) {
+                drawLines.sumOf { it.amount }
+            } else {
+                drawSnapshots.sumOf { it.totalSold }
+            }
+            val existingWinner = SellerWinnersSearchEngine.resolveWinningNumberForDrawOnDate(
+                draw = draw,
+                targetDateKey = targetDateKey,
+                dailyRegistry = dailyRegistry,
+                finishedRecords = drawSnapshots,
+                todayKey = todayKey
+            ) ?: drawLines.firstNotNullOfOrNull { line ->
+                line.declaredWinningNumber?.trim()?.takeIf(String::isNotBlank)?.padStart(2, '0')
+            }
+            BoothLocalSoldDrawOption(
+                draw = draw,
+                ticketCount = folioCount,
+                totalSold = totalSold,
+                existingWinner = existingWinner
+            )
+        }
+        options to stillOpenDraws.size
+    }
+    val soldLocalDrawsOnDate = soldLocalDrawsEvaluation.first
+    val openSoldDrawsCountOnDate = soldLocalDrawsEvaluation.second
+
+    var selectedDrawId by remember(targetDateKey, soldLocalDrawsOnDate) {
+        mutableStateOf(
+            soldLocalDrawsOnDate.firstOrNull { it.existingWinner.isNullOrBlank() }?.draw?.id
+                ?: soldLocalDrawsOnDate.firstOrNull()?.draw?.id
+                ?: ""
+        )
+    }
+    val selectedOption = soldLocalDrawsOnDate.firstOrNull { it.draw.id == selectedDrawId }
+        ?: soldLocalDrawsOnDate.firstOrNull()
+
+    val normalizedPreviewNum = remember(winningNumberInput) {
+        val digits = winningNumberInput.filter { it.isDigit() }
+        if (digits.isBlank()) null else digits.padStart(2, '0').takeLast(2)
+    }
+
+    val previewMatchStats = remember(selectedOption, normalizedPreviewNum, boothTicketsForDate) {
+        val opt = selectedOption ?: return@remember null
+        val winNum = normalizedPreviewNum ?: return@remember null
+        val mult = opt.draw.payoutMultiplier.coerceAtLeast(1.0)
+        val matchingLines = boothTicketsForDate.filter { t ->
+            t.drawId == opt.draw.id &&
+                t.number.filter { it.isDigit() }.padStart(2, '0').takeLast(2) == winNum
+        }
+        val folios = matchingLines.map { it.ticketFolioUuid }.distinct().size
+        val prize = matchingLines.sumOf { it.amount * mult }
+        folios to prize
+    }
+
+    val isSelectedOptionFinalized = selectedOption != null &&
+        DailyDrawRegistryBuilder.isLocalDrawFinalizedForWinnerDeclaration(
+            draw = selectedOption.draw,
+            targetDateKey = targetDateKey,
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone
+        )
+    val canSubmit = !isFutureDate &&
+        isSelectedOptionFinalized &&
+        normalizedPreviewNum != null &&
+        normalizedPreviewNum.toIntOrNull() in 0..99
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .widthIn(max = 520.dp)
+                .testTag("winners_declare_local_dialog")
+        ) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.EmojiEvents,
+                            contentDescription = null,
+                            tint = ImperialTeal,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "Registrar Ganador Local",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Puesto: ${booth.name} (${booth.displayBoothCode})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Cerrar")
+                    }
+                }
+
+                HorizontalDivider()
+
+                // 1. Selector de Fecha
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "1. Fecha del sorteo",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(
+                                selected = targetDateKey == todayKey,
+                                onClick = { targetDateMillis = todayStart },
+                                label = { Text("Hoy", style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.testTag("declare_local_today_chip")
+                            )
+                            FilterChip(
+                                selected = targetDateKey == DailyDrawRegistryBuilder.dayKeyOf(yesterdayStart, timeZone),
+                                onClick = { targetDateMillis = yesterdayStart },
+                                label = { Text("Ayer", style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.testTag("declare_local_yesterday_chip")
+                            )
+                        }
+                    }
+                    OutlinedCard(
+                        onClick = { showDatePicker = true },
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("declare_local_date_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CalendarToday,
+                                    contentDescription = "Seleccionar fecha",
+                                    tint = ImperialTeal,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = targetDateDisplay,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                )
+                            }
+                            Text(
+                                text = "Cambiar fecha",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = ImperialTeal,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+
+                // 2. Selector de Sorteo Local Finalizado y Vendido del Puesto
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "2. Sorteo local finalizado del puesto",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (soldLocalDrawsOnDate.isEmpty()) {
+                        Surface(
+                            color = RiskAmberContainer.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, RiskAmber.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("declare_local_no_sold_draws")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.Info, contentDescription = null, tint = RiskAmber, modifier = Modifier.size(18.dp))
+                                Text(
+                                    text = if (openSoldDrawsCountOnDate > 0) {
+                                        "Hay $openSoldDrawsCountOnDate sorteo(s) con ventas en ${booth.name} el $targetDateDisplay que aún siguen abiertos. Solo puedes agregar número ganador a sorteos locales finalizados."
+                                    } else {
+                                        "No hay sorteos locales finalizados con ventas registradas en ${booth.name} para el $targetDateDisplay. Selecciona otra fecha."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = DeepInkText
+                                )
+                            }
+                        }
+                    } else {
+                        ExposedDropdownMenuBox(
+                            expanded = drawMenuExpanded,
+                            onExpandedChange = { drawMenuExpanded = it },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            OutlinedTextField(
+                                value = selectedOption?.let { opt ->
+                                    "${opt.draw.name} • ${opt.draw.cutoffTime}" +
+                                        (opt.existingWinner?.let { " (Gan. #$it)" } ?: "")
+                                } ?: "Seleccionar sorteo finalizado",
+                                onValueChange = {},
+                                readOnly = true,
+                                label = { Text("Sorteo finalizado (${soldLocalDrawsOnDate.size})") },
+                                leadingIcon = {
+                                    if (selectedOption != null) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(14.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(selectedOption.draw.colorHex))
+                                        )
+                                    } else {
+                                        Icon(Icons.Default.EmojiEvents, contentDescription = null)
+                                    }
+                                },
+                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = drawMenuExpanded) },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                                    .fillMaxWidth()
+                                    .testTag("declare_local_draw_dropdown")
+                            )
+                            ExposedDropdownMenu(
+                                expanded = drawMenuExpanded,
+                                onDismissRequest = { drawMenuExpanded = false }
+                            ) {
+                                soldLocalDrawsOnDate.forEach { opt ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(12.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Color(opt.draw.colorHex))
+                                                )
+                                                Column {
+                                                    Text(
+                                                        text = "${opt.draw.name} • Cierre ${opt.draw.cutoffTime}" +
+                                                            (opt.existingWinner?.let { " • Gan. #$it" } ?: ""),
+                                                        fontWeight = if (opt.draw.id == selectedOption?.draw?.id) FontWeight.Bold else FontWeight.Normal
+                                                    )
+                                                    Text(
+                                                        text = "${opt.ticketCount} boleto(s) • Vendido ${formatMoney(opt.totalSold)}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        onClick = {
+                                            selectedDrawId = opt.draw.id
+                                            drawMenuExpanded = false
+                                        },
+                                        modifier = Modifier.testTag("declare_local_draw_opt_${opt.draw.id}")
+                                    )
+                                }
+                            }
+                        }
+
+                        selectedOption?.let { opt ->
+                            Text(
+                                text = "Ventas del puesto en este sorteo: ${opt.ticketCount} boleto(s) • Total ${formatMoney(opt.totalSold)} • Pago ${opt.draw.payoutMultiplier.toInt()}x",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                // 3. Campo Número Ganador (00–99)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "3. Número ganador (00–99)",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    OutlinedTextField(
+                        value = winningNumberInput,
+                        onValueChange = { raw ->
+                            winningNumberInput = raw.filter { it.isDigit() }.take(2)
+                        },
+                        label = { Text("Número ganador (ej: 07, 45)") },
+                        leadingIcon = {
+                            Icon(Icons.Default.Dialpad, contentDescription = null, tint = ImperialTeal)
+                        },
+                        supportingText = {
+                            if (normalizedPreviewNum != null && previewMatchStats != null) {
+                                val (matchedCount, matchedPrize) = previewMatchStats
+                                Text(
+                                    text = if (matchedCount > 0) {
+                                        "Nº $normalizedPreviewNum → $matchedCount boleto(s) ganador(es) en este puesto • Premio est. ${formatMoney(matchedPrize)}"
+                                    } else {
+                                        "Nº $normalizedPreviewNum → Sin boletos ganadores en este puesto para esta fecha"
+                                    },
+                                    color = if (matchedCount > 0) RiskGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontWeight = if (matchedCount > 0) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                            } else {
+                                Text("Ingresa 2 dígitos entre 00 y 99.")
+                            }
+                        },
+                        enabled = selectedOption != null && !isFutureDate,
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("declare_local_number_input")
+                    )
+                }
+
+                if (isFutureDate) {
+                    Surface(
+                        color = RiskRedContainer,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "No se puede registrar número ganador para una fecha futura.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = RiskRed,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                    ) {
+                        Text("Cancelar")
+                    }
+                    Button(
+                        onClick = {
+                            val opt = selectedOption ?: return@Button
+                            val win = normalizedPreviewNum ?: return@Button
+                            onConfirm(opt.draw, targetDateMillis, win)
+                        },
+                        enabled = canSubmit,
+                        colors = ButtonDefaults.buttonColors(containerColor = ImperialTeal),
+                        modifier = Modifier
+                            .weight(1.25f)
+                            .heightIn(min = 48.dp)
+                            .testTag("declare_local_confirm_btn")
+                    ) {
+                        Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Guardar Ganador", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+
+    if (showDatePicker) {
+        val datePickerState = rememberDatePickerState(
+            initialSelectedDateMillis = SellerFinishedDrawsEngine.localMillisToUtcPickerMillis(targetDateMillis)
+        )
+        DatePickerDialog(
+            onDismissRequest = { showDatePicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        datePickerState.selectedDateMillis?.let { utc ->
+                            targetDateMillis = SellerFinishedDrawsEngine.utcPickerMillisToLocalDayStart(utc)
+                        }
+                        showDatePicker = false
+                    },
+                    modifier = Modifier.testTag("declare_local_date_picker_confirm")
+                ) {
+                    Text("Aplicar")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDatePicker = false }) {
+                    Text("Cancelar")
+                }
+            }
+        ) {
+            DatePicker(state = datePickerState)
+        }
     }
 }

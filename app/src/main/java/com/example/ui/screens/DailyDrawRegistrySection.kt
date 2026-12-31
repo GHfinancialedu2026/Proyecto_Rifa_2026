@@ -20,6 +20,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.local.CajaDrawPaymentStatus
 import com.example.data.local.DailyDrawRegistryEntity
 import com.example.data.local.DrawEntity
 import com.example.data.repository.DailyDrawRegistryBuilder
@@ -66,6 +67,7 @@ private fun DailyDrawRegistryContent(
     var showStartDatePicker by remember { mutableStateOf(false) }
     var showEndDatePicker by remember { mutableStateOf(false) }
     var selectedDrawId by remember { mutableStateOf("") }
+    var selectedCajaStatusFilter by remember { mutableStateOf("ALL") }
 
     val dateFormatter = remember { SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()) }
     val todayKey = remember(serverNowMillis / 60_000L) {
@@ -94,14 +96,19 @@ private fun DailyDrawRegistryContent(
         }
     }
 
-    val filteredEntries = remember(entries, effectiveStartMillis, effectiveEndMillis, selectedDrawId) {
+    val filteredEntries = remember(entries, effectiveStartMillis, effectiveEndMillis, selectedDrawId, selectedCajaStatusFilter) {
         val startBound = effectiveStartMillis?.let { SellerFinishedDrawsEngine.startOfDayMillis(it) }
         val endBound = effectiveEndMillis?.let { SellerFinishedDrawsEngine.endOfDayMillis(it) }
         entries.filter { entry ->
             val inStart = startBound == null || entry.drawDateMillis >= startBound
             val inEnd = endBound == null || entry.drawDateMillis <= endBound
             val matchesDraw = selectedDrawId.isBlank() || entry.drawId == selectedDrawId
-            inStart && inEnd && matchesDraw
+            val matchesCaja = when (selectedCajaStatusFilter) {
+                CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT.name -> entry.isPendingCajaPayment
+                CajaDrawPaymentStatus.PAID_TO_CAJA.name -> entry.isPaidToCaja
+                else -> true
+            }
+            inStart && inEnd && matchesDraw && matchesCaja
         }
     }
 
@@ -113,7 +120,12 @@ private fun DailyDrawRegistryContent(
             DailyDrawRegistryBuilder.effectiveStatusOf(it, serverNowMillis) == DailyDrawRegistryBuilder.STATUS_DECLARED
         }
     }
-    val hasActiveFilters = selectedDatePreset != SellerDrawDatePreset.ALL || selectedDrawId.isNotBlank()
+    val pendingCajaCount = remember(filteredEntries) {
+        filteredEntries.count { it.isPendingCajaPayment }
+    }
+    val hasActiveFilters = selectedDatePreset != SellerDrawDatePreset.ALL ||
+        selectedDrawId.isNotBlank() ||
+        selectedCajaStatusFilter != "ALL"
 
     Column(
         modifier = Modifier
@@ -129,17 +141,17 @@ private fun DailyDrawRegistryContent(
             StatMetricCard(
                 title = "Sorteos Diarios",
                 value = filteredEntries.size.toString(),
-                subtitle = "$todayCount registrado(s) hoy",
+                subtitle = "$todayCount hoy • $declaredCount decl.",
                 icon = Icons.Default.CalendarMonth,
                 accentColor = ImperialTeal,
                 modifier = Modifier.weight(1f)
             )
             StatMetricCard(
-                title = "Ganadores Oficiales",
-                value = declaredCount.toString(),
-                subtitle = "${(filteredEntries.size - declaredCount).coerceAtLeast(0)} sin declarar",
-                icon = Icons.Default.EmojiEvents,
-                accentColor = BurnishedGold,
+                title = "Pend. Pagar a Caja",
+                value = pendingCajaCount.toString(),
+                subtitle = "Estado Caja Corporativa",
+                icon = Icons.Default.AccountBalanceWallet,
+                accentColor = if (pendingCajaCount > 0) RiskAmber else RiskGreen,
                 modifier = Modifier.weight(1f)
             )
         }
@@ -179,6 +191,7 @@ private fun DailyDrawRegistryContent(
                             onClick = {
                                 selectedDatePreset = SellerDrawDatePreset.ALL
                                 selectedDrawId = ""
+                                selectedCajaStatusFilter = "ALL"
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                             modifier = Modifier.testTag("daily_registry_clear_filters_btn")
@@ -286,6 +299,30 @@ private fun DailyDrawRegistryContent(
                                 },
                                 label = { Text(draw.name) },
                                 modifier = Modifier.testTag("daily_registry_type_${draw.id}")
+                            )
+                        }
+                    }
+                }
+
+                // Estado Caja Corporativa filter
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Estado Caja Corporativa:",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val cajaOptions = listOf(
+                            "ALL" to "Todos",
+                            CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT.name to "Pendiente de pagar a Caja",
+                            CajaDrawPaymentStatus.PAID_TO_CAJA.name to "Pagado a Caja"
+                        )
+                        items(cajaOptions, key = { it.first }) { (key, label) ->
+                            FilterChip(
+                                selected = selectedCajaStatusFilter == key,
+                                onClick = { selectedCajaStatusFilter = key },
+                                label = { Text(label, maxLines = 1) },
+                                modifier = Modifier.testTag("daily_registry_caja_${key.lowercase()}")
                             )
                         }
                     }
@@ -489,6 +526,18 @@ private fun DailyDrawRegistryCard(
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
+            }
+
+            // Estado Caja Corporativa (internal corporate draws with recorded sales)
+            entry.cajaPaymentStatusEnum?.let { cajaStatus ->
+                EstadoCajaCorporativaBanner(
+                    status = cajaStatus,
+                    subtitleNote = if (cajaStatus == CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT) {
+                        "No cambia mientras el Administrador no entregue el dinero al departamento de Caja"
+                    } else {
+                        "Entregado y liquidado en el departamento de Caja"
+                    }
+                )
             }
 
             // Daily Identifier & Configuration Summary

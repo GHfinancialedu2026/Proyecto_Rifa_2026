@@ -78,6 +78,10 @@ data class ServerClockState(
  * (reading the RFC 7231 HTTP `Date` header and compensating for half round-trip latency).
  */
 object ServerTimeSync {
+    private val fetchMutex = kotlinx.coroutines.sync.Mutex()
+    @Volatile
+    private var lastSuccessfulClock: ServerClockState? = null
+
     private val timeEndpoints = listOf(
         "https://www.google.com/generate_204",
         "https://clients3.google.com/generate_204",
@@ -87,14 +91,30 @@ object ServerTimeSync {
     suspend fun fetchServerClock(
         lockedTimeZoneId: String = TimeZone.getDefault().id
     ): ServerClockState = withContext(Dispatchers.IO) {
-        for (endpoint in timeEndpoints) {
-            val synced = queryEndpointDate(endpoint, lockedTimeZoneId)
-            if (synced != null) return@withContext synced
+        val cached = lastSuccessfulClock
+        if (cached != null && cached.isSyncedWithServer && cached.authoritativeTimeZoneId == lockedTimeZoneId && cached.millisSinceLastSync() < 15_000L) {
+            return@withContext cached
         }
-        ServerClockState(
-            isSyncedWithServer = false,
-            authoritativeTimeZoneId = lockedTimeZoneId
-        )
+        fetchMutex.lock()
+        try {
+            val rechecked = lastSuccessfulClock
+            if (rechecked != null && rechecked.isSyncedWithServer && rechecked.authoritativeTimeZoneId == lockedTimeZoneId && rechecked.millisSinceLastSync() < 15_000L) {
+                return@withContext rechecked
+            }
+            for (endpoint in timeEndpoints) {
+                val synced = queryEndpointDate(endpoint, lockedTimeZoneId)
+                if (synced != null) {
+                    lastSuccessfulClock = synced
+                    return@withContext synced
+                }
+            }
+            ServerClockState(
+                isSyncedWithServer = false,
+                authoritativeTimeZoneId = lockedTimeZoneId
+            )
+        } finally {
+            fetchMutex.unlock()
+        }
     }
 
     private fun queryEndpointDate(urlStr: String, lockedTimeZoneId: String): ServerClockState? {
@@ -103,8 +123,8 @@ object ServerTimeSync {
             val beforeElapsed = ServerClockState.safeElapsedRealtime()
             connection = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "HEAD"
-                connectTimeout = 3_000
-                readTimeout = 3_000
+                connectTimeout = 1_800
+                readTimeout = 1_800
                 useCaches = false
                 instanceFollowRedirects = false
             }

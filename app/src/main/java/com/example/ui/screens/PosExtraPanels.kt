@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.local.*
 import com.example.data.repository.PrizeValidationResult
 import com.example.data.repository.RestrictedNumberValidator
+import com.example.data.repository.RotatorAssignmentEngine
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatMetricCard
 import com.example.ui.components.formatMoney
@@ -30,6 +31,7 @@ import com.example.viewmodel.MainViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 fun LazyListScope.sellerCustomerDbItems(
     uiState: MainUiState,
@@ -37,18 +39,20 @@ fun LazyListScope.sellerCustomerDbItems(
     searchQuery: String,
     onSearchChange: (String) -> Unit,
     onOpenNewCustomer: () -> Unit,
-    onSelectForPos: (CustomerEntity) -> Unit
+    onSelectForPos: (CustomerEntity) -> Unit,
+    timeZone: TimeZone = TimeZone.getDefault()
 ) {
     item {
         SectionHeader(
             title = "Base de Datos de Clientes del Vendedor",
-            subtitle = "Código único automático (CLI-XXXX), puntos de lealtad y programa de referidos",
+            subtitle = "Código único automático (CL-XXXX), registro por puesto y puntos de lealtad",
             action = {
                 Button(
                     onClick = onOpenNewCustomer,
+                    colors = com.example.ui.components.createActionButtonColors(),
                     modifier = Modifier.testTag("pos_new_customer_btn")
                 ) {
-                    Icon(Icons.Default.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Nuevo")
                 }
@@ -60,7 +64,7 @@ fun LazyListScope.sellerCustomerDbItems(
         OutlinedTextField(
             value = searchQuery,
             onValueChange = onSearchChange,
-            placeholder = { Text("Buscar por código CLI, nombre o teléfono...") },
+            placeholder = { Text("Buscar por código de cliente, nombre o teléfono...") },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth().testTag("customer_search_input")
@@ -80,7 +84,7 @@ fun LazyListScope.sellerCustomerDbItems(
         item {
             OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = "Sin clientes registrados aún. Puede vender de forma anónima o registrar clientes frecuentes para acumular puntos y referidos.",
+                    text = "Sin clientes registrados aún. Puede vender de forma anónima o registrar clientes frecuentes con código único automático.",
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.padding(16.dp)
                 )
@@ -92,6 +96,29 @@ fun LazyListScope.sellerCustomerDbItems(
             val plainPhone = remember(c.phoneEnc) { viewModel.decryptField(c.phoneEnc) }
             val threshold = uiState.systemPrefs.loyaltyRedeemThreshold
             val canRedeem = c.loyaltyPoints >= threshold
+            val createdDateLabel = remember(c.createdAt, timeZone.id) {
+                SimpleDateFormat("dd/MM/yyyy hh:mm a", Locale.getDefault()).apply {
+                    this.timeZone = timeZone
+                }.format(Date(c.createdAt))
+            }
+            val creatorLabel = remember(c.createdByUserName, c.sellerId, uiState.users) {
+                c.createdByUserName.ifBlank {
+                    uiState.users.firstOrNull { it.id == c.sellerId }?.fullName ?: "Vendedor"
+                }
+            }
+            val boothLabel = remember(c.createdByBoothName, c.createdByBoothCode, c.createdByBoothId, uiState.booths) {
+                val resolvedName = c.createdByBoothName.ifBlank {
+                    uiState.booths.firstOrNull { it.id == c.createdByBoothId }?.name.orEmpty()
+                }
+                val resolvedCode = c.createdByBoothCode.ifBlank {
+                    uiState.booths.firstOrNull { it.id == c.createdByBoothId }?.displayBoothCode.orEmpty()
+                }
+                if (resolvedName.isNotBlank()) {
+                    if (resolvedCode.isNotBlank()) "$resolvedName ($resolvedCode)" else resolvedName
+                } else {
+                    "Sin puesto vinculado"
+                }
+            }
 
             ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -100,11 +127,40 @@ fun LazyListScope.sellerCustomerDbItems(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("$plainName (${c.uniqueCode})", style = MaterialTheme.typography.titleMedium)
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Surface(
+                                    color = ImperialTeal.copy(alpha = 0.14f),
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = c.uniqueCode,
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontWeight = FontWeight.ExtraBold
+                                        ),
+                                        color = ImperialTeal,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                    )
+                                }
+                                Text(plainName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            }
                             Text(
-                                "Tel (E2EE): ${plainPhone.ifBlank { "Sin teléfono" }} • Ref: ${c.referralCode}",
+                                "Tel: ${plainPhone.ifBlank { "Sin teléfono" }}",
                                 style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                "Creado por: $creatorLabel • Puesto: $boothLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                "Fecha de creación: $createdDateLabel",
+                                style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -441,7 +497,7 @@ fun LazyListScope.salesInquiryDetailedGridItems(
                             modifier = Modifier.weight(1.4f)
                         )
                         Text(
-                            text = "${first.currencyEnum.symbol} ${"%.2f".format(total)}",
+                            text = com.example.data.repository.formatNetCurrency(first.currencyEnum.symbol, total),
                             style = MaterialTheme.typography.labelLarge.copy(fontFamily = JetBrainsMonoFontFamily),
                             color = if (first.isVoided) RiskRed else RiskGreen,
                             modifier = Modifier.weight(0.9f)
@@ -458,7 +514,7 @@ fun LazyListScope.salesInquiryDetailedGridItems(
                         val badgeText = when {
                             first.isVoided -> "ANULADO / REEMBOLSADO"
                             first.isPrizePaid || lines.any { it.prizePayoutStatusEnum == PrizePayoutStatus.PAID } -> "PREMIO PAGADO"
-                            hasPendingPayout -> "PENDIENTE DE PAGO • C$ ${"%.2f".format(totalPrize)}"
+                            hasPendingPayout -> "PENDIENTE DE PAGO • ${com.example.data.repository.formatNetCordobas(totalPrize)}"
                             first.reprintCount > 0 -> "QR: ${first.qrCodeHash} • Reimp #${first.reprintCount}"
                             else -> "QR: ${first.qrCodeHash}"
                         }
@@ -484,14 +540,48 @@ fun LazyListScope.salesInquiryDetailedGridItems(
                                 }
                             }
                             if (canVoid) {
+                                val actor = uiState.currentUser
+                                val ticketBooth = uiState.scopedBooths.firstOrNull { it.id == first.boothId }
+                                val nowMs = uiState.serverClock.currentServerMillis()
+                                val tz = TimeZone.getTimeZone(uiState.authoritativeTimeZoneId)
+                                val ticketDateKey = RotatorAssignmentEngine.dayKeyOf(first.createdAt, tz)
+                                val isBlockedByRotator = actor != null && actor.roleEnum == UserRole.SELLER && (
+                                    (ticketBooth != null && RotatorAssignmentEngine.findBlockingRotatorAssignmentForSellerNow(
+                                        seller = actor,
+                                        booth = ticketBooth,
+                                        assignments = uiState.rotatorBoothAssignments,
+                                        draws = uiState.scopedDraws,
+                                        serverNowMillis = nowMs,
+                                        timeZone = tz
+                                    ) != null) ||
+                                        RotatorAssignmentEngine.findSellerDrawDenialByRotator(
+                                            seller = actor,
+                                            boothId = ticketBooth?.id ?: first.boothId,
+                                            boothName = ticketBooth?.name ?: first.boothName,
+                                            boothPermittedDrawIds = ticketBooth?.permittedDrawIds.orEmpty(),
+                                            drawId = first.drawId,
+                                            drawName = draw?.name.orEmpty(),
+                                            targetDateKey = ticketDateKey,
+                                            assignments = uiState.rotatorBoothAssignments,
+                                            drawsById = drawMap,
+                                            serverNowMillis = nowMs,
+                                            timeZone = tz
+                                        ) != null
+                                    )
                                 TextButton(
-                                    enabled = !uiState.isBlockedByNoInternet,
+                                    enabled = !uiState.isBlockedByNoInternet && !isBlockedByRotator,
                                     onClick = { viewModel.voidTicketFolio(folio) },
                                     colors = ButtonDefaults.textButtonColors(contentColor = RiskRed),
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                                     modifier = Modifier.testTag("void_folio_${folio.take(6)}")
                                 ) {
-                                    Text(if (!uiState.isBlockedByNoInternet) "Anular" else "Sin internet")
+                                    Text(
+                                        when {
+                                            isBlockedByRotator -> "Bloq. Rotador"
+                                            uiState.isBlockedByNoInternet -> "Sin internet"
+                                            else -> "Anular"
+                                        }
+                                    )
                                 }
                             }
                         }

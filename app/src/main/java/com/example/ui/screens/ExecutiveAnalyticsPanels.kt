@@ -23,6 +23,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.local.*
 import com.example.data.repository.DailyDrawRegistryBuilder
+import com.example.data.repository.PaperRollConsumptionEngine
 import com.example.data.repository.RestrictedNumberValidator
 import com.example.data.repository.SellerWinnersSearchEngine
 import com.example.data.repository.TicketNumberIdCodec
@@ -36,7 +37,11 @@ import com.example.ui.components.NumberMatrixModeAndLegendRow
 import com.example.ui.components.NumberMatrixSoldList
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.SwipeToConfirmBar
+import com.example.ui.components.SystemNotificationKind
+import com.example.ui.components.SystemTitledPanel
 import com.example.ui.components.formatMoney
+import com.example.ui.components.notificationBodyTintColor
+import com.example.ui.components.notificationHeaderColor
 import com.example.ui.components.rememberMatrixAdaptivePalette
 import com.example.ui.theme.*
 import com.example.viewmodel.MainUiState
@@ -57,10 +62,18 @@ fun LazyListScope.financialConsolidationItems(uiState: MainUiState) {
     val payrollAndBenefits = uiState.scopedPayrollReceipts.sumOf {
         it.netPayable + it.vacationAccrual + it.aguinaldoAccrual + it.severanceAccrual
     }
+    val paperInternalCostSummary = PaperRollConsumptionEngine.computeCorporateInternalPaperCostSummary(
+        users = uiState.scopedUsers,
+        booths = uiState.scopedBooths,
+        boothConfigs = uiState.scopedBoothPaperRollConfigs,
+        assignments = uiState.scopedAdminPaperRollAssignments,
+        distributions = uiState.scopedAdminPaperRollDistributions
+    )
+    val internalPaperConsumedCost = paperInternalCostSummary.totalConsumedPaperCost
     val boothOpExpenses = uiState.scopedHandovers.sumOf { it.boothDeductions + it.substituteExpenses } +
         uiState.scopedCashierExpenses.filter { it.category == "SUPPLY" }.sumOf { it.amount }
     val utilitiesExpenses = uiState.scopedCashierExpenses.filter { it.category == "UTILITY" }.sumOf { it.amount }
-    val netProfit = grossSales - payouts - payrollAndBenefits - boothOpExpenses - utilitiesExpenses
+    val netProfit = grossSales - payouts - payrollAndBenefits - boothOpExpenses - internalPaperConsumedCost - utilitiesExpenses
 
     fun pct(v: Double): String = if (grossSales <= 0.01) "0.0%" else "${"%.1f".format((v / grossSales) * 100.0)}%"
 
@@ -72,35 +85,48 @@ fun LazyListScope.financialConsolidationItems(uiState: MainUiState) {
     }
 
     item {
-        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("BASE MACRO VENTAS BRUTAS", style = MaterialTheme.typography.labelLarge)
-                    Text(
-                        "${formatMoney(grossSales)} (100.0%)",
-                        style = MaterialTheme.typography.titleMedium.copy(fontFamily = JetBrainsMonoFontFamily),
-                        color = ImperialTeal
-                    )
-                }
-                HorizontalDivider()
-
-                ConsolidationPctRow("Premios Declarados", payouts, pct(payouts), RiskAmber)
-                ConsolidationPctRow("Nómina y Prestaciones", payrollAndBenefits, pct(payrollAndBenefits), InfoBlue)
-                ConsolidationPctRow("Gastos Operativos e Insumos", boothOpExpenses, pct(boothOpExpenses), BurnishedGold)
-                ConsolidationPctRow("Servicios Básicos (Luz/Internet/Agua)", utilitiesExpenses, pct(utilitiesExpenses), RestrictedPurple)
-                HorizontalDivider()
-                ConsolidationPctRow(
-                    "UTILIDAD / INGRESO NETO",
-                    netProfit,
-                    pct(netProfit),
-                    if (netProfit >= 0) RiskGreen else RiskRed,
-                    isBold = true
+        SystemTitledPanel(
+            title = "BASE MACRO VENTAS BRUTAS",
+            icon = Icons.Default.Assessment,
+            headerColor = MaterialTheme.colorScheme.primary,
+            bodyPadding = PaddingValues(16.dp),
+            bodySpacing = 10.dp,
+            headerTrailing = { onHdr ->
+                Text(
+                    "${formatMoney(grossSales)} (100.0%)",
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontWeight = FontWeight.ExtraBold
+                    ),
+                    color = onHdr
                 )
             }
+        ) {
+            ConsolidationPctRow("Premios Declarados", payouts, pct(payouts), RiskAmber)
+            ConsolidationPctRow("Nómina y Prestaciones", payrollAndBenefits, pct(payrollAndBenefits), InfoBlue)
+            ConsolidationPctRow("Gastos Operativos e Insumos", boothOpExpenses, pct(boothOpExpenses), BurnishedGold)
+            ConsolidationPctRow(
+                "Consumo Rollos Térmicos (Gasto Op. Interno)",
+                internalPaperConsumedCost,
+                pct(internalPaperConsumedCost),
+                ImperialTeal
+            )
+            if (paperInternalCostSummary.totalAssignedRolls > 0 || paperInternalCostSummary.totalConsumedRolls > 0.0) {
+                Text(
+                    text = "Rollos internos: ${"%.2f".format(paperInternalCostSummary.totalConsumedRolls)} consumidos • Costo prom.: ${formatMoney(paperInternalCostSummary.averageUnitCostPerRoll)}/rollo • Stock en Admins: ${paperInternalCostSummary.totalInAdminStockRolls} (${formatMoney(paperInternalCostSummary.totalInAdminStockCost)})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            ConsolidationPctRow("Servicios Básicos (Luz/Internet/Agua)", utilitiesExpenses, pct(utilitiesExpenses), RestrictedPurple)
+            HorizontalDivider()
+            ConsolidationPctRow(
+                "UTILIDAD / INGRESO NETO",
+                netProfit,
+                pct(netProfit),
+                if (netProfit >= 0) RiskGreen else RiskRed,
+                isBold = true
+            )
         }
     }
 }
@@ -239,7 +265,7 @@ private fun MacroSalesNumberMatrixSection(uiState: MainUiState) {
         modifier = Modifier
             .fillMaxWidth()
             .testTag("macro_number_matrix_section"),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Spacer(Modifier.height(4.dp))
         SectionHeader(
@@ -306,7 +332,9 @@ private fun MacroSalesNumberMatrixSection(uiState: MainUiState) {
                 "Macro: $activeBoothsInMatrix/${uiState.scopedBooths.size} puestos"
             } else {
                 "$activeBoothsInMatrix/${uiState.scopedBooths.size} puestos"
-            }
+            },
+            consultedAtMillis = serverNowMillis,
+            compactConsultedTimeInline = true
         )
 
         // Macro KPIs matching Seller Matrix configuration
@@ -317,7 +345,8 @@ private fun MacroSalesNumberMatrixSection(uiState: MainUiState) {
             maxCellPrize = maxCellPrize,
             distinctNumbersSold = distinctNumbersSold,
             palette = palette,
-            salesTitle = "Suma Macro Puestos"
+            salesTitle = "Suma Macro Puestos",
+            compact = true
         )
 
         // Mode Toggle + Adaptive Legend
@@ -332,7 +361,8 @@ private fun MacroSalesNumberMatrixSection(uiState: MainUiState) {
                 MatrixLegendItem(RestrictedPurple, "Rest.", isBold = false)
             ),
             filterAllTestTag = "macro_matrix_filter_all",
-            filterSoldTestTag = "macro_matrix_filter_sold"
+            filterSoldTestTag = "macro_matrix_filter_sold",
+            compact = true
         )
 
         // Inspected Number Detail Card with Per-Booth Macro Sum + Recent Plays
@@ -530,6 +560,10 @@ private fun MacroSalesNumberMatrixSection(uiState: MainUiState) {
                 palette = palette,
                 cellTestTagPrefix = "macro_matrix_cell_",
                 gridTestTag = "macro_matrix_grid_00_99",
+                cellHeightDp = 33f,
+                gridPaddingDp = 3f,
+                rowSpacingDp = 2f,
+                colSpacingDp = 1.5f,
                 onCellClick = { numKey ->
                     inspectedNumber = if (inspectedNumber == numKey) null else numKey
                 }
@@ -591,54 +625,45 @@ fun LazyListScope.riskFraudTelemetryItems(
 
     if (activeAlerts.isEmpty()) {
         item {
-            Surface(
-                color = RiskGreenContainer,
-                shape = MaterialTheme.shapes.medium,
-                modifier = Modifier.fillMaxWidth()
+            SystemTitledPanel(
+                title = "Estado Operativo Sin Anomalías",
+                icon = Icons.Default.VerifiedUser,
+                headerColor = notificationHeaderColor(SystemNotificationKind.CONFIRMATION_SUCCESS),
+                bodyContainerColor = notificationBodyTintColor(SystemNotificationKind.CONFIRMATION_SUCCESS),
+                borderWidth = 1.6.dp
             ) {
-                Row(
-                    modifier = Modifier.padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = RiskGreen)
-                    Text(
-                        "Sin anomalías de fraude, picos de anulación ni umbrales de efectivo excedidos.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = DeepInkText
-                    )
-                }
+                Text(
+                    "Sin anomalías de fraude, picos de anulación ni umbrales de efectivo excedidos.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
             }
         }
     } else {
         items(activeAlerts, key = { it.id }) { alert ->
             val ts = SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()).format(Date(alert.createdAt))
-            val color = if (alert.severity == "CRITICAL") RiskRed else RiskAmber
-            ElevatedCard(
-                colors = CardDefaults.elevatedCardColors(containerColor = color.copy(alpha = 0.1f)),
-                modifier = Modifier.fillMaxWidth()
+            val alertHeader = notificationHeaderColor(SystemNotificationKind.ALERT)
+            SystemTitledPanel(
+                title = "ALERTA • ${alert.severity} (${alert.category})",
+                subtitle = ts,
+                icon = Icons.Default.WarningAmber,
+                headerColor = alertHeader,
+                bodyContainerColor = notificationBodyTintColor(SystemNotificationKind.ALERT),
+                borderWidth = 1.8.dp
             ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Surface(color = color, shape = RoundedCornerShape(6.dp)) {
-                            Text(
-                                "${alert.severity} • ${alert.category}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
-                        Text(ts, style = MaterialTheme.typography.labelSmall)
-                    }
-                    Text(alert.message, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
-                    if (isExecutive) {
-                        SwipeToConfirmBar(
-                            label = "Deslizar para Resolver Alerta",
-                            confirmColor = RiskGreen,
-                            onConfirmed = { viewModel.resolveFraudAlert(alert) },
-                            testTagPrefix = "resolve_alert_${alert.id}"
-                        )
-                    }
+                Text(
+                    text = alert.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                if (isExecutive) {
+                    SwipeToConfirmBar(
+                        label = "Deslizar para Resolver Alerta",
+                        confirmColor = RiskGreen,
+                        onConfirmed = { viewModel.resolveFraudAlert(alert) },
+                        testTagPrefix = "resolve_alert_${alert.id}"
+                    )
                 }
             }
         }

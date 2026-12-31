@@ -39,11 +39,13 @@ class NetworkConnectivityMonitor(context: Context) {
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             if (testOverrideConnected != null) return
-            val activeNet = connectivityManager?.activeNetwork
-            if (activeNet == null || activeNet == network) {
-                _status.value = buildStatusFromCapabilities(networkCapabilities)
-            } else {
-                updateFromSystem()
+            runCatching {
+                val activeNet = connectivityManager?.activeNetwork
+                if (activeNet == null || activeNet == network) {
+                    _status.value = buildStatusFromCapabilities(networkCapabilities)
+                } else {
+                    updateFromSystem()
+                }
             }
         }
 
@@ -58,7 +60,7 @@ class NetworkConnectivityMonitor(context: Context) {
                 )
                 return
             }
-            val active = cm.activeNetwork
+            val active = runCatching { cm.activeNetwork }.getOrNull()
             if (active == null || active == network) {
                 _status.value = ConnectivityStatus(
                     isConnected = false,
@@ -145,22 +147,30 @@ class NetworkConnectivityMonitor(context: Context) {
                 lastCheckedAt = System.currentTimeMillis()
             )
         }
-        val cm = connectivityManager ?: return ConnectivityStatus(
-            isConnected = false,
-            transportLabel = "Sin conexión",
-            lastCheckedAt = System.currentTimeMillis()
-        )
-        val activeNetwork = cm.activeNetwork ?: return ConnectivityStatus(
-            isConnected = false,
-            transportLabel = "Sin conexión",
-            lastCheckedAt = System.currentTimeMillis()
-        )
-        val caps = cm.getNetworkCapabilities(activeNetwork) ?: return ConnectivityStatus(
-            isConnected = false,
-            transportLabel = "Sin conexión",
-            lastCheckedAt = System.currentTimeMillis()
-        )
-        return buildStatusFromCapabilities(caps)
+        return runCatching {
+            val cm = connectivityManager ?: return@runCatching ConnectivityStatus(
+                isConnected = false,
+                transportLabel = "Sin conexión",
+                lastCheckedAt = System.currentTimeMillis()
+            )
+            val activeNetwork = cm.activeNetwork ?: return@runCatching ConnectivityStatus(
+                isConnected = false,
+                transportLabel = "Sin conexión",
+                lastCheckedAt = System.currentTimeMillis()
+            )
+            val caps = cm.getNetworkCapabilities(activeNetwork) ?: return@runCatching ConnectivityStatus(
+                isConnected = false,
+                transportLabel = "Sin conexión",
+                lastCheckedAt = System.currentTimeMillis()
+            )
+            buildStatusFromCapabilities(caps)
+        }.getOrElse {
+            ConnectivityStatus(
+                isConnected = false,
+                transportLabel = "Sin conexión",
+                lastCheckedAt = System.currentTimeMillis()
+            )
+        }
     }
 
     private fun buildStatusFromCapabilities(caps: NetworkCapabilities): ConnectivityStatus {

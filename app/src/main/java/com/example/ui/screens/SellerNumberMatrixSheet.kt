@@ -56,35 +56,40 @@ data class DoubleSwipeUpState(
 )
 
 /**
- * Deterministic double swipe-up tracker.
- * Two consecutive upward swipes within [windowMs] trigger opening the seller's personal 00-99 matrix.
+ * Deterministic rapid multi-swipe-up tracker.
+ * Requires [requiredSwipes] (default 3) rapid consecutive upward swipes where each gap is <= [windowMs]
+ * and all [requiredSwipes] complete within [totalSequenceWindowMs] to open the seller's personal 00-99 matrix.
  */
 class DoubleSwipeUpTracker(
-    private val windowMs: Long = 1800L,
-    private val debounceMs: Long = 140L
+    private val requiredSwipes: Int = 3,
+    private val windowMs: Long = 650L,
+    private val totalSequenceWindowMs: Long = 1500L,
+    private val debounceMs: Long = 70L
 ) {
-    private var lastSwipeTs: Long = 0L
-    private var currentCount: Int = 0
+    private val recentSwipeTimestamps = ArrayDeque<Long>()
 
     fun registerSwipeUp(nowMs: Long): DoubleSwipeUpState {
-        if (lastSwipeTs > 0L && nowMs - lastSwipeTs < debounceMs) {
-            return DoubleSwipeUpState(swipeCount = currentCount, triggered = false)
+        if (recentSwipeTimestamps.isNotEmpty() && nowMs - recentSwipeTimestamps.last() < debounceMs) {
+            return DoubleSwipeUpState(swipeCount = recentSwipeTimestamps.size, triggered = false)
         }
-        val withinWindow = lastSwipeTs > 0L && (nowMs - lastSwipeTs) <= windowMs
-        currentCount = if (withinWindow) currentCount + 1 else 1
-        lastSwipeTs = nowMs
-        return if (currentCount >= 2) {
-            currentCount = 0
-            lastSwipeTs = 0L
+        if (recentSwipeTimestamps.isNotEmpty() && (nowMs - recentSwipeTimestamps.last()) > windowMs) {
+            recentSwipeTimestamps.clear()
+        }
+        recentSwipeTimestamps.addLast(nowMs)
+        while (recentSwipeTimestamps.isNotEmpty() && (nowMs - recentSwipeTimestamps.first()) > totalSequenceWindowMs) {
+            recentSwipeTimestamps.removeFirst()
+        }
+        val targetCount = requiredSwipes.coerceAtLeast(1)
+        return if (recentSwipeTimestamps.size >= targetCount) {
+            recentSwipeTimestamps.clear()
             DoubleSwipeUpState(swipeCount = 0, triggered = true)
         } else {
-            DoubleSwipeUpState(swipeCount = currentCount, triggered = false)
+            DoubleSwipeUpState(swipeCount = recentSwipeTimestamps.size, triggered = false)
         }
     }
 
     fun reset() {
-        currentCount = 0
-        lastSwipeTs = 0L
+        recentSwipeTimestamps.clear()
     }
 }
 
@@ -150,8 +155,7 @@ object SellerMatrixAggregator {
 
 /**
  * Tactile bottom swipe-up handle pinned cleanly on the Seller POS screen.
- * Swiping upward twice on this bar (or overscrolling upward twice at the bottom of the screen)
- * opens the seller's personal 00-99 matrix by draw.
+ * Swiping upward 3 times rapidly opens the seller's personal 00-99 matrix by draw.
  */
 @Composable
 fun SellerMatrixSwipeBar(
@@ -162,12 +166,13 @@ fun SellerMatrixSwipeBar(
 ) {
     val density = LocalDensity.current
     val swipeThresholdPx = with(density) { 28.dp.toPx() }
+    val isInProgress = swipeCount in 1..2
     val bgColor by animateColorAsState(
-        targetValue = if (swipeCount == 1) ImperialTeal.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+        targetValue = if (isInProgress) ImperialTeal.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceContainerHigh,
         label = "matrix_swipe_bar_bg"
     )
     val borderColor by animateColorAsState(
-        targetValue = if (swipeCount == 1) ImperialTeal else MaterialTheme.colorScheme.outlineVariant,
+        targetValue = if (isInProgress) ImperialTeal else MaterialTheme.colorScheme.outlineVariant,
         label = "matrix_swipe_bar_border"
     )
 
@@ -226,26 +231,26 @@ fun SellerMatrixSwipeBar(
                         .size(34.dp)
                         .clip(CircleShape)
                         .background(
-                            if (swipeCount == 1) ImperialTeal else ImperialTeal.copy(alpha = 0.14f)
+                            if (isInProgress) ImperialTeal else ImperialTeal.copy(alpha = 0.14f)
                         ),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Default.KeyboardDoubleArrowUp,
-                        contentDescription = "Deslizar hacia arriba dos veces",
-                        tint = if (swipeCount == 1) Color.White else ImperialTeal,
+                        contentDescription = "Deslizar hacia arriba tres veces rápido",
+                        tint = if (isInProgress) Color.White else ImperialTeal,
                         modifier = Modifier.size(20.dp)
                     )
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (swipeCount == 1) {
-                            "Desliza ↑ una vez más (1/2)"
+                        text = if (isInProgress) {
+                            "Desliza ↑ rápido ($swipeCount/3)"
                         } else {
-                            "Desliza ↑↑ 2 veces: Mi Matriz 00–99"
+                            "Desliza ↑↑↑ 3 veces rápido: Mi Matriz 00–99"
                         },
                         style = MaterialTheme.typography.labelLarge,
-                        color = if (swipeCount == 1) ImperialTeal else MaterialTheme.colorScheme.onSurface,
+                        color = if (isInProgress) ImperialTeal else MaterialTheme.colorScheme.onSurface,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -374,7 +379,16 @@ fun SellerNumberMatrixSheet(
         sheetState = sheetState,
         containerColor = palette.sheetBg,
         contentColor = palette.primaryText,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = palette.unsoldNumText) },
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(top = 6.dp, bottom = 2.dp)
+                    .width(34.dp)
+                    .height(4.dp)
+                    .clip(CircleShape)
+                    .background(palette.unsoldNumText.copy(alpha = 0.55f))
+            )
+        },
         modifier = Modifier.testTag("seller_matrix_sheet")
     ) {
         Column(
@@ -382,11 +396,11 @@ fun SellerNumberMatrixSheet(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = 6.dp)
+                .padding(bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            // Header
+            // Compact Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -395,14 +409,18 @@ fun SellerNumberMatrixSheet(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Mi Matriz de Numeración (00–99)",
-                        style = MaterialTheme.typography.titleLarge,
+                        style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
-                        color = palette.primaryText
+                        color = palette.primaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Premio vendido por número (${drawMultiplier.toInt()}x) • ${seller.fullName}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.secondaryText
+                        text = "Premio vendido (${drawMultiplier.toInt()}x) • ${seller.fullName}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.secondaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 IconButton(
@@ -427,13 +445,13 @@ fun SellerNumberMatrixSheet(
                 ) {
                     Text(
                         text = "No hay sorteos asignados a tu puesto actualmente.",
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.bodySmall,
                         color = palette.secondaryText,
-                        modifier = Modifier.padding(14.dp)
+                        modifier = Modifier.padding(10.dp)
                     )
                 }
             } else {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(sortedDraws, key = { it.id }) { draw ->
                         val drawColor = Color(draw.colorHex)
                         val isSelected = draw.id == selectedDrawId
@@ -446,12 +464,17 @@ fun SellerNumberMatrixSheet(
                             leadingIcon = {
                                 Box(
                                     modifier = Modifier
-                                        .size(10.dp)
+                                        .size(8.dp)
                                         .clip(CircleShape)
                                         .background(drawColor)
                                 )
                             },
-                            label = { Text("${draw.name} (${draw.cutoffTime} • ${draw.payoutMultiplier.toInt()}x)") },
+                            label = {
+                                Text(
+                                    text = "${draw.name} (${draw.cutoffTime})",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            },
                             colors = FilterChipDefaults.filterChipColors(
                                 containerColor = palette.unsoldCellBg,
                                 labelColor = palette.primaryText,
@@ -464,13 +487,15 @@ fun SellerNumberMatrixSheet(
                                 borderColor = palette.unsoldBorder,
                                 selectedBorderColor = palette.chipSelectedBg
                             ),
-                            modifier = Modifier.testTag("seller_matrix_draw_${draw.id}")
+                            modifier = Modifier
+                                .height(30.dp)
+                                .testTag("seller_matrix_draw_${draw.id}")
                         )
                     }
                 }
             }
 
-            // Date & Specific Draw Cutoff Filter Bar (Today by default or searched date)
+            // Date & Specific Draw Cutoff Filter Bar with Consultation Clock inline beside "Ayer"
             NumberMatrixDateSearchBar(
                 selectedDateMillis = selectedDateMillis,
                 todayStartMillis = todayStartMillis,
@@ -481,20 +506,23 @@ fun SellerNumberMatrixSheet(
                     selectedDateMillis = newDateMs
                     inspectedNumber = null
                 },
-                testTagPrefix = "seller_matrix"
+                testTagPrefix = "seller_matrix",
+                consultedAtMillis = serverNowMillis,
+                compactConsultedTimeInline = true
             )
 
-            // Personal Draw KPIs
+            // Compact Personal Draw KPIs
             NumberMatrixKpiRow(
                 totalSold = totalSoldCordobas,
                 totalPlays = totalPlays,
                 multiplierSubtitle = "Premio ${drawMultiplier.toInt()}x",
                 maxCellPrize = maxCellPrize,
                 distinctNumbersSold = distinctNumbersSold,
-                palette = palette
+                palette = palette,
+                compact = true
             )
 
-            // Filter Mode + Balanced Dark/Light Legend
+            // Compact Filter Mode + Balanced Dark/Light Legend
             NumberMatrixModeAndLegendRow(
                 onlySoldNumbers = onlySoldNumbers,
                 distinctNumbersSold = distinctNumbersSold,
@@ -506,7 +534,8 @@ fun SellerNumberMatrixSheet(
                     MatrixLegendItem(RestrictedPurple, "Rest.", isBold = false)
                 ),
                 filterAllTestTag = "seller_matrix_filter_all",
-                filterSoldTestTag = "seller_matrix_filter_sold"
+                filterSoldTestTag = "seller_matrix_filter_sold",
+                compact = true
             )
 
             // Tapped Number Breakdown Card
@@ -637,6 +666,10 @@ fun SellerNumberMatrixSheet(
                     palette = palette,
                     cellTestTagPrefix = "seller_matrix_cell_",
                     gridTestTag = "seller_matrix_grid_00_99",
+                    cellHeightDp = 33f,
+                    gridPaddingDp = 3f,
+                    rowSpacingDp = 2f,
+                    colSpacingDp = 1.5f,
                     onCellClick = { numKey ->
                         inspectedNumber = if (inspectedNumber == numKey) null else numKey
                     }

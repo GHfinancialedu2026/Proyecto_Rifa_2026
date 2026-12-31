@@ -47,6 +47,67 @@ enum class DrawLiveStatus(val labelEs: String) {
 object RestrictedNumberValidator {
 
     /**
+     * General Sales Department Rule — High-Value (> C$ 40) Companion Requirement:
+     * - A ticket containing a single number can only be sold if that number's value is C$ 40 or less.
+     * - Adding a number > C$ 40 is allowed while building the invoice (subject to prize caps,
+     *   restricted rules, and booth limits), so the seller can add another distinct number of
+     *   C$ 40 or more or delete the draft invoice.
+     * - A ticket may include multiple numbers < C$ 40 freely, but if ANY distinct number on the
+     *   ticket totals > C$ 40, the ticket must include at least one other distinct number totaling
+     *   C$ 40 or more (at least 2 distinct numbers with >= C$ 40).
+     */
+    const val MAX_SINGLE_NUMBER_TICKET_AMOUNT: Double = 40.0
+
+    fun validateHighValueCompanionRule(
+        cart: List<CartLineItem>
+    ): RestrictedValidationResult {
+        if (cart.isEmpty()) {
+            return RestrictedValidationResult(false, "Agregue al menos un número al boleto.")
+        }
+        val epsilon = 1e-4
+        val totalsByDistinctNumber = linkedMapOf<String, Double>()
+        for (line in cart) {
+            val digits = line.number.filter(Char::isDigit)
+            val normalized = if (digits.isNotEmpty()) digits.padStart(2, '0').takeLast(2) else line.number.trim()
+            totalsByDistinctNumber[normalized] = (totalsByDistinctNumber[normalized] ?: 0.0) + line.amount
+        }
+
+        val overLimitEntries = totalsByDistinctNumber.filterValues {
+            it > MAX_SINGLE_NUMBER_TICKET_AMOUNT + epsilon
+        }
+        if (overLimitEntries.isEmpty()) {
+            return RestrictedValidationResult(
+                isValid = true,
+                message = "Regla general cumplida (todos los números son ≤ C$ 40).",
+                appliedRuleLabel = "Regla ≤ C$ 40"
+            )
+        }
+
+        val qualifyingAtLeast40Count = totalsByDistinctNumber.values.count {
+            it + epsilon >= MAX_SINGLE_NUMBER_TICKET_AMOUNT
+        }
+        if (qualifyingAtLeast40Count >= 2) {
+            return RestrictedValidationResult(
+                isValid = true,
+                message = "Regla general cumplida ($qualifyingAtLeast40Count números de C$ 40 o más en el boleto).",
+                appliedRuleLabel = "Regla > C$ 40"
+            )
+        }
+
+        val (offendingNum, offendingAmt) = overLimitEntries.entries.first()
+        val msg = if (totalsByDistinctNumber.size == 1) {
+            "No se puede vender un solo número con más de C$ 40 solo en un boleto (Nº $offendingNum: ${formatNetCordobas(offendingAmt)}). Agrega al menos otro número diferente de C$ 40 o más para cobrar e imprimir, o elimina la factura."
+        } else {
+            "No se puede cobrar e imprimir este boleto: el Nº $offendingNum (${formatNetCordobas(offendingAmt)}) supera C$ 40 y debe llevar como mínimo otro número diferente de C$ 40 o más en el mismo boleto, o elimina la factura."
+        }
+        return RestrictedValidationResult(
+            isValid = false,
+            message = msg,
+            appliedRuleLabel = "Bloqueo > C$ 40"
+        )
+    }
+
+    /**
      * P0 CRITICAL PROFITABILITY ENGINE — Exact Restricted Numbers Sales Rules (0–5):
      * - Permitted-first entry sequence strictly enforced.
      * - Zero standalone restricted sales permitted.
@@ -99,22 +160,22 @@ object RestrictedNumberValidator {
                     // Rule (0): 1 restricted <= 10 -> at least 1 permitted with value >= rVal
                     val qualifying = permitted.count { it.amount + 1e-6 >= rVal }
                     if (pCount >= 1 && qualifying >= 1) {
-                        RestrictedValidationResult(true, "Regla (0) cumplida: 1 restringido ≤10 + ≥1 permitido de valor ≥${"%.2f".format(rVal)}.", "Regla (0)")
+                        RestrictedValidationResult(true, "Regla (0) cumplida: 1 restringido ≤10 + ≥1 permitido de valor ≥${formatNetMoneyNumber(rVal)}.", "Regla (0)")
                     } else {
                         RestrictedValidationResult(
                             false,
-                            "Regla (0): 1 restringido ≤ C$10 requiere al menos 1 número permitido en el mismo boleto con valor ≥ ${"%.2f".format(rVal)}."
+                            "Regla (0): 1 restringido ≤ C$10 requiere al menos 1 número permitido en el mismo boleto con valor ≥ ${formatNetMoneyNumber(rVal)}."
                         )
                     }
                 } else {
                     // Rule (1): 1 restricted > 10 -> at least 2 permitted, EACH individually >= rVal
                     val qualifying = permitted.count { it.amount + 1e-6 >= rVal }
                     if (pCount >= 2 && qualifying >= 2) {
-                        RestrictedValidationResult(true, "Regla (1) cumplida: 1 restringido >10 + ≥2 permitidos (c/u ≥${"%.2f".format(rVal)}).", "Regla (1)")
+                        RestrictedValidationResult(true, "Regla (1) cumplida: 1 restringido >10 + ≥2 permitidos (c/u ≥${formatNetMoneyNumber(rVal)}).", "Regla (1)")
                     } else {
                         RestrictedValidationResult(
                             false,
-                            "Regla (1): 1 restringido > C$10 requiere mínimo 2 permitidos donde CADA UNO tenga valor ≥ ${"%.2f".format(rVal)} (actuales calificados: $qualifying/2)."
+                            "Regla (1): 1 restringido > C$10 requiere mínimo 2 permitidos donde CADA UNO tenga valor ≥ ${formatNetMoneyNumber(rVal)} (actuales calificados: $qualifying/2)."
                         )
                     }
                 }
@@ -133,11 +194,11 @@ object RestrictedNumberValidator {
                 // Rule (2): 2 restricted -> 4 permitted, EACH individually >= average of the 2 restricted
                 val qualifying = permitted.count { it.amount + 1e-6 >= restrictedAvg }
                 if (pCount >= 4 && qualifying >= 4) {
-                    RestrictedValidationResult(true, "Regla (2) cumplida: 2 restringidos + ≥4 permitidos (c/u ≥ prom. ${"%.2f".format(restrictedAvg)}).", "Regla (2)")
+                    RestrictedValidationResult(true, "Regla (2) cumplida: 2 restringidos + ≥4 permitidos (c/u ≥ prom. ${formatNetMoneyNumber(restrictedAvg)}).", "Regla (2)")
                 } else {
                     RestrictedValidationResult(
                         false,
-                        "Regla (2): 2 restringidos requieren 4 permitidos con valor individual ≥ promedio (${"%.2f".format(restrictedAvg)}) [calificados: $qualifying/4], o variante Regla (5): 2 restringidos (suma ≤26) + 3 permitidos."
+                        "Regla (2): 2 restringidos requieren 4 permitidos con valor individual ≥ promedio (${formatNetMoneyNumber(restrictedAvg)}) [calificados: $qualifying/4], o variante Regla (5): 2 restringidos (suma ≤26) + 3 permitidos."
                     )
                 }
             }
@@ -146,11 +207,11 @@ object RestrictedNumberValidator {
                 val avg = restricted.sumOf { it.amount } / 3.0
                 val qualifying = permitted.count { it.amount + 1e-6 >= avg }
                 if (pCount >= 6 && qualifying >= 6) {
-                    RestrictedValidationResult(true, "Regla (3) cumplida: 3 restringidos + ≥6 permitidos (c/u ≥ prom. ${"%.2f".format(avg)}).", "Regla (3)")
+                    RestrictedValidationResult(true, "Regla (3) cumplida: 3 restringidos + ≥6 permitidos (c/u ≥ prom. ${formatNetMoneyNumber(avg)}).", "Regla (3)")
                 } else {
                     RestrictedValidationResult(
                         false,
-                        "Regla (3): 3 restringidos requieren 6 permitidos (9 números en boleto) donde CADA UNO sea ≥ promedio (${"%.2f".format(avg)}) [calificados: $qualifying/6]."
+                        "Regla (3): 3 restringidos requieren 6 permitidos (9 números en boleto) donde CADA UNO sea ≥ promedio (${formatNetMoneyNumber(avg)}) [calificados: $qualifying/6]."
                     )
                 }
             }
@@ -159,11 +220,11 @@ object RestrictedNumberValidator {
                 val avg = restricted.sumOf { it.amount } / 4.0
                 val qualifying = permitted.count { it.amount + 1e-6 >= avg }
                 if (pCount >= 8 && qualifying >= 8) {
-                    RestrictedValidationResult(true, "Regla (4) cumplida: 4 restringidos + ≥8 permitidos (c/u ≥ prom. ${"%.2f".format(avg)}).", "Regla (4)")
+                    RestrictedValidationResult(true, "Regla (4) cumplida: 4 restringidos + ≥8 permitidos (c/u ≥ prom. ${formatNetMoneyNumber(avg)}).", "Regla (4)")
                 } else {
                     RestrictedValidationResult(
                         false,
-                        "Regla (4): 4 restringidos requieren 8 permitidos (12 números en boleto) donde CADA UNO sea ≥ promedio (${"%.2f".format(avg)}) [calificados: $qualifying/8]."
+                        "Regla (4): 4 restringidos requieren 8 permitidos (12 números en boleto) donde CADA UNO sea ≥ promedio (${formatNetMoneyNumber(avg)}) [calificados: $qualifying/8]."
                     )
                 }
             }
@@ -176,7 +237,7 @@ object RestrictedNumberValidator {
                 } else {
                     RestrictedValidationResult(
                         false,
-                        "Proporción P0: $rCount restringidos requieren mínimo $needed permitidos con valor individual ≥ promedio (${"%.2f".format(avg)})."
+                        "Proporción P0: $rCount restringidos requieren mínimo $needed permitidos con valor individual ≥ promedio (${formatNetMoneyNumber(avg)})."
                     )
                 }
             }
@@ -228,7 +289,7 @@ object RestrictedNumberValidator {
         if (cleanNum.length != 2 || cleanNum.toIntOrNull() !in 0..99 || amount <= 0.0) {
             return RestrictedValidationResult(
                 isValid = false,
-                message = "Ingrese un número válido (00-99) y un monto mayor a C$ 0.00."
+                message = "Ingrese un número válido (00-99) y un monto mayor a C$ 0."
             )
         }
         if (globalOperationsPaused) {
@@ -319,7 +380,7 @@ object RestrictedNumberValidator {
                     val available = (draw.maxRestrictedPerBuyer - (buyerPrevRestricted + currentCartRestricted)).coerceAtLeast(0.0)
                     return RestrictedValidationResult(
                         isValid = false,
-                        message = "Nº $cleanNum no agregado: supera el límite por comprador (${selectedCustomer.uniqueCode}) en números restringidos (C$ ${"%.2f".format(Locale.US, projectedBuyerRestricted)} / máx. C$ ${"%.2f".format(Locale.US, draw.maxRestrictedPerBuyer)}; disponible C$ ${"%.2f".format(Locale.US, available)})."
+                        message = "Nº $cleanNum no agregado: supera el límite por comprador (${selectedCustomer.uniqueCode}) en números restringidos (${formatNetCordobas(projectedBuyerRestricted)} / máx. ${formatNetCordobas(draw.maxRestrictedPerBuyer)}; disponible ${formatNetCordobas(available)})."
                     )
                 }
             }
@@ -339,7 +400,7 @@ object RestrictedNumberValidator {
                 val availableTicket = (booth.salesLimit - alreadyInCartForNum).coerceAtLeast(0.0)
                 return RestrictedValidationResult(
                     isValid = false,
-                    message = "Nº $cleanNum no agregado: excede el límite por número en un solo boleto en '${booth.name}' (C$ ${"%.2f".format(Locale.US, projectedInTicket)} / máx. C$ ${"%.2f".format(Locale.US, booth.salesLimit)}; disponible C$ ${"%.2f".format(Locale.US, availableTicket)})."
+                    message = "Nº $cleanNum no agregado: excede el límite por número en un solo boleto en '${booth.name}' (${formatNetCordobas(projectedInTicket)} / máx. ${formatNetCordobas(booth.salesLimit)}; disponible ${formatNetCordobas(availableTicket)})."
                 )
             }
 
@@ -348,7 +409,7 @@ object RestrictedNumberValidator {
                 val availableCustom = (customCap - (existingTenantSoldForNum + alreadyInCartForNum)).coerceAtLeast(0.0)
                 return RestrictedValidationResult(
                     isValid = false,
-                    message = "Nº $cleanNum no agregado: excede el tope manual del turno (acumulado C$ ${"%.2f".format(Locale.US, projectedTenantSoldForNum)} / máx. C$ ${"%.2f".format(Locale.US, customCap)}; disponible C$ ${"%.2f".format(Locale.US, availableCustom)})."
+                    message = "Nº $cleanNum no agregado: excede el tope manual del turno (acumulado ${formatNetCordobas(projectedTenantSoldForNum)} / máx. ${formatNetCordobas(customCap)}; disponible ${formatNetCordobas(availableCustom)})."
                 )
             }
 
@@ -363,7 +424,7 @@ object RestrictedNumberValidator {
                 val availableLocalSale = (maxLocalSale - (existingBoothSoldForNum + alreadyInCartForNum)).coerceAtLeast(0.0)
                 return RestrictedValidationResult(
                     isValid = false,
-                    message = "Nº $cleanNum no agregado: excede el tope máximo local del puesto '${booth.name}' en '${draw.name}' (premio C$ ${"%.2f".format(Locale.US, projectedBoothEqPrize)} / tope C$ ${"%.2f".format(Locale.US, localDrawPrizeCap)}; disponible para este número: C$ ${"%.2f".format(Locale.US, availableLocalSale)})."
+                    message = "Nº $cleanNum no agregado: excede el tope máximo local del puesto '${booth.name}' en '${draw.name}' (premio ${formatNetCordobas(projectedBoothEqPrize)} / tope ${formatNetCordobas(localDrawPrizeCap)}; disponible para este número: ${formatNetCordobas(availableLocalSale)})."
                 )
             }
         }
@@ -375,7 +436,7 @@ object RestrictedNumberValidator {
             val availableShiftSale = (maxShiftSale - (existingTenantSoldForNum + alreadyInCartForNum)).coerceAtLeast(0.0)
             return RestrictedValidationResult(
                 isValid = false,
-                message = "Nº $cleanNum no agregado: excede el tope máximo del turno en '${draw.name}' (premio acumulado C$ ${"%.2f".format(Locale.US, projectedShiftEqPrize)} / tope C$ ${"%.2f".format(Locale.US, draw.maxTotalRiskCap)}; disponible para este número: C$ ${"%.2f".format(Locale.US, availableShiftSale)})."
+                message = "Nº $cleanNum no agregado: excede el tope máximo del turno en '${draw.name}' (premio acumulado ${formatNetCordobas(projectedShiftEqPrize)} / tope ${formatNetCordobas(draw.maxTotalRiskCap)}; disponible para este número: ${formatNetCordobas(availableShiftSale)})."
             )
         }
 
@@ -467,7 +528,7 @@ object RestrictedNumberValidator {
                 }
             }
         }
-        return result.take(50) // safety cap per single rapid burst
+        return result.take(100) // supports full 00-99 range burst
     }
 
     /**
@@ -668,5 +729,127 @@ object RestrictedNumberValidator {
         return draws
             .filter { isDrawSellingOpen(it, nowMillis, timeZone) }
             .minByOrNull { remainingMillisUntilCutoff(it, nowMillis, timeZone) ?: Long.MAX_VALUE }
+    }
+
+    /**
+     * Mandatory shift-end numbering matrix preload lead time:
+     * Load the 00–99 numbering matrix 1 minute (60,000 ms) BEFORE the draw finishes.
+     */
+    const val SHIFT_MATRIX_PRELOAD_LEAD_MS: Long = 60_000L
+
+    /**
+     * Strict internet-server-time rule for draw finalization:
+     * A draw can ONLY be finalized by cutoff time when verified internet server time
+     * ([ServerClockState.strictOnlineServerMillis]) is available and has reached or passed
+     * `draw.cutoffTime` in the authoritative timezone. Local device time is NEVER used to
+     * finalize a draw. Explicit administrative closures (`isClosed`, `isAutoBlocked`, or
+     * `winningNumber != null`) remain honored regardless of clock sync state.
+     */
+    fun isDrawFinalizedByServerTime(
+        draw: DrawEntity,
+        serverClock: ServerClockState,
+        nowElapsedRealtimeMs: Long = ServerClockState.safeElapsedRealtime()
+    ): Boolean {
+        if (draw.isClosed || draw.isAutoBlocked || !draw.winningNumber.isNullOrBlank()) return true
+        val verifiedServerNow = serverClock.strictOnlineServerMillis(nowElapsedRealtimeMs) ?: return false
+        return !isDrawSellingOpen(draw, verifiedServerNow, serverClock.authoritativeTimeZone())
+    }
+
+    /**
+     * Returns true when [draw] has reached the shift-end numbering matrix loading threshold:
+     * 1 minute ([preloadLeadMs]) before the draw's cutoff time, or once closed/auto-blocked/winner declared.
+     */
+    fun isDrawReadyForShiftMatrixLoad(
+        draw: DrawEntity,
+        serverNowMillis: Long,
+        timeZone: TimeZone = TimeZone.getDefault(),
+        preloadLeadMs: Long = SHIFT_MATRIX_PRELOAD_LEAD_MS
+    ): Boolean {
+        if (draw.isClosed || draw.isAutoBlocked || !draw.winningNumber.isNullOrBlank()) return true
+        val remainingMs = remainingMillisUntilCutoff(draw, serverNowMillis, timeZone) ?: return false
+        return remainingMs <= preloadLeadMs
+    }
+
+    /**
+     * Returns true when an active draw is currently inside the active pre-finish matrix loading window
+     * (`0 <= remainingMs <= preloadLeadMs`, i.e., within the last 1 minute before closing).
+     */
+    fun isDrawInShiftMatrixPreloadWindow(
+        draw: DrawEntity,
+        serverNowMillis: Long,
+        timeZone: TimeZone = TimeZone.getDefault(),
+        preloadLeadMs: Long = SHIFT_MATRIX_PRELOAD_LEAD_MS
+    ): Boolean {
+        if (draw.isClosed || draw.isAutoBlocked || !draw.winningNumber.isNullOrBlank()) return false
+        val remainingMs = remainingMillisUntilCutoff(draw, serverNowMillis, timeZone) ?: return false
+        return remainingMs in 0L..preloadLeadMs
+    }
+
+    /**
+     * Strict internet-server-time rule for loading the shift-end 00–99 numbering matrix:
+     * Returns true once verified internet server time is within 1 minute ([preloadLeadMs]) before
+     * `draw.cutoffTime` (or past cutoff / closed / auto-blocked / winner declared).
+     * Local device time is NEVER used to trigger matrix loading.
+     */
+    fun isDrawReadyForShiftMatrixLoadByServerTime(
+        draw: DrawEntity,
+        serverClock: ServerClockState,
+        nowElapsedRealtimeMs: Long = ServerClockState.safeElapsedRealtime(),
+        preloadLeadMs: Long = SHIFT_MATRIX_PRELOAD_LEAD_MS
+    ): Boolean {
+        if (draw.isClosed || draw.isAutoBlocked || !draw.winningNumber.isNullOrBlank()) return true
+        val verifiedServerNow = serverClock.strictOnlineServerMillis(nowElapsedRealtimeMs) ?: return false
+        return isDrawReadyForShiftMatrixLoad(
+            draw = draw,
+            serverNowMillis = verifiedServerNow,
+            timeZone = serverClock.authoritativeTimeZone(),
+            preloadLeadMs = preloadLeadMs
+        )
+    }
+
+    /**
+     * Evaluates a draw's live status strictly against verified internet server time.
+     * If internet server time has not yet been verified, never closes the draw using the local device clock.
+     */
+    fun computeDrawLiveStatusWithServerClock(
+        draw: DrawEntity,
+        serverClock: ServerClockState,
+        nowElapsedRealtimeMs: Long = ServerClockState.safeElapsedRealtime()
+    ): DrawLiveStatus {
+        if (draw.isClosed || draw.isAutoBlocked) return DrawLiveStatus.CLOSED
+        val verifiedServerNow = serverClock.strictOnlineServerMillis(nowElapsedRealtimeMs)
+            ?: return DrawLiveStatus.ACTIVE
+        return computeDrawLiveStatus(draw, verifiedServerNow, serverClock.authoritativeTimeZone())
+    }
+
+    /**
+     * Returns true while the draw is open according to verified internet server time
+     * (never closing a draw based on the local device clock).
+     */
+    fun isDrawSellingOpenByServerClock(
+        draw: DrawEntity,
+        serverClock: ServerClockState,
+        nowElapsedRealtimeMs: Long = ServerClockState.safeElapsedRealtime()
+    ): Boolean {
+        return computeDrawLiveStatusWithServerClock(draw, serverClock, nowElapsedRealtimeMs) != DrawLiveStatus.CLOSED
+    }
+
+    /**
+     * Selects the nearest closing active draw strictly using verified internet server time.
+     * When internet time is not yet verified, avoids falsely closing draws based on the local clock.
+     */
+    fun selectNearestClosingActiveDrawByServerClock(
+        draws: List<DrawEntity>,
+        serverClock: ServerClockState,
+        nowElapsedRealtimeMs: Long = ServerClockState.safeElapsedRealtime()
+    ): DrawEntity? {
+        val verifiedServerNow = serverClock.strictOnlineServerMillis(nowElapsedRealtimeMs)
+        val tz = serverClock.authoritativeTimeZone()
+        return if (verifiedServerNow != null) {
+            selectNearestClosingActiveDraw(draws, verifiedServerNow, tz)
+        } else {
+            sortDrawsByCutoffAscending(draws.filter { !it.isClosed && !it.isAutoBlocked && it.winningNumber.isNullOrBlank() })
+                .firstOrNull()
+        }
     }
 }

@@ -23,6 +23,11 @@ import com.example.data.local.AdminDrawModificationNotificationEntity
 import com.example.data.local.UserEntity
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatMetricCard
+import com.example.ui.components.SystemNotificationKind
+import com.example.ui.components.SystemTitledPanel
+import com.example.ui.components.notificationBodyTintColor
+import com.example.ui.components.notificationHeaderColor
+import com.example.ui.components.panelHeaderContentColor
 import com.example.ui.theme.*
 import com.example.viewmodel.MainUiState
 import com.example.viewmodel.MainViewModel
@@ -99,9 +104,19 @@ private fun AdminDrawNotificationsContent(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         if (securityAndConnectivityAlerts.isNotEmpty()) {
+            val negCajaCount = securityAndConnectivityAlerts.count {
+                it.category == com.example.data.repository.SellerNegativeCajaAlertEngine.ALERT_CATEGORY_SELLER_NEGATIVE_CAJA
+            }
+            val paperCount = securityAndConnectivityAlerts.count { it.category == "PAPER_ROLL_LOW_EMERGENCY" }
             val tamperCount = securityAndConnectivityAlerts.count { it.category == "CLOCK_TIMEZONE_TAMPER" }
             val offlineCount = securityAndConnectivityAlerts.count { it.category == "NO_INTERNET_ACTIVE_USER" }
             val sectionTitle = when {
+                negCajaCount > 0 ->
+                    "PRIORIDAD • Saldo Negativo en Caja ($negCajaCount) y Alertas (${securityAndConnectivityAlerts.size})"
+                paperCount > 0 && (tamperCount > 0 || offlineCount > 0) ->
+                    "Emergencias de Papel, Seguridad y Conexión (${securityAndConnectivityAlerts.size})"
+                paperCount > 0 ->
+                    "Emergencia de Abastecimiento de Rollos ($paperCount)"
                 tamperCount > 0 && offlineCount > 0 ->
                     "Alertas de Seguridad, Reloj y Conexión (${securityAndConnectivityAlerts.size})"
                 tamperCount > 0 ->
@@ -109,51 +124,60 @@ private fun AdminDrawNotificationsContent(
                 else ->
                     "Usuarios Activos Sin Internet ($offlineCount)"
             }
-            ElevatedCard(
-                colors = CardDefaults.elevatedCardColors(containerColor = RiskRedContainer.copy(alpha = 0.55f)),
-                shape = MaterialTheme.shapes.medium,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("admin_connectivity_alerts_section")
+            val alertHeaderColor = if (negCajaCount > 0) RiskRed else notificationHeaderColor(SystemNotificationKind.ALERT)
+            SystemTitledPanel(
+                title = sectionTitle,
+                subtitle = "Registrado automáticamente en la Bitácora de Auditoría (Admin, Gerencia y Dueño)",
+                icon = when {
+                    negCajaCount > 0 -> Icons.Default.ReportProblem
+                    paperCount > 0 -> Icons.Default.WarningAmber
+                    tamperCount > 0 -> Icons.Default.GppMaybe
+                    else -> Icons.Default.WifiOff
+                },
+                headerColor = alertHeaderColor,
+                bodyContainerColor = notificationBodyTintColor(SystemNotificationKind.ALERT),
+                borderWidth = 1.9.dp,
+                modifier = Modifier.testTag("admin_connectivity_alerts_section")
             ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (tamperCount > 0) Icons.Default.GppMaybe else Icons.Default.WifiOff,
-                            contentDescription = "Alertas de seguridad y conexión",
-                            tint = RiskRed,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = sectionTitle,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = RiskRed
-                            )
-                            Text(
-                                text = "Registrado automáticamente en la Bitácora de Auditoría (Admin, Gerencia y Dueño)",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = DeepInkText.copy(alpha = 0.78f)
-                            )
-                        }
-                    }
 
                     securityAndConnectivityAlerts.forEach { alert ->
+                        val isNegativeCaja = alert.category == com.example.data.repository.SellerNegativeCajaAlertEngine.ALERT_CATEGORY_SELLER_NEGATIVE_CAJA
+                        val isDiscountDeleted = alert.category == com.example.data.repository.CajaAdminCollectionEngine.ALERT_CATEGORY_DISCOUNT_DELETED
+                        val isInvoiceDiscountChange = alert.category == com.example.data.repository.CajaAdminCollectionEngine.ALERT_CATEGORY_INVOICE_DISCOUNT_CHANGE
+                        val isPaperRoll = alert.category == "PAPER_ROLL_LOW_EMERGENCY"
                         val isClockTamper = alert.category == "CLOCK_TIMEZONE_TAMPER"
-                        val pillBg = if (isClockTamper) RestrictedPurple else RiskRed
-                        val pillIcon = if (isClockTamper) Icons.Default.GppMaybe else Icons.Default.WifiOff
-                        val pillLabel = if (isClockTamper) "ALTERACIÓN HORA / ZONA" else "SIN INTERNET"
+                        val isRedPriority = isNegativeCaja || isDiscountDeleted
+                        val pillBg = when {
+                            isRedPriority -> Color.White
+                            isInvoiceDiscountChange -> RiskAmber
+                            isPaperRoll -> RiskRed
+                            isClockTamper -> RestrictedPurple
+                            else -> RiskRed
+                        }
+                        val pillFg = if (isRedPriority) RiskRed else Color.White
+                        val pillIcon = when {
+                            isDiscountDeleted -> Icons.Default.DeleteForever
+                            isInvoiceDiscountChange -> Icons.Default.Discount
+                            isNegativeCaja -> Icons.Default.ReportProblem
+                            isPaperRoll -> Icons.Default.WarningAmber
+                            isClockTamper -> Icons.Default.GppMaybe
+                            else -> Icons.Default.WifiOff
+                        }
+                        val pillLabel = when {
+                            isDiscountDeleted -> "PRIORIDAD • DESCUENTO ELIMINADO"
+                            isInvoiceDiscountChange -> "FACTURA • CAMBIO DESCUENTO"
+                            isNegativeCaja -> "PRIORIDAD • SALDO NEGATIVO CAJA"
+                            isPaperRoll -> "EMERGENCIA ROLLOS"
+                            isClockTamper -> "ALTERACIÓN HORA / ZONA"
+                            else -> "SIN INTERNET"
+                        }
                         Surface(
-                            color = MaterialTheme.colorScheme.surface,
+                            color = if (isRedPriority) RiskRed else MaterialTheme.colorScheme.surface,
                             shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, pillBg.copy(alpha = 0.55f)),
+                            border = BorderStroke(
+                                width = if (isRedPriority) 1.8.dp else 1.dp,
+                                color = if (isRedPriority) Color.White.copy(alpha = 0.75f) else pillBg.copy(alpha = 0.55f)
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("admin_connectivity_alert_${alert.id.take(8)}")
@@ -176,48 +200,124 @@ private fun AdminDrawNotificationsContent(
                                             Icon(
                                                 imageVector = pillIcon,
                                                 contentDescription = null,
-                                                tint = Color.White,
+                                                tint = pillFg,
                                                 modifier = Modifier.size(12.dp)
                                             )
                                             Text(
                                                 text = pillLabel,
                                                 style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.Bold,
-                                                color = Color.White
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = pillFg
                                             )
                                         }
                                     }
                                     Text(
                                         text = dateTimeFormatter.format(Date(alert.createdAt)),
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = if (isRedPriority) Color.White.copy(alpha = 0.9f) else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                                 Text(
                                     text = alert.message,
                                     style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurface
+                                    fontWeight = if (isRedPriority) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isRedPriority) Color.White else MaterialTheme.colorScheme.onSurface
                                 )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
-                                ) {
-                                    FilledTonalButton(
-                                        onClick = { viewModel.resolveFraudAlert(alert) },
-                                        modifier = Modifier
-                                            .heightIn(min = 40.dp)
-                                            .testTag("admin_ack_connectivity_alert_${alert.id.take(8)}")
+                                if (isNegativeCaja) {
+                                    val coveringInvoice = uiState.coveringPayoutInvoicesByNegativeAlertId[alert.id]
+                                    val canCloseNeg = coveringInvoice != null || (uiState.currentUser?.roleEnum?.isExecutive == true)
+                                    if (coveringInvoice != null) {
+                                        Surface(
+                                            color = Color.White,
+                                            shape = RoundedCornerShape(7.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.CheckCircle,
+                                                    contentDescription = "Factura generada",
+                                                    tint = RiskGreen,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Text(
+                                                    text = "Factura ${coveringInvoice.invoiceFolio} generada para envío de dinero al vendedor. Ya puede cerrar esta alerta.",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = RiskGreen
+                                                )
+                                            }
+                                        }
+                                    } else if (!canCloseNeg) {
+                                        Surface(
+                                            color = Color.White.copy(alpha = 0.16f),
+                                            shape = RoundedCornerShape(7.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Lock,
+                                                    contentDescription = "Requiere generar factura",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Text(
+                                                    text = "Genere primero la factura de aporte al vendedor en Cobros para poder cerrar esta alerta roja.",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = Color.White
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (canCloseNeg) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.End
+                                        ) {
+                                            Button(
+                                                onClick = { viewModel.resolveFraudAlert(alert) },
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = Color.White,
+                                                    contentColor = RiskRed
+                                                ),
+                                                modifier = Modifier
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("admin_ack_connectivity_alert_${alert.id.take(8)}")
+                                            ) {
+                                                Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Cerrar alerta", fontWeight = FontWeight.ExtraBold)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End
                                     ) {
-                                        Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Marcar revisada")
+                                        FilledTonalButton(
+                                            onClick = { viewModel.resolveFraudAlert(alert) },
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("admin_ack_connectivity_alert_${alert.id.take(8)}")
+                                        ) {
+                                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Marcar revisada")
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
             }
         }
 
@@ -415,76 +515,77 @@ private fun AdminDrawNotificationCard(
 ) {
     val isUnread = !notification.isRead
     val accentColor = Color(notification.drawColorHex)
+    // Automatic header & border color by notice type: unread modification -> Gold, acknowledged -> Info Blue
+    val noticeKind = if (isUnread) SystemNotificationKind.CHANGE_MODIFICATION else SystemNotificationKind.INFO_NOTICE
+    val headerColor = notificationHeaderColor(noticeKind)
+    val onHeader = panelHeaderContentColor(headerColor)
+    val bodyTint = if (isUnread) notificationBodyTintColor(noticeKind) else MaterialTheme.colorScheme.surface
 
-    ElevatedCard(
+    Card(
         shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = if (isUnread) {
-                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.22f)
-            } else {
-                MaterialTheme.colorScheme.surface
-            }
-        ),
+        colors = CardDefaults.cardColors(containerColor = bodyTint),
+        border = BorderStroke(if (isUnread) 1.9.dp else 1.5.dp, headerColor),
+        elevation = CardDefaults.cardElevation(defaultElevation = if (isUnread) 3.dp else 1.dp),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("admin_notification_card_${notification.id}")
     ) {
-        Surface(
-            color = Color.Transparent,
-            border = if (isUnread) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)) else null,
-            shape = MaterialTheme.shapes.medium,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Automatic colored top header band separating notice header from body
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(headerColor)
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // Header: Draw Name + Status Pill
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(12.dp)
-                                .clip(CircleShape)
-                                .background(accentColor)
-                        )
-                        Column {
-                            Text(
-                                text = "Sorteo Modificado: ${notification.drawName}",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "Fecha del sorteo: $formattedDrawDate (${notification.drawDateKey})",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (isUnread) RiskAmberContainer else MaterialTheme.colorScheme.surfaceVariant
-                    ) {
+                    Box(
+                        modifier = Modifier
+                            .size(12.dp)
+                            .clip(CircleShape)
+                            .background(accentColor)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isUnread) "NUEVO" else "LEÍDA",
+                            text = "Sorteo Modificado: ${notification.drawName}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = onHeader,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "Fecha del sorteo: $formattedDrawDate (${notification.drawDateKey})",
                             style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = if (isUnread) RiskAmber else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            color = onHeader.copy(alpha = 0.86f)
                         )
                     }
                 }
+                Spacer(Modifier.width(6.dp))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = onHeader.copy(alpha = 0.2f)
+                ) {
+                    Text(
+                        text = if (isUnread) "NUEVO AVISO" else "LEÍDA",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = onHeader,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
 
                 // Winning number transition + Owner attribution
                 Surface(

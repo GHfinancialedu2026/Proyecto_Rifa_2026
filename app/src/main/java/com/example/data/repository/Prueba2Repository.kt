@@ -3,8 +3,10 @@ package com.example.data.repository
 import com.example.data.local.*
 import com.example.security.CryptoVault
 import com.example.security.SecurityConstants
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import java.util.TimeZone
 import java.util.UUID
 
@@ -32,6 +34,8 @@ data class TicketReceiptResult(
     val paymentMethod: PaymentMethod,
     val qrVerificationCode: String,
     val physicalPrinted: Boolean,
+    val printQrEnabled: Boolean = true,
+    val printRaffleNameEnabled: Boolean = true,
     val appliedPromotions: List<String>,
     val royaltyCode: String = "",
     val isLoyaltyFreeTicket: Boolean = false,
@@ -85,7 +89,35 @@ class Prueba2Repository(
     val allDeletedTicketReports: Flow<List<DeletedTicketReportEntity>> = dao.observeAllDeletedTicketReports()
     val allWinningNumberSales: Flow<List<WinningNumberSaleEntity>> = dao.observeAllWinningNumberSales()
     val allExecutiveWinningDrawSummaries: Flow<List<ExecutiveWinningDrawSummaryEntity>> = dao.observeAllExecutiveWinningDrawSummaries()
+    val allRotatorBoothAssignments: Flow<List<RotatorBoothAssignmentEntity>> = dao.observeAllRotatorBoothAssignments()
+    val allSellerNonWorkedShifts: Flow<List<SellerNonWorkedShiftEntity>> = dao.observeAllSellerNonWorkedShifts()
+    val allBoothPaperRollConfigs: Flow<List<BoothPaperRollConfigEntity>> = dao.observeAllBoothPaperRollConfigs()
+    val allPaperRollConsumptionLogs: Flow<List<PaperRollConsumptionLogEntity>> = dao.observeAllPaperRollConsumptionLogs()
+    val allAdminPaperRollAssignments: Flow<List<AdminPaperRollAssignmentEntity>> = dao.observeAllAdminPaperRollAssignments()
+    val allAdminPaperRollDistributions: Flow<List<AdminPaperRollDistributionLogEntity>> = dao.observeAllAdminPaperRollDistributions()
+    val allAdminUtileriaExpenses: Flow<List<AdminUtileriaExpenseEntity>> = dao.observeAllAdminUtileriaExpenses()
+    val allAdminBoothMessages: Flow<List<AdminBoothMessageEntity>> = dao.observeAllAdminBoothMessages()
+    val allHrHolidays: Flow<List<HrHolidayEntity>> = dao.observeAllHrHolidays()
+    val allHrBenefitOverrides: Flow<List<HrBenefitOverrideEntity>> = dao.observeAllHrBenefitOverrides()
+    val allHrContractLiquidations: Flow<List<HrContractLiquidationEntity>> = dao.observeAllHrContractLiquidations()
+    val allHrUserChangeHistory: Flow<List<HrUserChangeHistoryEntity>> = dao.observeAllHrUserChangeHistory()
+    val allHrPayrollRuns: Flow<List<HrPayrollRunEntity>> = dao.observeAllHrPayrollRuns()
+    val allHrBenefitSettlements: Flow<List<HrBenefitSettlementEntity>> = dao.observeAllHrBenefitSettlements()
+    val allHrStaffAbsences: Flow<List<HrStaffAbsenceEntity>> = dao.observeAllHrStaffAbsences()
+    val allHrLoanFundMovements: Flow<List<HrLoanFundMovementEntity>> = dao.observeAllHrLoanFundMovements()
+    val allCajaLoanFundRequests: Flow<List<CajaLoanFundRequestEntity>> = dao.observeAllCajaLoanFundRequests()
+    val allAdminPayrollVerifications: Flow<List<AdminPayrollVerificationEntity>> = dao.observeAllAdminPayrollVerifications()
+    val allCajaAdminInvoices: Flow<List<CajaAdminInvoiceEntity>> = dao.observeAllCajaAdminInvoices()
+    val allCajaInitialFundingInvoices: Flow<List<CajaInitialFundingInvoiceEntity>> = dao.observeAllCajaInitialFundingInvoices()
     val systemPreferences: Flow<SystemPreferences> = prefs.preferencesFlow
+
+    suspend fun saveUserMenuLayout(userId: String, layout: UserMenuLayoutPreferences) {
+        prefs.saveUserMenuLayout(userId, layout)
+    }
+
+    suspend fun resetUserMenuLayout(userId: String) {
+        prefs.resetUserMenuLayout(userId)
+    }
 
     suspend fun markAdminDrawNotificationRead(notificationId: String) {
         dao.markAdminDrawNotificationRead(notificationId)
@@ -93,6 +125,131 @@ class Prueba2Repository(
 
     suspend fun markAllAdminDrawNotificationsRead(adminId: String) {
         dao.markAllAdminDrawNotificationsRead(adminId)
+    }
+
+    suspend fun sendAdminBoothMessage(
+        actor: UserEntity,
+        title: String,
+        body: String,
+        category: AdminMessageCategory,
+        targetAllBooths: Boolean,
+        selectedBoothIds: Set<String>,
+        isPriority: Boolean = true,
+        serverNowMillis: Long = System.currentTimeMillis()
+    ): Result<AdminBoothMessageEntity> {
+        if (actor.roleEnum != UserRole.ADMINISTRATOR) {
+            return Result.failure(IllegalStateException("Solo un Administrador puede enviar mensajes a sus puestos."))
+        }
+        val cleanTitle = title.trim()
+        val cleanBody = body.trim()
+        if (cleanTitle.isBlank()) {
+            return Result.failure(IllegalArgumentException("Ingresa un asunto o título para el mensaje."))
+        }
+        if (cleanBody.isBlank()) {
+            return Result.failure(IllegalArgumentException("Escribe el contenido del mensaje u orientación."))
+        }
+        val adminBooths = AdminBoothMessagingEngine.resolveAdminOwnedBooths(
+            admin = actor,
+            allBooths = dao.observeAllBooths().first()
+        )
+        val validatedBooths = if (targetAllBooths) {
+            adminBooths
+        } else {
+            adminBooths.filter { it.id in selectedBoothIds }
+        }
+        if (!targetAllBooths && validatedBooths.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Selecciona al menos un puesto destino."))
+        }
+        val summary = if (targetAllBooths) {
+            if (adminBooths.isNotEmpty()) "Todos los puestos (${adminBooths.size})" else "Todos mis puestos"
+        } else {
+            validatedBooths.joinToString(", ") { it.name }
+        }
+        val entity = AdminBoothMessageEntity(
+            tenantId = actor.tenantId,
+            adminId = actor.id,
+            adminName = actor.fullName,
+            targetAllBooths = targetAllBooths,
+            targetBoothIdsCsv = if (targetAllBooths) "" else validatedBooths.joinToString(",") { it.id },
+            targetBoothNamesSummary = summary,
+            title = cleanTitle,
+            body = cleanBody,
+            category = category.name,
+            isPriority = isPriority,
+            createdAt = serverNowMillis
+        )
+        dao.upsertAdminBoothMessage(entity)
+        recordAudit(
+            actor = actor,
+            tenantId = actor.tenantId,
+            action = "ADMIN_BOOTH_MESSAGE_SENT",
+            entityType = "ADMIN_MESSAGE",
+            entityId = entity.id,
+            plainDetails = "Mensaje '${entity.title}' (${category.labelEs}) enviado a $summary"
+        )
+        return Result.success(entity)
+    }
+
+    suspend fun acknowledgeAdminBoothMessage(
+        messageId: String,
+        user: UserEntity,
+        serverNowMillis: Long = System.currentTimeMillis()
+    ): Result<AdminBoothMessageEntity> {
+        val current = dao.getAdminBoothMessageById(messageId)
+            ?: return Result.failure(IllegalArgumentException("Mensaje no encontrado."))
+        val updated = AdminBoothMessagingEngine.appendAcknowledgment(
+            message = current,
+            user = user,
+            acknowledgedAt = serverNowMillis
+        )
+        if (updated != current) {
+            dao.upsertAdminBoothMessage(updated)
+        }
+        return Result.success(updated)
+    }
+
+    suspend fun acknowledgeAllAdminBoothMessagesForUser(
+        user: UserEntity,
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Int {
+        val allMsgs = dao.observeAllAdminBoothMessages().first()
+        val tenantBooths = dao.observeBoothsByTenant(user.tenantId).first()
+        val assignments = dao.getRotatorBoothAssignmentsByTenant(user.tenantId)
+        val unread = AdminBoothMessagingEngine.messagesForSeller(
+            seller = user,
+            allMessages = allMsgs,
+            tenantBooths = tenantBooths,
+            rotatorAssignments = assignments,
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone
+        ).filter { !it.isAcknowledgedBy(user.id) }
+        unread.forEach { msg ->
+            val updated = AdminBoothMessagingEngine.appendAcknowledgment(msg, user, serverNowMillis)
+            dao.upsertAdminBoothMessage(updated)
+        }
+        return unread.size
+    }
+
+    suspend fun deleteAdminBoothMessage(
+        actor: UserEntity,
+        messageId: String
+    ): Result<Unit> {
+        val existing = dao.getAdminBoothMessageById(messageId)
+            ?: return Result.failure(IllegalArgumentException("Mensaje no encontrado."))
+        if (actor.roleEnum != UserRole.ADMINISTRATOR || existing.adminId != actor.id) {
+            return Result.failure(IllegalStateException("Solo el Administrador que envió el mensaje puede eliminarlo."))
+        }
+        dao.deleteAdminBoothMessageById(messageId)
+        recordAudit(
+            actor = actor,
+            tenantId = actor.tenantId,
+            action = "ADMIN_BOOTH_MESSAGE_DELETED",
+            entityType = "ADMIN_MESSAGE",
+            entityId = existing.id,
+            plainDetails = "Mensaje '${existing.title}' eliminado por ${actor.fullName}."
+        )
+        return Result.success(Unit)
     }
 
     suspend fun recordAudit(
@@ -152,7 +309,9 @@ class Prueba2Repository(
         }
 
         val salt = SecurityConstants.generateSalt()
-        val hash = SecurityConstants.hashPassword(password, salt)
+        val hash = withContext(Dispatchers.Default) {
+            SecurityConstants.hashPassword(password, salt)
+        }
 
         // Internal Corporate Tenant
         dao.insertTenant(
@@ -182,7 +341,7 @@ class Prueba2Repository(
         )
         dao.insertUser(owner)
 
-        // Initialize default draws, official Raffle Names catalog, default Administrators, and two default test Sellers
+        // Initialize default draws and official Raffle Names catalog (no default users seeded)
         ensureDefaultDatabaseSeeded(owner)
 
         recordAudit(
@@ -191,7 +350,7 @@ class Prueba2Repository(
             action = "OWNER_BOOTSTRAP_COMPLETE",
             entityType = "USER",
             entityId = owner.id,
-            plainDetails = "Cuenta maestra de Dueño inicializada (Cédula: ${owner.idNumber}) con PBKDF2+Salt y 2FA obligatorio. Catálogo oficial de rifas, administradores predeterminados y dos vendedores de prueba creados. Asistente inicial bloqueado."
+            plainDetails = "Cuenta maestra de Dueño inicializada (Cédula: ${owner.idNumber}) con PBKDF2+Salt y 2FA obligatorio. Catálogo oficial de rifas creado sin usuarios predeterminados. Asistente inicial bloqueado."
         )
         return Result.success(owner)
     }
@@ -199,11 +358,9 @@ class Prueba2Repository(
     /**
      * Idempotently initializes the database with:
      * 1. Internal corporate tenant, default daily draws, and official Raffle Names catalog.
-     * 2. Pre-configured default Administrator accounts (admin1 Internal, admin2 External SaaS) with generic password 123456.
-     * 3. Two pre-configured default test Seller accounts (vendedor1, vendedor2) linked by default via administrator_id
-     *    to the initial Administrator account (admin1), both with generic password 123456.
+     * No default users are seeded; the database starts with 0 users until the Owner is created via setup wizard.
      */
-    suspend fun ensureDefaultDatabaseSeeded(owner: UserEntity? = null) {
+    suspend fun ensureDefaultDatabaseSeeded(owner: UserEntity? = null) = withContext(Dispatchers.IO) {
         val existingTenants = dao.observeAllTenants().first()
         if (existingTenants.none { it.tenantId == SecurityConstants.TENANT_INTERNAL }) {
             dao.insertTenant(
@@ -217,195 +374,10 @@ class Prueba2Repository(
             )
         }
         seedDefaultDrawsForTenant(SecurityConstants.TENANT_INTERNAL)
+        existingTenants
+            .filter { it.tenantId != SecurityConstants.TENANT_INTERNAL }
+            .forEach { seedDefaultDrawsForTenant(it.tenantId) }
         seedDefaultRaffleNames(owner)
-
-        val primaryRaffle = dao.getRaffleNameByName("La Diaria")
-            ?: dao.observeAllRaffleNames().first().firstOrNull()
-        val secondaryRaffle = dao.getRaffleNameByName("Rifa Nacional")
-            ?: primaryRaffle
-
-        // 1. Pre-Configured Default Administrator #1 (Internal — Initial Administrator Account)
-        var initialAdmin = dao.getUserByUsername("admin1")
-        if (initialAdmin == null) {
-            val salt = SecurityConstants.generateSalt()
-            val hash = SecurityConstants.hashPassword("123456", salt)
-            initialAdmin = UserEntity(
-                tenantId = SecurityConstants.TENANT_INTERNAL,
-                username = "admin1",
-                fullName = "Administrador Principal",
-                idNumber = "001-100190-0001A",
-                role = UserRole.ADMINISTRATOR.name,
-                passwordHash = hash,
-                passwordSalt = salt,
-                twoFactorCode = "0000",
-                facialBiometricEnabled = false,
-                isActive = true,
-                isOfflineMode = false,
-                offlineActiveAllowed = true,
-                isExternalRental = false,
-                externalCompanyName = "",
-                maxBoothQuota = 10,
-                operationalExpensePct = 3.5,
-                compensationType = CompensationType.PERCENTAGE.name,
-                commissionPct = 8.0,
-                dailyWage = 0.0,
-                shift1Wage = 0.0,
-                shift2Wage = 0.0,
-                shift3Wage = 0.0,
-                goalBonusAmount = 0.0,
-                assignedRaffleId = primaryRaffle?.id ?: "",
-                assignedRaffleName = primaryRaffle?.name ?: "",
-                createdByUserId = owner?.id ?: "SYSTEM"
-            )
-            dao.insertUser(initialAdmin)
-            recordAudit(
-                actor = owner,
-                tenantId = SecurityConstants.TENANT_INTERNAL,
-                action = "DEFAULT_ADMIN_SEEDED",
-                entityType = "USER",
-                entityId = initialAdmin.id,
-                plainDetails = "Administrador predeterminado @admin1 (Interno) inicializado con contraseña genérica (PBKDF2+Salt), Rifa=${initialAdmin.assignedRaffleName}, Cuota=${initialAdmin.maxBoothQuota}."
-            )
-        }
-
-        // 2. Pre-Configured Default Administrator #2 (External / Rental SaaS Isolated Environment)
-        if (dao.getUserByUsername("admin2") == null) {
-            val extTenantId = "tenant_ext_default"
-            if (dao.observeAllTenants().first().none { it.tenantId == extTenantId }) {
-                dao.insertTenant(
-                    TenantEntity(
-                        tenantId = extTenantId,
-                        name = "Renta Externa Demo",
-                        isInternal = false,
-                        maxBooths = 5,
-                        isActive = true
-                    )
-                )
-            }
-            seedDefaultDrawsForTenant(extTenantId)
-            val salt = SecurityConstants.generateSalt()
-            val hash = SecurityConstants.hashPassword("123456", salt)
-            val extAdmin = UserEntity(
-                tenantId = extTenantId,
-                username = "admin2",
-                fullName = "Administrador Externo",
-                idNumber = "001-200290-0002B",
-                role = UserRole.ADMINISTRATOR.name,
-                passwordHash = hash,
-                passwordSalt = salt,
-                twoFactorCode = "0000",
-                facialBiometricEnabled = false,
-                isActive = true,
-                isOfflineMode = false,
-                offlineActiveAllowed = true,
-                isExternalRental = true,
-                externalCompanyName = "Renta Externa Demo",
-                maxBoothQuota = 5,
-                operationalExpensePct = 3.0,
-                compensationType = CompensationType.PERCENTAGE.name,
-                commissionPct = 10.0,
-                dailyWage = 0.0,
-                shift1Wage = 0.0,
-                shift2Wage = 0.0,
-                shift3Wage = 0.0,
-                goalBonusAmount = 0.0,
-                assignedRaffleId = secondaryRaffle?.id ?: "",
-                assignedRaffleName = secondaryRaffle?.name ?: "",
-                createdByUserId = owner?.id ?: "SYSTEM"
-            )
-            dao.insertUser(extAdmin)
-            recordAudit(
-                actor = owner,
-                tenantId = extTenantId,
-                action = "DEFAULT_EXTERNAL_ADMIN_SEEDED",
-                entityType = "USER",
-                entityId = extAdmin.id,
-                plainDetails = "Administrador predeterminado @admin2 (Externo / Renta SaaS) inicializado en entorno aislado con Rifa=${extAdmin.assignedRaffleName}."
-            )
-        }
-
-        // 3. Two Pre-Configured Default Test Seller Accounts linked via administrator_id to initialAdmin (password 123456)
-        if (dao.getUserByUsername("vendedor1") == null) {
-            val salt = SecurityConstants.generateSalt()
-            val hash = SecurityConstants.hashPassword("123456", salt)
-            val seller1 = UserEntity(
-                tenantId = initialAdmin.tenantId,
-                username = "vendedor1",
-                fullName = "Vendedor Prueba 1",
-                idNumber = "001-150395-0011C",
-                role = UserRole.SELLER.name,
-                passwordHash = hash,
-                passwordSalt = salt,
-                twoFactorCode = "0000",
-                facialBiometricEnabled = false,
-                isActive = true,
-                isOfflineMode = false,
-                offlineActiveAllowed = true,
-                isExternalRental = initialAdmin.isExternalRental,
-                externalCompanyName = initialAdmin.externalCompanyName,
-                compensationType = CompensationType.PERCENTAGE.name,
-                commissionPct = 10.0,
-                dailyWage = 0.0,
-                shift1Wage = 0.0,
-                shift2Wage = 0.0,
-                shift3Wage = 0.0,
-                goalBonusAmount = 0.0,
-                administratorId = initialAdmin.id,
-                assignedRaffleId = initialAdmin.assignedRaffleId,
-                assignedRaffleName = initialAdmin.assignedRaffleName,
-                createdByUserId = initialAdmin.id
-            )
-            dao.insertUser(seller1)
-            recordAudit(
-                actor = initialAdmin,
-                tenantId = initialAdmin.tenantId,
-                action = "DEFAULT_TEST_SELLER_SEEDED",
-                entityType = "USER",
-                entityId = seller1.id,
-                plainDetails = "Vendedor de prueba predeterminado @vendedor1 (Comisión 10%) inicializado con contraseña genérica y vinculado por defecto vía administrator_id=${initialAdmin.id}."
-            )
-        }
-
-        if (dao.getUserByUsername("vendedor2") == null) {
-            val salt = SecurityConstants.generateSalt()
-            val hash = SecurityConstants.hashPassword("123456", salt)
-            val seller2 = UserEntity(
-                tenantId = initialAdmin.tenantId,
-                username = "vendedor2",
-                fullName = "Vendedor Prueba 2",
-                idNumber = "001-180496-0022D",
-                role = UserRole.SELLER.name,
-                passwordHash = hash,
-                passwordSalt = salt,
-                twoFactorCode = "0000",
-                facialBiometricEnabled = false,
-                isActive = true,
-                isOfflineMode = false,
-                offlineActiveAllowed = true,
-                isExternalRental = initialAdmin.isExternalRental,
-                externalCompanyName = initialAdmin.externalCompanyName,
-                compensationType = CompensationType.FIXED.name,
-                commissionPct = 0.0,
-                dailyWage = 400.0,
-                shift1Wage = 120.0,
-                shift2Wage = 130.0,
-                shift3Wage = 150.0,
-                goalBonusAmount = 100.0,
-                administratorId = initialAdmin.id,
-                assignedRaffleId = initialAdmin.assignedRaffleId,
-                assignedRaffleName = initialAdmin.assignedRaffleName,
-                createdByUserId = initialAdmin.id
-            )
-            dao.insertUser(seller2)
-            recordAudit(
-                actor = initialAdmin,
-                tenantId = initialAdmin.tenantId,
-                action = "DEFAULT_TEST_SELLER_SEEDED",
-                entityType = "USER",
-                entityId = seller2.id,
-                plainDetails = "Vendedor de prueba predeterminado @vendedor2 (Salario Fijo C$ 400/día) inicializado con contraseña genérica y vinculado por defecto vía administrator_id=${initialAdmin.id}."
-            )
-        }
     }
 
     private suspend fun seedDefaultRaffleNames(owner: UserEntity?) {
@@ -492,11 +464,25 @@ class Prueba2Repository(
     }
 
     private suspend fun seedDefaultDrawsForTenant(tenantId: String) {
-        if (dao.observeDrawsByTenant(tenantId).first().isNotEmpty()) return
+        val existingDraws = dao.observeDrawsByTenant(tenantId).first()
+        if (existingDraws.isNotEmpty()) {
+            existingDraws.forEach { draw ->
+                val updated = when (draw.name.trim()) {
+                    "Sorteo Mañana" -> draw.copy(name = "Mañana 11AM", cutoffTime = "11:00")
+                    "Sorteo Tarde" -> draw.copy(name = "Tarde 03PM", cutoffTime = "13:00")
+                    "Sorteo Noche" -> draw.copy(name = "Noche 09 PM", cutoffTime = "21:00")
+                    else -> null
+                }
+                if (updated != null && (updated.name != draw.name || updated.cutoffTime != draw.cutoffTime)) {
+                    dao.updateDraw(updated)
+                }
+            }
+            return
+        }
         val defaults = listOf(
             DrawEntity(
                 tenantId = tenantId,
-                name = "Sorteo Mañana",
+                name = "Mañana 11AM",
                 colorHex = 0xFF0F6B7A,
                 cutoffTime = "11:00",
                 maxCapPerNumber = 0.0,
@@ -511,9 +497,9 @@ class Prueba2Repository(
             ),
             DrawEntity(
                 tenantId = tenantId,
-                name = "Sorteo Tarde",
+                name = "Tarde 03PM",
                 colorHex = 0xFFC9962B,
-                cutoffTime = "15:00",
+                cutoffTime = "13:00",
                 maxCapPerNumber = 0.0,
                 payoutMultiplier = 80.0,
                 greenThreshold = 150.0,
@@ -526,9 +512,9 @@ class Prueba2Repository(
             ),
             DrawEntity(
                 tenantId = tenantId,
-                name = "Sorteo Noche",
+                name = "Noche 09 PM",
                 colorHex = 0xFF6B3FA0,
-                cutoffTime = "23:30",
+                cutoffTime = "21:00",
                 maxCapPerNumber = 0.0,
                 payoutMultiplier = 80.0,
                 greenThreshold = 180.0,
@@ -591,16 +577,136 @@ class Prueba2Repository(
             }
         }
 
+        // System-level Seller & Rotator booth access validation
+        val sysPrefs = prefs.preferencesFlow.first()
+        if (resolvedUser.roleEnum == UserRole.SELLER) {
+            val assignedBooths = dao.observeBoothsByTenant(resolvedUser.tenantId).first()
+                .filter { it.assignedSellerId == resolvedUser.id }
+            if (assignedBooths.isEmpty()) {
+                return Result.failure(
+                    IllegalStateException(
+                        "Acceso denegado: No tienes un puesto asignado para vender en el sistema. Por favor, contacta con tu Administrador para que te asigne un puesto."
+                    )
+                )
+            }
+            val nonSuspendedBooth = assignedBooths.firstOrNull { !it.isSuspended }
+                ?: return Result.failure(
+                    IllegalStateException(
+                        "Acceso denegado: Tu puesto asignado '${assignedBooths.first().name}' se encuentra suspendido. Contacta con tu Administrador."
+                    )
+                )
+            val tenantDraws = dao.observeDrawsByTenant(resolvedUser.tenantId).first()
+            val tenantAssignments = dao.getRotatorBoothAssignmentsByTenant(resolvedUser.tenantId)
+            val activeRotatorLock = RotatorAssignmentEngine.findBlockingRotatorAssignmentForSellerNow(
+                seller = resolvedUser,
+                booth = nonSuspendedBooth,
+                assignments = tenantAssignments,
+                draws = tenantDraws,
+                serverNowMillis = System.currentTimeMillis()
+            )
+            if (activeRotatorLock != null) {
+                // Keep booth session clear so the assigned Rotator is NOT blocked during their shift,
+                // while Seller POS & ticket deletion remain strictly locked until the assignment finishes.
+                prefs.clearActiveSellerBoothSessionForSeller(resolvedUser.id)
+                recordAudit(
+                    actor = resolvedUser,
+                    tenantId = resolvedUser.tenantId,
+                    action = "SELLER_LOCKED_BY_ACTIVE_ROTATOR",
+                    entityType = "BOOTH",
+                    entityId = nonSuspendedBooth.id,
+                    plainDetails = activeRotatorLock.message
+                )
+            } else {
+                prefs.setActiveSellerBoothSession(nonSuspendedBooth.id, resolvedUser.id)
+            }
+        } else if (resolvedUser.roleEnum == UserRole.ROTATOR) {
+            val tenantBooths = dao.observeBoothsByTenant(resolvedUser.tenantId).first()
+            val tenantDrawsById = dao.observeDrawsByTenant(resolvedUser.tenantId).first().associateBy { it.id }
+            val tenantAssignments = dao.getRotatorBoothAssignmentsByTenant(resolvedUser.tenantId)
+            val nowMs = System.currentTimeMillis()
+            val liveBooths = RotatorAssignmentEngine.resolveLiveBoothsForRotator(
+                rotatorId = resolvedUser.id,
+                tenantBooths = tenantBooths,
+                assignments = tenantAssignments,
+                drawsById = tenantDrawsById,
+                serverNowMillis = nowMs
+            )
+            if (liveBooths.isNotEmpty() && liveBooths.all {
+                    RotatorAssignmentEngine.isBoothBlockedByActiveSeller(it, sysPrefs.activeSellerBoothSessions)
+                }
+            ) {
+                val blockedNames = liveBooths.joinToString(", ") { it.name }
+                recordAudit(
+                    actor = resolvedUser,
+                    tenantId = resolvedUser.tenantId,
+                    action = "ROTATOR_LOGIN_GESTION_ONLY",
+                    entityType = "SESSION",
+                    entityId = resolvedUser.id,
+                    plainDetails = "Rotador ingresó a Gestión con modo Venta bloqueado porque el vendedor titular del puesto '$blockedNames' está activo."
+                )
+            }
+        }
+
         recordAudit(
             actor = resolvedUser,
             tenantId = resolvedUser.tenantId,
-            action = method,
+            action = if (resolvedUser.roleEnum == UserRole.ROTATOR) "ROTATOR_SESSION_ACTIVE" else method,
             entityType = "SESSION",
             entityId = resolvedUser.id,
             plainDetails = "Inicio de sesión exitoso (${resolvedUser.roleEnum.labelEs})${if (resolvedUser.isOfflineMode) " [Modo Offline]" else ""}"
         )
         return Result.success(resolvedUser)
     }
+
+    private data class CreateUserSpec(
+        val actor: UserEntity,
+        val username: String,
+        val fullName: String,
+        val idNumber: String,
+        val whatsappContact: String = "",
+        val password: String,
+        val role: UserRole,
+        val isExternalRental: Boolean,
+        val externalTenantName: String,
+        val maxBoothQuota: Int,
+        val maxRotatorsQuota: Int,
+        val operationalExpensePct: Double,
+        val isOfflineMode: Boolean,
+        val compensationType: CompensationType,
+        val fixedSalaryPeriod: FixedSalaryPeriod = FixedSalaryPeriod.STANDARD,
+        val commissionPct: Double,
+        val monthlyFixedSalary: Double,
+        val biweeklyFixedSalary: Double = 0.0,
+        val dailyWage: Double,
+        val shift1Wage: Double,
+        val shift2Wage: Double,
+        val shift3Wage: Double,
+        val goalBonusAmount: Double,
+        val facialBiometricEnabled: Boolean,
+        val assignedAdministratorId: String,
+        val assignedRaffleId: String
+    )
+
+    private data class ResolvedCreateUserCompensation(
+        val fixedSalaryPeriod: FixedSalaryPeriod,
+        val commissionPct: Double,
+        val monthlyFixedSalary: Double,
+        val biweeklyFixedSalary: Double,
+        val shift1Wage: Double,
+        val shift2Wage: Double,
+        val shift3Wage: Double,
+        val dailyWage: Double,
+        val goalBonusAmount: Double
+    )
+
+    private data class ResolvedUserHierarchy(
+        val resolvedAdminId: String,
+        val resolvedRaffleId: String,
+        val resolvedRaffleName: String,
+        val targetTenantId: String,
+        val inheritedExternal: Boolean,
+        val inheritedCompanyName: String
+    )
 
     // --- 3. User & Multi-Tenant Management ---
     suspend fun createUser(
@@ -613,10 +719,12 @@ class Prueba2Repository(
         isExternalRental: Boolean = false,
         externalTenantName: String = "",
         maxBoothQuota: Int = 5,
+        maxRotatorsQuota: Int = 1,
         operationalExpensePct: Double = 3.0,
         isOfflineMode: Boolean = false,
         compensationType: CompensationType = CompensationType.PERCENTAGE,
         commissionPct: Double = 10.0,
+        monthlyFixedSalary: Double = 0.0,
         dailyWage: Double = 0.0,
         shift1Wage: Double = 0.0,
         shift2Wage: Double = 0.0,
@@ -624,95 +732,265 @@ class Prueba2Repository(
         goalBonusAmount: Double = 0.0,
         facialBiometricEnabled: Boolean = false,
         assignedAdministratorId: String = "",
-        assignedRaffleId: String = ""
+        assignedRaffleId: String = "",
+        whatsappContact: String = "",
+        fixedSalaryPeriod: FixedSalaryPeriod = FixedSalaryPeriod.STANDARD,
+        biweeklyFixedSalary: Double = 0.0
     ): Result<UserEntity> {
-        // Strict RBAC validation
+        val spec = CreateUserSpec(
+            actor = actor,
+            username = username,
+            fullName = fullName,
+            idNumber = idNumber,
+            whatsappContact = whatsappContact,
+            password = password,
+            role = role,
+            isExternalRental = isExternalRental,
+            externalTenantName = externalTenantName,
+            maxBoothQuota = maxBoothQuota,
+            maxRotatorsQuota = maxRotatorsQuota,
+            operationalExpensePct = operationalExpensePct,
+            isOfflineMode = isOfflineMode,
+            compensationType = compensationType,
+            fixedSalaryPeriod = fixedSalaryPeriod,
+            commissionPct = commissionPct,
+            monthlyFixedSalary = monthlyFixedSalary,
+            biweeklyFixedSalary = biweeklyFixedSalary,
+            dailyWage = dailyWage,
+            shift1Wage = shift1Wage,
+            shift2Wage = shift2Wage,
+            shift3Wage = shift3Wage,
+            goalBonusAmount = goalBonusAmount,
+            facialBiometricEnabled = facialBiometricEnabled,
+            assignedAdministratorId = assignedAdministratorId,
+            assignedRaffleId = assignedRaffleId
+        )
+        return createUserInternal(spec)
+    }
+
+    private fun normalizeIdNumber(raw: String): String =
+        raw.filter { it.isLetterOrDigit() }.uppercase(java.util.Locale.US)
+
+    private fun validateCreateUserInputs(spec: CreateUserSpec): Result<Unit> {
+        val actor = spec.actor
+        val role = spec.role
         if (role == UserRole.OWNER) {
             return Result.failure(IllegalStateException("Solo puede existir la cuenta maestra del Dueño."))
+        }
+        if (role == UserRole.MANAGEMENT) {
+            return Result.failure(IllegalStateException("No está permitido crear usuarios de tipo Gerente."))
         }
         if (actor.roleEnum == UserRole.ADMINISTRATOR && role !in listOf(UserRole.SELLER, UserRole.ROTATOR)) {
             return Result.failure(IllegalStateException("Un Administrador solo puede crear cuentas de Vendedor o Rotador/Suplente."))
         }
+        if (actor.roleEnum == UserRole.ADMINISTRATOR && spec.compensationType != CompensationType.PERCENTAGE) {
+            return Result.failure(
+                IllegalStateException("Normativa: Un Administrador solo puede agregar usuarios por Comisión %. Los usuarios de Salario Fijo únicamente pueden ser creados por Gerencia o Dueño.")
+            )
+        }
+        if (actor.roleEnum.isExecutive && role.isStandardSeller && spec.assignedAdministratorId.isBlank()) {
+            return Result.failure(
+                IllegalArgumentException("Debe seleccionar un Administrador con cupo disponible para asignar este ${role.labelEs}.")
+            )
+        }
         if (actor.roleEnum !in listOf(UserRole.OWNER, UserRole.MANAGEMENT, UserRole.ADMINISTRATOR)) {
             return Result.failure(IllegalStateException("Su rol no tiene permisos para crear usuarios."))
         }
-        if (isOfflineMode && !role.isStandardSeller) {
+        if (spec.isOfflineMode && !role.isStandardSeller) {
             return Result.failure(IllegalStateException("Normativa: El modo Offline está restringido exclusivamente a Vendedores y Rotadores/Suplentes."))
         }
-        if (fullName.trim().length < 2) {
+        if (spec.fullName.trim().length < 2) {
             return Result.failure(IllegalArgumentException("El nombre completo del usuario es obligatorio."))
         }
-        if (idNumber.trim().length < 4) {
+        if (spec.idNumber.trim().length < 4) {
             return Result.failure(IllegalArgumentException("El número de cédula/identificación es obligatorio (mín. 4 caracteres)."))
         }
-        if (username.trim().length < 3 || password.length < 6) {
+        if (spec.username.trim().length < 3 || spec.password.length < 6) {
             return Result.failure(IllegalArgumentException("Usuario (mín. 3 chars) y contraseña (mín. 6 chars) son obligatorios."))
         }
-        if (dao.getUserByUsername(username.trim()) != null) {
-            return Result.failure(IllegalArgumentException("El nombre de usuario '${username.trim()}' ya existe."))
-        }
+        return Result.success(Unit)
+    }
 
-        // Strict Mutual Exclusivity of Compensation Type Fields
-        val effCommPct: Double
-        val effS1: Double
-        val effS2: Double
-        val effS3: Double
-        val effDaily: Double
-        val effBonus: Double
-        when (compensationType) {
+    private fun resolveCreateUserCompensation(spec: CreateUserSpec): Result<ResolvedCreateUserCompensation> {
+        return when (spec.compensationType) {
             CompensationType.PERCENTAGE -> {
-                if (commissionPct <= 0.0 || commissionPct > 50.0) {
-                    return Result.failure(IllegalArgumentException("Tipo Comisión % seleccionado: ingrese un porcentaje válido mayor a 0% y hasta 50%."))
+                if (spec.commissionPct <= 0.0 || spec.commissionPct > 50.0) {
+                    Result.failure(IllegalArgumentException("Tipo Comisión % seleccionado: ingrese un porcentaje válido mayor a 0% y hasta 50%."))
+                } else {
+                    Result.success(
+                        ResolvedCreateUserCompensation(
+                            fixedSalaryPeriod = FixedSalaryPeriod.STANDARD,
+                            commissionPct = spec.commissionPct,
+                            monthlyFixedSalary = 0.0,
+                            biweeklyFixedSalary = 0.0,
+                            shift1Wage = 0.0,
+                            shift2Wage = 0.0,
+                            shift3Wage = 0.0,
+                            dailyWage = 0.0,
+                            goalBonusAmount = 0.0
+                        )
+                    )
                 }
-                effCommPct = commissionPct
-                effS1 = 0.0
-                effS2 = 0.0
-                effS3 = 0.0
-                effDaily = 0.0
-                effBonus = 0.0
             }
             CompensationType.FIXED -> {
-                val cS1 = shift1Wage.coerceAtLeast(0.0)
-                val cS2 = shift2Wage.coerceAtLeast(0.0)
-                val cS3 = shift3Wage.coerceAtLeast(0.0)
-                val sumShifts = cS1 + cS2 + cS3
-                val resolvedDaily = if (sumShifts > 0.0) sumShifts else dailyWage.coerceAtLeast(0.0)
-                if (resolvedDaily <= 0.0) {
-                    return Result.failure(IllegalArgumentException("Tipo Salario Fijo seleccionado: ingrese un monto de salario diario/por sorteo mayor a C$ 0."))
+                if (spec.fixedSalaryPeriod == FixedSalaryPeriod.BIWEEKLY) {
+                    val resolvedBiweekly = spec.biweeklyFixedSalary.coerceAtLeast(0.0)
+                    if (resolvedBiweekly <= 0.0) {
+                        Result.failure(IllegalArgumentException("Tipo Salario Fijo Quincenal seleccionado: ingrese un monto quincenal mayor a C$ 0."))
+                    } else {
+                        val dailyEquiv = kotlin.math.round((resolvedBiweekly / 15.0) * 100.0) / 100.0
+                        val cS1: Double
+                        val cS2: Double
+                        val cS3: Double
+                        if (spec.role.isStandardSeller) {
+                            val rawS1 = spec.shift1Wage.coerceAtLeast(0.0)
+                            val rawS2 = spec.shift2Wage.coerceAtLeast(0.0)
+                            val rawS3 = spec.shift3Wage.coerceAtLeast(0.0)
+                            if (rawS1 + rawS2 + rawS3 > 0.0) {
+                                cS1 = rawS1
+                                cS2 = rawS2
+                                cS3 = rawS3
+                            } else {
+                                cS1 = kotlin.math.round((dailyEquiv * 0.30) * 100.0) / 100.0
+                                cS2 = kotlin.math.round((dailyEquiv * 0.30) * 100.0) / 100.0
+                                cS3 = kotlin.math.round(((dailyEquiv - cS1 - cS2).coerceAtLeast(0.0)) * 100.0) / 100.0
+                            }
+                        } else {
+                            cS1 = 0.0
+                            cS2 = 0.0
+                            cS3 = 0.0
+                        }
+                        Result.success(
+                            ResolvedCreateUserCompensation(
+                                fixedSalaryPeriod = FixedSalaryPeriod.BIWEEKLY,
+                                commissionPct = 0.0,
+                                monthlyFixedSalary = 0.0,
+                                biweeklyFixedSalary = resolvedBiweekly,
+                                shift1Wage = cS1,
+                                shift2Wage = cS2,
+                                shift3Wage = cS3,
+                                dailyWage = dailyEquiv,
+                                goalBonusAmount = spec.goalBonusAmount.coerceAtLeast(0.0)
+                            )
+                        )
+                    }
+                } else if (spec.role.isStandardSeller) {
+                    val cS1 = spec.shift1Wage.coerceAtLeast(0.0)
+                    val cS2 = spec.shift2Wage.coerceAtLeast(0.0)
+                    val cS3 = spec.shift3Wage.coerceAtLeast(0.0)
+                    val sumShifts = cS1 + cS2 + cS3
+                    val resolvedDaily = if (sumShifts > 0.0) sumShifts else spec.dailyWage.coerceAtLeast(0.0)
+                    if (resolvedDaily <= 0.0) {
+                        Result.failure(IllegalArgumentException("Tipo Salario Fijo seleccionado: ingrese un monto de salario diario/por sorteo mayor a C$ 0."))
+                    } else {
+                        Result.success(
+                            ResolvedCreateUserCompensation(
+                                fixedSalaryPeriod = FixedSalaryPeriod.STANDARD,
+                                commissionPct = 0.0,
+                                monthlyFixedSalary = 0.0,
+                                biweeklyFixedSalary = 0.0,
+                                shift1Wage = cS1,
+                                shift2Wage = cS2,
+                                shift3Wage = cS3,
+                                dailyWage = resolvedDaily,
+                                goalBonusAmount = spec.goalBonusAmount.coerceAtLeast(0.0)
+                            )
+                        )
+                    }
+                } else {
+                    val resolvedMonthly = spec.monthlyFixedSalary.coerceAtLeast(0.0)
+                    if (resolvedMonthly <= 0.0) {
+                        Result.failure(IllegalArgumentException("Tipo Salario Fijo para ${spec.role.labelEs}: ingrese un monto de salario mensual mayor a C$ 0."))
+                    } else {
+                        Result.success(
+                            ResolvedCreateUserCompensation(
+                                fixedSalaryPeriod = FixedSalaryPeriod.STANDARD,
+                                commissionPct = 0.0,
+                                monthlyFixedSalary = resolvedMonthly,
+                                biweeklyFixedSalary = 0.0,
+                                shift1Wage = 0.0,
+                                shift2Wage = 0.0,
+                                shift3Wage = 0.0,
+                                dailyWage = resolvedMonthly / 30.0,
+                                goalBonusAmount = spec.goalBonusAmount.coerceAtLeast(0.0)
+                            )
+                        )
+                    }
                 }
-                effCommPct = 0.0
-                effS1 = cS1
-                effS2 = cS2
-                effS3 = cS3
-                effDaily = resolvedDaily
-                effBonus = goalBonusAmount.coerceAtLeast(0.0)
             }
+        }
+    }
+
+    private suspend fun checkAdminUserCreationQuota(spec: CreateUserSpec): Result<Unit> {
+        val actor = spec.actor
+        val role = spec.role
+        if (!role.isStandardSeller) return Result.success(Unit)
+
+        val targetAdmin: UserEntity = when {
+            actor.roleEnum == UserRole.ADMINISTRATOR -> actor
+            actor.roleEnum.isExecutive -> {
+                val adminId = spec.assignedAdministratorId.trim()
+                val found = if (adminId.isNotBlank()) dao.getUserById(adminId) else null
+                if (found == null || found.roleEnum != UserRole.ADMINISTRATOR || !found.isActive || found.isLiquidated) {
+                    return Result.failure(
+                        IllegalArgumentException("Debe seleccionar un Administrador activo para asignar este ${role.labelEs}.")
+                    )
+                }
+                found
+            }
+            else -> return Result.success(Unit)
         }
 
-        // Enforce 1:1 seller/booth quota parity for Administrators
-        if (actor.roleEnum == UserRole.ADMINISTRATOR && role in listOf(UserRole.SELLER, UserRole.ROTATOR)) {
-            val createdCount = dao.countSellersCreatedByAdmin(actor.id)
-            if (createdCount >= actor.maxBoothQuota) {
-                return Result.failure(
-                    IllegalStateException("Cuota máxima alcanzada ($createdCount/${actor.maxBoothQuota} vendedores). Solicite ampliación a Gerencia o Dueño.")
-                )
+        return when (role) {
+            UserRole.SELLER -> {
+                val activeSellers = dao.countRegularSellersCreatedByAdmin(targetAdmin.id)
+                val occupiedBooths = dao.countOccupiedBoothsByAdmin(targetAdmin.id)
+                val effectiveUsedSlots = maxOf(activeSellers, occupiedBooths)
+                if (targetAdmin.maxBoothQuota <= 0 || effectiveUsedSlots >= targetAdmin.maxBoothQuota) {
+                    val denialMessage = if (actor.roleEnum.isExecutive && spec.compensationType == CompensationType.FIXED) {
+                        "Registro denegado: El administrador ${targetAdmin.fullName} no tiene espacio disponible para asignar un vendedor ($effectiveUsedSlots/${targetAdmin.maxBoothQuota} ocupados). No se permite agregar un vendedor de pago fijo para evitar incluirlo en nómina sin asignación activa."
+                    } else {
+                        "Tope máximo de vendedores alcanzado para ${targetAdmin.fullName} ($effectiveUsedSlots/${targetAdmin.maxBoothQuota}). No se pueden asignar más vendedores hasta ampliar su cuota."
+                    }
+                    Result.failure(IllegalStateException(denialMessage))
+                } else {
+                    Result.success(Unit)
+                }
             }
+            UserRole.ROTATOR -> {
+                val createdRotators = dao.countRotatorsCreatedByAdmin(targetAdmin.id)
+                if (targetAdmin.maxRotatorsQuota <= 0 || createdRotators >= targetAdmin.maxRotatorsQuota) {
+                    Result.failure(
+                        IllegalStateException(
+                            "Tope máximo de rotadores alcanzado para ${targetAdmin.fullName} ($createdRotators/${targetAdmin.maxRotatorsQuota}). No se pueden asignar más rotadores hasta ampliar su cuota."
+                        )
+                    )
+                } else {
+                    Result.success(Unit)
+                }
+            }
+            else -> Result.success(Unit)
         }
+    }
+
+    private suspend fun resolveUserHierarchyAndTenant(spec: CreateUserSpec): Result<ResolvedUserHierarchy> {
+        val actor = spec.actor
+        val role = spec.role
 
         // Automatic default Administrator ID binding for Sellers & Rotators
         val resolvedAdminId = when {
             actor.roleEnum == UserRole.ADMINISTRATOR && role.isStandardSeller -> actor.id
-            role.isStandardSeller -> assignedAdministratorId.trim()
+            role.isStandardSeller -> spec.assignedAdministratorId.trim()
             else -> ""
         }
-        val linkedAdmin = if (resolvedAdminId.isNotBlank()) dao.getUserById(resolvedAdminId) else null
+        val linkedAdmin: UserEntity? = if (resolvedAdminId.isNotBlank()) dao.getUserById(resolvedAdminId) else null
 
         // Mandatory Raffle Assignment for Administrator Accounts & Inheritance to Downstream Hierarchy
         val resolvedRaffleId: String
         val resolvedRaffleName: String
         when {
             role == UserRole.ADMINISTRATOR -> {
-                val raffle = if (assignedRaffleId.isNotBlank()) dao.getRaffleNameById(assignedRaffleId.trim()) else null
+                val raffle = if (spec.assignedRaffleId.isNotBlank()) dao.getRaffleNameById(spec.assignedRaffleId.trim()) else null
                 if (raffle == null) {
                     return Result.failure(
                         IllegalArgumentException("Normativa: Al crear un Administrador es obligatorio seleccionar y asignar un Nombre de Rifa del catálogo oficial.")
@@ -740,15 +1018,15 @@ class Prueba2Repository(
         val inheritedExternal: Boolean
         val inheritedCompanyName: String
         when {
-            role == UserRole.ADMINISTRATOR && isExternalRental && actor.roleEnum.isExecutive -> {
+            role == UserRole.ADMINISTRATOR && spec.isExternalRental && actor.roleEnum.isExecutive -> {
                 val newTenantId = "tenant_ext_${UUID.randomUUID().toString().take(8)}"
-                val companyTitle = externalTenantName.trim().ifBlank { "Renta SaaS: ${fullName.trim()}" }
+                val companyTitle = spec.externalTenantName.trim().ifBlank { "Renta SaaS: ${spec.fullName.trim()}" }
                 dao.insertTenant(
                     TenantEntity(
                         tenantId = newTenantId,
                         name = companyTitle,
                         isInternal = false,
-                        maxBooths = maxBoothQuota.coerceAtLeast(1),
+                        maxBooths = spec.maxBoothQuota.coerceAtLeast(1),
                         isActive = true
                     )
                 )
@@ -758,13 +1036,11 @@ class Prueba2Repository(
                 inheritedCompanyName = companyTitle
             }
             actor.roleEnum == UserRole.ADMINISTRATOR -> {
-                // Automatic inheritance from creating Administrator (Internal or External)
                 targetTenantId = actor.tenantId
                 inheritedExternal = actor.isExternalRental
                 inheritedCompanyName = actor.externalCompanyName
             }
             linkedAdmin != null -> {
-                // Automatic inheritance from assigned Administrator (when created by Management/Owner)
                 targetTenantId = linkedAdmin.tenantId
                 inheritedExternal = linkedAdmin.isExternalRental
                 inheritedCompanyName = linkedAdmin.externalCompanyName
@@ -776,50 +1052,111 @@ class Prueba2Repository(
             }
         }
 
+        return Result.success(
+            ResolvedUserHierarchy(
+                resolvedAdminId = resolvedAdminId,
+                resolvedRaffleId = resolvedRaffleId,
+                resolvedRaffleName = resolvedRaffleName,
+                targetTenantId = targetTenantId,
+                inheritedExternal = inheritedExternal,
+                inheritedCompanyName = inheritedCompanyName
+            )
+        )
+    }
+
+    private suspend fun createUserInternal(spec: CreateUserSpec): Result<UserEntity> {
+        val inputValidation = validateCreateUserInputs(spec)
+        if (inputValidation.isFailure) {
+            return Result.failure(inputValidation.exceptionOrNull() ?: IllegalArgumentException("Datos de usuario inválidos."))
+        }
+        if (dao.getUserByUsername(spec.username.trim()) != null) {
+            return Result.failure(IllegalArgumentException("El nombre de usuario '${spec.username.trim()}' ya existe."))
+        }
+        val normalizedId = normalizeIdNumber(spec.idNumber)
+        if (normalizedId.isNotEmpty()) {
+            val existingById = dao.getUserByNormalizedIdNumber(normalizedId)
+            if (existingById != null) {
+                return Result.failure(
+                    IllegalArgumentException(
+                        "Ya existe un usuario registrado con el número de cédula '${spec.idNumber.trim()}' (@${existingById.username} - ${existingById.fullName}). No se permiten cédulas duplicadas."
+                    )
+                )
+            }
+        }
+
+        val compResult = resolveCreateUserCompensation(spec)
+        if (compResult.isFailure) {
+            return Result.failure(compResult.exceptionOrNull() ?: IllegalArgumentException("Compensación inválida."))
+        }
+        val comp = compResult.getOrThrow()
+
+        val quotaResult = checkAdminUserCreationQuota(spec)
+        if (quotaResult.isFailure) {
+            return Result.failure(quotaResult.exceptionOrNull() ?: IllegalStateException("Cuota máxima alcanzada."))
+        }
+
+        val hierarchyResult = resolveUserHierarchyAndTenant(spec)
+        if (hierarchyResult.isFailure) {
+            return Result.failure(hierarchyResult.exceptionOrNull() ?: IllegalArgumentException("Error resolviendo jerarquía."))
+        }
+        val hierarchy = hierarchyResult.getOrThrow()
+
         val salt = SecurityConstants.generateSalt()
-        val hash = SecurityConstants.hashPassword(password, salt)
-        val effectiveOffline = isOfflineMode && role.isStandardSeller
+        val hash = SecurityConstants.hashPassword(spec.password, salt)
+        val effectiveOffline = spec.isOfflineMode && spec.role.isStandardSeller
         val deviceId = if (effectiveOffline) cryptoVault.getBoundDeviceId() else ""
 
+        val sanitizedWhatsapp = spec.whatsappContact.filter { it.isDigit() }.take(15)
         val newUser = UserEntity(
-            tenantId = targetTenantId,
-            username = username.trim(),
-            fullName = fullName.trim(),
-            idNumber = idNumber.trim(),
-            role = role.name,
+            tenantId = hierarchy.targetTenantId,
+            username = spec.username.trim(),
+            fullName = spec.fullName.trim(),
+            idNumber = spec.idNumber.trim(),
+            whatsappContact = sanitizedWhatsapp,
+            role = spec.role.name,
             passwordHash = hash,
             passwordSalt = salt,
             twoFactorCode = "0000",
-            facialBiometricEnabled = facialBiometricEnabled,
+            facialBiometricEnabled = spec.facialBiometricEnabled,
             isActive = true,
             isOfflineMode = effectiveOffline,
             offlineActiveAllowed = true,
             boundDeviceId = deviceId,
-            isExternalRental = inheritedExternal,
-            externalCompanyName = inheritedCompanyName,
-            maxBoothQuota = maxBoothQuota.coerceAtLeast(1),
-            operationalExpensePct = operationalExpensePct.coerceIn(0.0, 50.0),
-            compensationType = compensationType.name,
-            commissionPct = effCommPct,
-            dailyWage = effDaily,
-            shift1Wage = effS1,
-            shift2Wage = effS2,
-            shift3Wage = effS3,
-            goalBonusAmount = effBonus,
-            administratorId = resolvedAdminId,
-            assignedRaffleId = resolvedRaffleId,
-            assignedRaffleName = resolvedRaffleName,
-            createdByUserId = actor.id
+            isExternalRental = hierarchy.inheritedExternal,
+            externalCompanyName = hierarchy.inheritedCompanyName,
+            maxBoothQuota = spec.maxBoothQuota.coerceAtLeast(1),
+            maxRotatorsQuota = spec.maxRotatorsQuota.coerceAtLeast(0),
+            operationalExpensePct = spec.operationalExpensePct.coerceIn(0.0, 50.0),
+            compensationType = spec.compensationType.name,
+            fixedSalaryPeriod = comp.fixedSalaryPeriod.name,
+            commissionPct = comp.commissionPct,
+            monthlyFixedSalary = comp.monthlyFixedSalary,
+            biweeklyFixedSalary = comp.biweeklyFixedSalary,
+            dailyWage = comp.dailyWage,
+            shift1Wage = comp.shift1Wage,
+            shift2Wage = comp.shift2Wage,
+            shift3Wage = comp.shift3Wage,
+            goalBonusAmount = comp.goalBonusAmount,
+            administratorId = hierarchy.resolvedAdminId,
+            assignedRaffleId = hierarchy.resolvedRaffleId,
+            assignedRaffleName = hierarchy.resolvedRaffleName,
+            createdByUserId = spec.actor.id
         )
         dao.insertUser(newUser)
 
+        val salaryAuditDetail = when {
+            spec.compensationType == CompensationType.PERCENTAGE -> "Com=${comp.commissionPct}%"
+            comp.fixedSalaryPeriod == FixedSalaryPeriod.BIWEEKLY -> "SalarioQuincenal=C$ ${comp.biweeklyFixedSalary}"
+            spec.role.isStandardSeller -> "FijoDiario=C$ ${comp.dailyWage}"
+            else -> "SalarioMensual=C$ ${comp.monthlyFixedSalary}"
+        }
         recordAudit(
-            actor = actor,
-            tenantId = targetTenantId,
+            actor = spec.actor,
+            tenantId = hierarchy.targetTenantId,
             action = "USER_CREATED",
             entityType = "USER",
             entityId = newUser.id,
-            plainDetails = "Usuario ${newUser.username} (${role.labelEs}) creado. Cédula=${newUser.idNumber}, Pago=${compensationType.labelEs} (Com=${effCommPct}%, Fijo=C$ $effDaily), Rifa=${resolvedRaffleName.ifBlank { "N/A" }}, Clasificación=${if (inheritedExternal) "EXTERNO ($inheritedCompanyName)" else "INTERNO"}, Cuota=$maxBoothQuota, Offline=$effectiveOffline, VinculaciónPorDefecto administrator_id=${resolvedAdminId.ifBlank { "N/A" }}"
+            plainDetails = "Usuario ${newUser.username} (${spec.role.labelEs}) creado. Cédula=${newUser.idNumber}, WhatsApp=${newUser.whatsappContact.ifBlank { "N/A" }}, Pago=${newUser.compensationDisplayLabel} ($salaryAuditDetail), Rifa=${hierarchy.resolvedRaffleName.ifBlank { "N/A" }}, Clasificación=${if (hierarchy.inheritedExternal) "EXTERNO (${hierarchy.inheritedCompanyName})" else "INTERNO"}, CuotaPuestos=${spec.maxBoothQuota}, CuotaRotadores=${spec.maxRotatorsQuota}, Offline=$effectiveOffline, VinculaciónPorDefecto administrator_id=${hierarchy.resolvedAdminId.ifBlank { "N/A" }}"
         )
         return Result.success(newUser)
     }
@@ -836,6 +1173,7 @@ class Prueba2Repository(
         role: UserRole,
         compensationType: CompensationType,
         commissionPct: Double,
+        monthlyFixedSalary: Double = target.monthlyFixedSalary,
         shift1Wage: Double,
         shift2Wage: Double,
         shift3Wage: Double,
@@ -843,7 +1181,11 @@ class Prueba2Repository(
         newPassword: String,
         facialBiometricEnabled: Boolean,
         assignedRaffleId: String = target.assignedRaffleId,
-        twoFactorCode: String
+        maxRotatorsQuota: Int = target.maxRotatorsQuota,
+        twoFactorCode: String,
+        whatsappContact: String = target.whatsappContact,
+        fixedSalaryPeriod: FixedSalaryPeriod = target.fixedSalaryPeriodEnum,
+        biweeklyFixedSalary: Double = target.biweeklyFixedSalary
     ): Result<UserEntity> {
         if (actor.roleEnum != UserRole.OWNER) {
             return Result.failure(
@@ -859,6 +1201,17 @@ class Prueba2Repository(
         if (idNumber.trim().length < 4) {
             return Result.failure(IllegalArgumentException("El número de cédula/identificación es obligatorio (mín. 4 caracteres)."))
         }
+        val normalizedEditId = normalizeIdNumber(idNumber)
+        if (normalizedEditId.isNotEmpty()) {
+            val existingById = dao.getUserByNormalizedIdNumber(normalizedEditId, excludeUserId = target.id)
+            if (existingById != null) {
+                return Result.failure(
+                    IllegalArgumentException(
+                        "Ya existe otro usuario registrado con el número de cédula '${idNumber.trim()}' (@${existingById.username} - ${existingById.fullName}). No se permiten cédulas duplicadas."
+                    )
+                )
+            }
+        }
         if (newPassword.isNotBlank() && newPassword.length < 6) {
             return Result.failure(IllegalArgumentException("La nueva contraseña debe tener al menos 6 caracteres."))
         }
@@ -872,7 +1225,10 @@ class Prueba2Repository(
         }
 
         // Strict Mutual Exclusivity of Compensation Type Fields
+        val effPeriod: FixedSalaryPeriod
         val effCommPct: Double
+        val effMonthlySalary: Double
+        val effBiweeklySalary: Double
         val effS1: Double
         val effS2: Double
         val effS3: Double
@@ -883,7 +1239,10 @@ class Prueba2Repository(
                 if (commissionPct <= 0.0 || commissionPct > 50.0) {
                     return Result.failure(IllegalArgumentException("Tipo Comisión % seleccionado: ingrese un porcentaje válido mayor a 0% y hasta 50%."))
                 }
+                effPeriod = FixedSalaryPeriod.STANDARD
                 effCommPct = commissionPct
+                effMonthlySalary = 0.0
+                effBiweeklySalary = 0.0
                 effS1 = 0.0
                 effS2 = 0.0
                 effS3 = 0.0
@@ -891,19 +1250,68 @@ class Prueba2Repository(
                 effBonus = 0.0
             }
             CompensationType.FIXED -> {
-                val cS1 = shift1Wage.coerceAtLeast(0.0)
-                val cS2 = shift2Wage.coerceAtLeast(0.0)
-                val cS3 = shift3Wage.coerceAtLeast(0.0)
-                val sumShifts = cS1 + cS2 + cS3
-                if (sumShifts <= 0.0) {
-                    return Result.failure(IllegalArgumentException("Tipo Salario Fijo seleccionado: ingrese al menos un sorteo con monto mayor a C$ 0."))
+                if (fixedSalaryPeriod == FixedSalaryPeriod.BIWEEKLY) {
+                    val resolvedBiweekly = biweeklyFixedSalary.coerceAtLeast(0.0)
+                    if (resolvedBiweekly <= 0.0) {
+                        return Result.failure(IllegalArgumentException("Tipo Salario Fijo Quincenal activo: ingrese un monto quincenal mayor a C$ 0."))
+                    }
+                    val dailyEquiv = kotlin.math.round((resolvedBiweekly / 15.0) * 100.0) / 100.0
+                    effPeriod = FixedSalaryPeriod.BIWEEKLY
+                    effCommPct = 0.0
+                    effMonthlySalary = 0.0
+                    effBiweeklySalary = resolvedBiweekly
+                    if (resolvedRole.isStandardSeller) {
+                        val rawS1 = shift1Wage.coerceAtLeast(0.0)
+                        val rawS2 = shift2Wage.coerceAtLeast(0.0)
+                        val rawS3 = shift3Wage.coerceAtLeast(0.0)
+                        if (rawS1 + rawS2 + rawS3 > 0.0) {
+                            effS1 = rawS1
+                            effS2 = rawS2
+                            effS3 = rawS3
+                        } else {
+                            effS1 = kotlin.math.round((dailyEquiv * 0.30) * 100.0) / 100.0
+                            effS2 = kotlin.math.round((dailyEquiv * 0.30) * 100.0) / 100.0
+                            effS3 = kotlin.math.round(((dailyEquiv - effS1 - effS2).coerceAtLeast(0.0)) * 100.0) / 100.0
+                        }
+                    } else {
+                        effS1 = 0.0
+                        effS2 = 0.0
+                        effS3 = 0.0
+                    }
+                    effDaily = dailyEquiv
+                    effBonus = goalBonusAmount.coerceAtLeast(0.0)
+                } else if (resolvedRole.isStandardSeller) {
+                    val cS1 = shift1Wage.coerceAtLeast(0.0)
+                    val cS2 = shift2Wage.coerceAtLeast(0.0)
+                    val cS3 = shift3Wage.coerceAtLeast(0.0)
+                    val sumShifts = cS1 + cS2 + cS3
+                    if (sumShifts <= 0.0) {
+                        return Result.failure(IllegalArgumentException("Tipo Salario Fijo seleccionado: ingrese al menos un sorteo con monto mayor a C$ 0."))
+                    }
+                    effPeriod = FixedSalaryPeriod.STANDARD
+                    effCommPct = 0.0
+                    effMonthlySalary = 0.0
+                    effBiweeklySalary = 0.0
+                    effS1 = cS1
+                    effS2 = cS2
+                    effS3 = cS3
+                    effDaily = sumShifts
+                    effBonus = goalBonusAmount.coerceAtLeast(0.0)
+                } else {
+                    val resolvedMonthly = monthlyFixedSalary.coerceAtLeast(0.0)
+                    if (resolvedMonthly <= 0.0) {
+                        return Result.failure(IllegalArgumentException("Tipo Salario Fijo para ${resolvedRole.labelEs}: ingrese un salario mensual mayor a C$ 0."))
+                    }
+                    effPeriod = FixedSalaryPeriod.STANDARD
+                    effCommPct = 0.0
+                    effMonthlySalary = resolvedMonthly
+                    effBiweeklySalary = 0.0
+                    effS1 = 0.0
+                    effS2 = 0.0
+                    effS3 = 0.0
+                    effDaily = resolvedMonthly / 30.0
+                    effBonus = goalBonusAmount.coerceAtLeast(0.0)
                 }
-                effCommPct = 0.0
-                effS1 = cS1
-                effS2 = cS2
-                effS3 = cS3
-                effDaily = sumShifts
-                effBonus = goalBonusAmount.coerceAtLeast(0.0)
             }
         }
 
@@ -932,17 +1340,23 @@ class Prueba2Repository(
             nextHash = target.passwordHash
         }
 
+        val sanitizedWhatsapp = whatsappContact.filter { it.isDigit() }.take(15)
         val updated = target.copy(
             fullName = fullName.trim(),
             idNumber = idNumber.trim(),
+            whatsappContact = sanitizedWhatsapp,
             role = resolvedRole.name,
             compensationType = compensationType.name,
+            fixedSalaryPeriod = effPeriod.name,
             commissionPct = effCommPct,
+            monthlyFixedSalary = effMonthlySalary,
+            biweeklyFixedSalary = effBiweeklySalary,
             dailyWage = effDaily,
             shift1Wage = effS1,
             shift2Wage = effS2,
             shift3Wage = effS3,
             goalBonusAmount = effBonus,
+            maxRotatorsQuota = if (resolvedRole == UserRole.ADMINISTRATOR) maxRotatorsQuota.coerceAtLeast(0) else target.maxRotatorsQuota,
             assignedRaffleId = nextRaffleId,
             assignedRaffleName = nextRaffleName,
             passwordSalt = nextSalt,
@@ -956,7 +1370,113 @@ class Prueba2Repository(
             action = "USER_MODIFIED_BY_OWNER_2FA",
             entityType = "USER",
             entityId = target.id,
-            plainDetails = "Dueño modificó usuario @${target.username} (2FA verificado): Nombre '${target.fullName}'->'${updated.fullName}', Cédula '${target.idNumber}'->'${updated.idNumber}', Rol ${target.role}->${updated.role}, Pago=${compensationType.labelEs} (Com=${effCommPct}%, Fijo=C$ $effDaily), Rifa=${nextRaffleName.ifBlank { "N/A" }}, PasswordActualizada=${newPassword.isNotBlank()}"
+            plainDetails = "Dueño modificó usuario @${target.username} (2FA verificado): Nombre '${target.fullName}'->'${updated.fullName}', Cédula '${target.idNumber}'->'${updated.idNumber}', WhatsApp '${target.whatsappContact.ifBlank { "N/A" }}'->'${updated.whatsappContact.ifBlank { "N/A" }}', Rol ${target.role}->${updated.role}, Pago=${updated.compensationDisplayLabel} (Com=${effCommPct}%, Mensual=C$ $effMonthlySalary, Quincenal=C$ $effBiweeklySalary, Diario=C$ $effDaily), Rotadores=${updated.maxRotatorsQuota}, Rifa=${nextRaffleName.ifBlank { "N/A" }}, PasswordActualizada=${newPassword.isNotBlank()}"
+        )
+        return Result.success(updated)
+    }
+
+    /**
+     * Allows an authenticated Seller or Rotator to change their own password while strictly
+     * preserving their username and account ownership. Re-verifies current password before
+     * re-hashing with a fresh random PBKDF2 salt so unauthorized terminals cannot reuse credentials.
+     */
+    suspend fun changeOwnSellerPassword(
+        actor: UserEntity,
+        currentPassword: String,
+        newPassword: String,
+        confirmPassword: String
+    ): Result<UserEntity> {
+        if (!actor.roleEnum.isStandardSeller) {
+            return Result.failure(IllegalStateException("Esta opción está disponible exclusivamente para cuentas de Vendedor y Rotador/Suplente."))
+        }
+        val freshUser = dao.getUserById(actor.id)
+            ?: return Result.failure(IllegalStateException("No se encontró la cuenta activa del usuario."))
+        if (!freshUser.isActive) {
+            return Result.failure(IllegalStateException("La cuenta se encuentra suspendida y no puede actualizar su contraseña."))
+        }
+        if (currentPassword.isBlank()) {
+            return Result.failure(IllegalArgumentException("Ingrese su contraseña actual para verificar su identidad."))
+        }
+        if (!SecurityConstants.verifyPassword(currentPassword, freshUser.passwordSalt, freshUser.passwordHash)) {
+            return Result.failure(IllegalArgumentException("La contraseña actual ingresada es incorrecta."))
+        }
+        if (newPassword.length < 6) {
+            return Result.failure(IllegalArgumentException("La nueva contraseña debe tener al menos 6 caracteres."))
+        }
+        if (newPassword != confirmPassword) {
+            return Result.failure(IllegalArgumentException("La confirmación no coincide con la nueva contraseña."))
+        }
+        if (newPassword == currentPassword) {
+            return Result.failure(IllegalArgumentException("La nueva contraseña debe ser diferente a la contraseña actual."))
+        }
+
+        val newSalt = SecurityConstants.generateSalt()
+        val newHash = SecurityConstants.hashPassword(newPassword, newSalt)
+        val updated = freshUser.copy(
+            passwordSalt = newSalt,
+            passwordHash = newHash
+        )
+        dao.updateUser(updated)
+        recordAudit(
+            actor = updated,
+            tenantId = updated.tenantId,
+            action = "SELLER_SELF_PASSWORD_CHANGED",
+            entityType = "USER",
+            entityId = updated.id,
+            plainDetails = "Usuario @${updated.username} (${updated.roleEnum.labelEs}) actualizó su propia contraseña manteniendo el mismo nombre de usuario (Hash PBKDF2+Salt renovado)."
+        )
+        return Result.success(updated)
+    }
+
+    /**
+     * Self-service password change for ALL departments EXCEPT Seller
+     * (Owner, Management, Administrator, Cashier, HR, Rotator).
+     * Strictly prohibits changing the username (`freshUser.username` is preserved verbatim).
+     */
+    suspend fun changeOwnAccountPassword(
+        actor: UserEntity,
+        currentPassword: String,
+        newPassword: String,
+        confirmPassword: String
+    ): Result<UserEntity> {
+        if (actor.roleEnum == UserRole.SELLER) {
+            return Result.failure(IllegalStateException("Este módulo aplica para todos los departamentos excepto Vendedor."))
+        }
+        val freshUser = dao.getUserById(actor.id)
+            ?: return Result.failure(IllegalStateException("No se encontró la cuenta activa del usuario."))
+        if (!freshUser.isActive) {
+            return Result.failure(IllegalStateException("La cuenta se encuentra suspendida y no puede actualizar su contraseña."))
+        }
+        if (currentPassword.isBlank()) {
+            return Result.failure(IllegalArgumentException("Ingrese su contraseña actual para verificar su identidad."))
+        }
+        if (!SecurityConstants.verifyPassword(currentPassword, freshUser.passwordSalt, freshUser.passwordHash)) {
+            return Result.failure(IllegalArgumentException("La contraseña actual ingresada es incorrecta."))
+        }
+        if (newPassword.length < 6) {
+            return Result.failure(IllegalArgumentException("La nueva contraseña debe tener al menos 6 caracteres."))
+        }
+        if (newPassword != confirmPassword) {
+            return Result.failure(IllegalArgumentException("La confirmación no coincide con la nueva contraseña."))
+        }
+        if (newPassword == currentPassword) {
+            return Result.failure(IllegalArgumentException("La nueva contraseña debe ser diferente a la contraseña actual."))
+        }
+
+        val newSalt = SecurityConstants.generateSalt()
+        val newHash = SecurityConstants.hashPassword(newPassword, newSalt)
+        val updated = freshUser.copy(
+            passwordSalt = newSalt,
+            passwordHash = newHash
+        )
+        dao.updateUser(updated)
+        recordAudit(
+            actor = updated,
+            tenantId = updated.tenantId,
+            action = "DEPARTMENT_SELF_PASSWORD_CHANGED",
+            entityType = "USER",
+            entityId = updated.id,
+            plainDetails = "Usuario @${updated.username} (${updated.roleEnum.labelEs}) actualizó su contraseña manteniendo el usuario bloqueado/inalterado."
         )
         return Result.success(updated)
     }
@@ -991,19 +1511,29 @@ class Prueba2Repository(
         actor: UserEntity,
         admin: UserEntity,
         newQuota: Int,
+        newRotatorsQuota: Int = admin.maxRotatorsQuota,
         newExpensePct: Double
     ): Result<Unit> {
         if (!actor.roleEnum.isExecutive) {
             return Result.failure(IllegalStateException("Solo Gerencia o Dueño pueden ajustar cuotas de Administradores."))
         }
-        dao.updateUser(admin.copy(maxBoothQuota = newQuota.coerceAtLeast(1), operationalExpensePct = newExpensePct.coerceIn(0.0, 50.0)))
+        val clampedBoothQuota = newQuota.coerceAtLeast(1)
+        val clampedRotatorsQuota = newRotatorsQuota.coerceAtLeast(0)
+        val clampedExpense = newExpensePct.coerceIn(0.0, 50.0)
+        dao.updateUser(
+            admin.copy(
+                maxBoothQuota = clampedBoothQuota,
+                maxRotatorsQuota = clampedRotatorsQuota,
+                operationalExpensePct = clampedExpense
+            )
+        )
         recordAudit(
             actor = actor,
             tenantId = admin.tenantId,
             action = "ADMIN_QUOTA_UPDATED",
             entityType = "USER",
             entityId = admin.id,
-            plainDetails = "Admin ${admin.username}: cuota ${admin.maxBoothQuota} -> $newQuota, % deducible ${admin.operationalExpensePct}% -> $newExpensePct%"
+            plainDetails = "Admin ${admin.username}: cuota puestos ${admin.maxBoothQuota} -> $clampedBoothQuota, cuota rotadores ${admin.maxRotatorsQuota} -> $clampedRotatorsQuota, % deducible ${admin.operationalExpensePct}% -> $clampedExpense%"
         )
         return Result.success(Unit)
     }
@@ -1037,23 +1567,44 @@ class Prueba2Repository(
         target: UserEntity,
         twoFactorCode: String
     ): Result<Unit> {
-        if (actor.roleEnum != UserRole.OWNER) {
-            return Result.failure(IllegalStateException("Prohibido: Solo el Dueño puede eliminar usuarios permanentemente."))
+        if (!actor.roleEnum.isExecutive) {
+            return Result.failure(
+                IllegalStateException(
+                    "Prohibido: RRHH y otros roles no pueden eliminar usuarios. Solo Gerencia y Dueño pueden eliminar permanentemente; para dar de baja use el menú Liquidación."
+                )
+            )
         }
         if (target.roleEnum == UserRole.OWNER) {
             return Result.failure(IllegalStateException("No se puede eliminar la cuenta maestra del Dueño."))
         }
+        if (target.roleEnum == UserRole.MANAGEMENT && actor.roleEnum != UserRole.OWNER) {
+            return Result.failure(IllegalStateException("Solo el Dueño puede eliminar una cuenta de Gerencia."))
+        }
         if (twoFactorCode.trim() != actor.twoFactorCode) {
-            return Result.failure(IllegalArgumentException("Código 2FA del Dueño inválido."))
+            return Result.failure(IllegalArgumentException("Código 2FA de ${actor.roleEnum.labelEs} inválido."))
         }
         dao.deleteUserById(target.id)
+        dao.insertHrUserChangeHistory(
+            HrUserChangeHistoryEntity(
+                tenantId = target.tenantId,
+                targetUserId = target.id,
+                targetUsername = target.username,
+                targetFullName = target.fullName,
+                targetRole = target.role,
+                changeType = HrChangeType.DELETED.name,
+                changesSummary = "Usuario eliminado permanentemente (${target.roleEnum.labelEs}, ${target.compensationDisplayLabel}, Puesto: ${target.assignedBoothName.ifBlank { "Sin puesto" }}) con validación 2FA.",
+                actorUserId = actor.id,
+                actorName = actor.fullName,
+                actorRole = actor.roleEnum.labelEs
+            )
+        )
         recordAudit(
             actor = actor,
             tenantId = target.tenantId,
             action = "USER_DELETED_PERMANENT",
             entityType = "USER",
             entityId = target.id,
-            plainDetails = "Usuario ${target.username} (${target.role}) eliminado definitivamente por Dueño con 2FA."
+            plainDetails = "Usuario ${target.username} (${target.role}) eliminado definitivamente por ${actor.roleEnum.labelEs} (${actor.fullName}) con 2FA."
         )
         return Result.success(Unit)
     }
@@ -1306,13 +1857,16 @@ class Prueba2Repository(
             return Result.failure(IllegalStateException("Aislamiento Multi-Tenant: Acceso denegado a sorteos externos."))
         }
         val cleanCap = customCap?.takeIf { it > 0.0 }
+        val normalizedNumber = number.padStart(2, '0')
+        val origin = if (isRestricted) NumberRuleEntity.SOURCE_OWNER else NumberRuleEntity.SOURCE_NONE
         dao.upsertNumberRule(
             NumberRuleEntity(
                 drawId = draw.id,
                 tenantId = draw.tenantId,
-                number = number.padStart(2, '0'),
+                number = normalizedNumber,
                 isRestricted = isRestricted,
-                customCap = cleanCap
+                customCap = cleanCap,
+                restrictionSource = origin
             )
         )
         recordAudit(
@@ -1320,8 +1874,8 @@ class Prueba2Repository(
             tenantId = draw.tenantId,
             action = "NUMBER_RULE_UPDATED",
             entityType = "NUMBER_RULE",
-            entityId = "${draw.id}_$number",
-            plainDetails = "Sorteo ${draw.name} Nº $number -> Restringido=$isRestricted, Tope Opcional=${cleanCap?.let { "C$ ${"%.2f".format(it)}" } ?: "Solo Riesgo Global"}"
+            entityId = "${draw.id}_$normalizedNumber",
+            plainDetails = "Sorteo ${draw.name} Nº $normalizedNumber -> Restringido=$isRestricted (Origen: ${if (isRestricted) "Dueño" else "Normal"}), Tope Opcional=${cleanCap?.let { "C$ ${"%.2f".format(it)}" } ?: "Solo Riesgo Global"}"
         )
         return Result.success(Unit)
     }
@@ -1690,26 +2244,36 @@ class Prueba2Repository(
     suspend fun syncDailyDrawRegistry(
         serverNowMillis: Long = System.currentTimeMillis(),
         tenantId: String = SecurityConstants.TENANT_INTERNAL,
-        actor: UserEntity? = null
+        actor: UserEntity? = null,
+        timeZone: TimeZone = TimeZone.getDefault()
     ): Int {
         val draws = dao.observeDrawsByTenant(tenantId).first()
         var upsertedCount = 0
+        var newlyGeneratedTodayDraws = false
         if (draws.isNotEmpty()) {
             val existingEntries = dao.getDailyDrawRegistryByTenant(tenantId)
+            val isInternal = tenantId == SecurityConstants.TENANT_INTERNAL
+            val finishedRecords = if (isInternal) dao.getFinishedDrawRecordsByTenant(tenantId) else emptyList()
+            val tenantTickets = if (isInternal) dao.observeTicketsByTenant(tenantId).first() else emptyList()
+
             val toUpsert = DailyDrawRegistryBuilder.buildEntriesToUpsert(
                 tenantId = tenantId,
                 draws = draws,
                 existingEntries = existingEntries,
                 serverNowMillis = serverNowMillis,
-                actor = actor
+                actor = actor,
+                finishedRecords = finishedRecords,
+                tickets = tenantTickets,
+                timeZone = timeZone
             )
             if (toUpsert.isNotEmpty()) {
                 val existingIds = existingEntries.map { it.id }.toSet()
                 dao.upsertDailyDrawRegistryEntries(toUpsert)
                 upsertedCount = toUpsert.size
 
-                val todayKey = DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis)
+                val todayKey = DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis, timeZone)
                 val newlyCreated = toUpsert.filter { it.id !in existingIds }
+                newlyGeneratedTodayDraws = newlyCreated.any { it.drawDateKey == todayKey }
                 // Guarantee that any newly generated daily draw starting as ACTIVO resets stale prior-day closed/winner flags
                 val drawsById = draws.associateBy { it.id }
                 newlyCreated
@@ -1743,12 +2307,42 @@ class Prueba2Repository(
                     )
                 }
             }
+
+            // Reconcile master DrawEntity.cajaPaymentStatus ("Estado Caja Corporativa") for all internal corporate draws with sales
+            if (isInternal) {
+                val latestDraws = dao.observeDrawsByTenant(tenantId).first()
+                latestDraws.forEach { draw ->
+                    val desiredCajaStatus = DailyDrawRegistryBuilder.computeCajaPaymentStatusForDraw(
+                        draw = draw,
+                        finishedRecords = finishedRecords,
+                        tickets = tenantTickets,
+                        timeZone = timeZone
+                    )
+                    if (draw.cajaPaymentStatus != desiredCajaStatus) {
+                        dao.updateDraw(draw.copy(cajaPaymentStatus = desiredCajaStatus))
+                    }
+                }
+            }
         }
 
-        // General daily rule: validate and automatically update all CapMode.DYNAMIC booths across the system
+        // General daily rule: configure tiered maximum prize caps for all CapMode.DYNAMIC booths
+        // automatically each day at the moment daily draws are generated.
         validateAndUpdateDailyDynamicBoothCaps(
             serverNowMillis = serverNowMillis,
-            actor = actor
+            actor = actor,
+            timeZone = timeZone,
+            forceDailyReset = newlyGeneratedTodayDraws
+        )
+
+        // Financial risk management & prevention rule:
+        // After the system automatically generates daily draws, aggregate 5 daily matrices of the
+        // last 5 days across all internal booths per draw and mark the Top 3 highest average-prize
+        // numbers (present across the 5 matrices) as restricted for their corresponding draw.
+        evaluateAndApplyDailyFiveDayRiskRestrictions(
+            serverNowMillis = serverNowMillis,
+            actor = actor,
+            timeZone = timeZone,
+            forceDailyReset = newlyGeneratedTodayDraws && tenantId == SecurityConstants.TENANT_INTERNAL
         )
 
         return upsertedCount
@@ -1981,6 +2575,264 @@ class Prueba2Repository(
         )
     }
 
+    data class LocalBoothWinnerDeclarationResult(
+        val drawName: String,
+        val dateKey: String,
+        val winningNumber: String,
+        val winningTicketsCount: Int,
+        val totalPrizeAmount: Double,
+        val wasUpdate: Boolean = false
+    )
+
+    /**
+     * Allows a Sales Department operator (Seller / Rotator) to register the winning number (`00`–`99`)
+     * for a local draw that has recorded non-voided sales in their assigned [booth] on [targetDateMillis].
+     * Preserves executive governance: never overwrites a different winning number already declared by
+     * Owner/Management or a draw with already-paid winning tickets.
+     */
+    suspend fun declareBoothLocalWinningNumberForDate(
+        actor: UserEntity,
+        booth: BoothEntity,
+        draw: DrawEntity,
+        winningNumber: String,
+        targetDateMillis: Long,
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Result<LocalBoothWinnerDeclarationResult> {
+        if (!actor.roleEnum.isStandardSeller && actor.roleEnum != UserRole.ADMINISTRATOR && !actor.roleEnum.isExecutive) {
+            return Result.failure(
+                IllegalStateException("Sin permisos para registrar números ganadores del puesto.")
+            )
+        }
+        if (booth.tenantId != actor.tenantId || draw.tenantId != actor.tenantId) {
+            return Result.failure(
+                IllegalStateException("Aislamiento Multi-Tenant: El puesto o sorteo no pertenece a este entorno.")
+            )
+        }
+        val cleanNum = winningNumber.filter { it.isDigit() }.padStart(2, '0').takeLast(2)
+        if (cleanNum.isBlank() || cleanNum.toIntOrNull() !in 0..99) {
+            return Result.failure(IllegalArgumentException("Ingrese un número ganador válido entre 00 y 99."))
+        }
+
+        val todayKey = DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis, timeZone)
+        val targetDayKey = DailyDrawRegistryBuilder.dayKeyOf(targetDateMillis, timeZone)
+        if (targetDayKey > todayKey) {
+            return Result.failure(
+                IllegalArgumentException("No se puede registrar número ganador para una fecha futura ($targetDayKey).")
+            )
+        }
+        if (!DailyDrawRegistryBuilder.isLocalDrawFinalizedForWinnerDeclaration(
+                draw = draw,
+                targetDateKey = targetDayKey,
+                serverNowMillis = serverNowMillis,
+                timeZone = timeZone
+            )
+        ) {
+            return Result.failure(
+                IllegalStateException(
+                    "El sorteo '${draw.name}' (${draw.cutoffTime}) aún está en curso. Solo se puede registrar un número ganador cuando el sorteo local haya finalizado."
+                )
+            )
+        }
+
+        val tenantTickets = dao.observeTicketsByTenant(actor.tenantId).first()
+        val boothCodeNorm = booth.boothCode.trim()
+        val matchingBoothTickets = tenantTickets.filter { t ->
+            if (t.isVoided || t.isPosDraft || t.amount <= 0.0) return@filter false
+            val matchesBooth = t.boothId == booth.id ||
+                (boothCodeNorm.isNotBlank() && t.boothCode.equals(boothCodeNorm, ignoreCase = true))
+            matchesBooth &&
+                t.drawId == draw.id &&
+                DailyDrawRegistryBuilder.dayKeyOf(t.createdAt, timeZone) == targetDayKey
+        }
+        val existingSnapshots = dao.getFinishedDrawRecordsByTenant(actor.tenantId)
+        val matchingBoothSnapshots = existingSnapshots.filter { rec ->
+            rec.boothId == booth.id &&
+                rec.drawId == draw.id &&
+                rec.shiftDayKey == targetDayKey &&
+                rec.totalSold > 0.0
+        }
+        if (matchingBoothTickets.isEmpty() && matchingBoothSnapshots.isEmpty()) {
+            return Result.failure(
+                IllegalStateException(
+                    "El puesto '${booth.name}' no registra ventas para el sorteo '${draw.name}' en la fecha $targetDayKey."
+                )
+            )
+        }
+
+        // Do not alter winning number if any winning ticket for this booth/draw/date is already marked PAID with another number
+        val paidConflict = matchingBoothTickets.any { t ->
+            (t.isPrizePaid || t.prizePayoutStatusEnum == PrizePayoutStatus.PAID) &&
+                !t.declaredWinningNumber.isNullOrBlank() &&
+                t.declaredWinningNumber.trim().padStart(2, '0') != cleanNum
+        }
+        if (paidConflict) {
+            return Result.failure(
+                IllegalStateException(
+                    "Ya existen boletos ganadores pagados para '${draw.name}' ($targetDayKey); no se puede cambiar el número ganador."
+                )
+            )
+        }
+
+        val existingDailyEntries = dao.getDailyDrawRegistryByTenant(draw.tenantId)
+        val existingEntry = existingDailyEntries.firstOrNull {
+            it.id == DailyDrawRegistryBuilder.entryIdFor(draw.id, targetDayKey)
+        }
+        val previousWinner = existingEntry?.winningNumber?.trim()?.takeIf { it.isNotBlank() }?.padStart(2, '0')
+        if (previousWinner != null && previousWinner != cleanNum && existingEntry != null) {
+            val declarer = existingEntry.declaredByUserId
+                ?.takeIf { it.isNotBlank() }
+                ?.let { dao.getUserById(it) }
+            if (declarer != null && declarer.roleEnum.isExecutive && !actor.roleEnum.isExecutive) {
+                return Result.failure(
+                    IllegalStateException(
+                        "El sorteo '${draw.name}' ($targetDayKey) ya cuenta con ganador oficial declarado por Gerencia/Dueño (Nº $previousWinner)."
+                    )
+                )
+            }
+        }
+
+        val safeMult = draw.payoutMultiplier.coerceAtLeast(1.0)
+        val ticketsToUpdate = matchingBoothTickets.mapNotNull { ticket ->
+            if (ticket.isPrizePaid || ticket.prizePayoutStatusEnum == PrizePayoutStatus.PAID) {
+                return@mapNotNull null
+            }
+            val normalizedNum = ticket.number.filter { it.isDigit() }.padStart(2, '0').takeLast(2)
+            if (normalizedNum == cleanNum) {
+                ticket.copy(
+                    declaredWinningNumber = cleanNum,
+                    prizeAmount = ticket.amount * safeMult,
+                    prizePayoutStatus = PrizePayoutStatus.PENDING_PAYOUT.name,
+                    isPrizePaid = false,
+                    prizePaidAt = null
+                )
+            } else {
+                ticket.copy(
+                    declaredWinningNumber = cleanNum,
+                    prizeAmount = 0.0,
+                    prizePayoutStatus = PrizePayoutStatus.NO_WINNER.name,
+                    isPrizePaid = false,
+                    prizePaidAt = null
+                )
+            }
+        }
+        if (ticketsToUpdate.isNotEmpty()) {
+            dao.updateTickets(ticketsToUpdate)
+        }
+
+        // Persist DailyDrawRegistry entry so SellerWinnersSearchEngine & payout validation resolve it cleanly
+        val dailyEntry = DailyDrawRegistryBuilder.buildDeclaredWinnerEntry(
+            draw = draw.copy(winningNumber = cleanNum),
+            winningNumber = cleanNum,
+            actor = actor,
+            existingEntry = existingEntry,
+            serverNowMillis = serverNowMillis,
+            targetDateMillis = targetDateMillis,
+            timeZone = timeZone
+        )
+        dao.upsertDailyDrawRegistryEntry(dailyEntry)
+
+        // Update or create FinishedDrawRecord snapshots for this booth's shift(s) on (draw, targetDayKey)
+        val allUsers = dao.observeUsersByTenant(actor.tenantId).first()
+        val usersById = allUsers.associateBy { it.id }
+        val ticketsBySeller = matchingBoothTickets.groupBy { it.sellerId }
+        val snapshotsToUpsert = mutableListOf<FinishedDrawRecordEntity>()
+        val handledSnapshotIds = mutableSetOf<String>()
+
+        matchingBoothSnapshots.forEach { rec ->
+            val shiftTickets = ticketsBySeller[rec.sellerId].orEmpty()
+            val winningShiftTickets = shiftTickets.filter {
+                it.number.filter { ch -> ch.isDigit() }.padStart(2, '0').takeLast(2) == cleanNum
+            }
+            val winPrize = winningShiftTickets.sumOf { it.amount } * safeMult
+            val winCount = winningShiftTickets.size
+            snapshotsToUpsert.add(
+                rec.copy(
+                    payoutMultiplier = safeMult,
+                    totalSold = if (shiftTickets.isNotEmpty()) shiftTickets.sumOf { it.amount } else rec.totalSold,
+                    playCount = if (shiftTickets.isNotEmpty()) shiftTickets.size else rec.playCount,
+                    winningNumber = cleanNum,
+                    equivalentPrize = winPrize,
+                    winningPlayCount = winCount
+                )
+            )
+            handledSnapshotIds.add(rec.id)
+        }
+
+        ticketsBySeller.forEach { (sellerId, shiftTickets) ->
+            val snapshotId = "${draw.id}_${booth.id}_${sellerId}_$targetDayKey"
+            if (snapshotId in handledSnapshotIds) return@forEach
+            val totalSold = shiftTickets.sumOf { it.amount }
+            if (totalSold <= 0.0) return@forEach
+            val seller = usersById[sellerId]
+            val admin = booth.adminId.takeIf { it.isNotBlank() }?.let { usersById[it] }
+            val winningShiftTickets = shiftTickets.filter {
+                it.number.filter { ch -> ch.isDigit() }.padStart(2, '0').takeLast(2) == cleanNum
+            }
+            val winPrize = winningShiftTickets.sumOf { it.amount } * safeMult
+            val winCount = winningShiftTickets.size
+            val allSettled = shiftTickets.all { it.shiftStateEnum == ShiftAccountingState.SETTLED }
+            snapshotsToUpsert.add(
+                FinishedDrawRecordEntity(
+                    id = snapshotId,
+                    tenantId = actor.tenantId,
+                    drawId = draw.id,
+                    drawName = draw.name,
+                    drawColorHex = draw.colorHex,
+                    cutoffTime = draw.cutoffTime,
+                    payoutMultiplier = safeMult,
+                    raffleName = booth.raffleName.ifBlank { seller?.assignedRaffleName.orEmpty().ifBlank { "Sin rifa" } },
+                    boothId = booth.id,
+                    boothName = booth.name,
+                    adminId = booth.adminId,
+                    adminName = admin?.fullName ?: "Sin asignar",
+                    sellerId = sellerId,
+                    sellerName = seller?.fullName ?: actor.fullName,
+                    sellerRole = seller?.role ?: actor.role,
+                    shiftDayKey = targetDayKey,
+                    shiftDateMillis = shiftTickets.maxOf { it.createdAt },
+                    totalSold = totalSold,
+                    playCount = shiftTickets.size,
+                    winningNumber = cleanNum,
+                    equivalentPrize = winPrize,
+                    winningPlayCount = winCount,
+                    collectionStatus = if (allSettled) FinishedDrawSnapshotBuilder.STATUS_COLLECTED else FinishedDrawSnapshotBuilder.STATUS_PENDING,
+                    cajaPaymentStatus = if (actor.tenantId == SecurityConstants.TENANT_INTERNAL) {
+                        CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT.name
+                    } else ""
+                )
+            )
+        }
+        if (snapshotsToUpsert.isNotEmpty()) {
+            dao.upsertFinishedDrawRecords(snapshotsToUpsert)
+        }
+
+        val winningFolios = matchingBoothTickets
+            .filter { it.number.filter { c -> c.isDigit() }.padStart(2, '0').takeLast(2) == cleanNum }
+            .groupBy { it.ticketFolioUuid }
+        val winningTicketsCount = winningFolios.size
+        val totalPrizeAmount = winningFolios.values.sumOf { lines -> lines.sumOf { it.amount * safeMult } }
+
+        recordAudit(
+            actor = actor,
+            tenantId = actor.tenantId,
+            action = "BOOTH_LOCAL_WINNING_NUMBER_DECLARED",
+            entityType = "DAILY_DRAW_REGISTRY",
+            entityId = dailyEntry.id,
+            plainDetails = "Ganador local Nº $cleanNum registrado desde Ganadores (Ventas) por ${actor.fullName} en puesto '${booth.name}' (${booth.displayBoothCode}) para '${draw.name}' fecha $targetDayKey. Boletos ganadores del puesto: $winningTicketsCount • Premio total: C$ ${"%.2f".format(totalPrizeAmount)}."
+        )
+        return Result.success(
+            LocalBoothWinnerDeclarationResult(
+                drawName = draw.name,
+                dateKey = targetDayKey,
+                winningNumber = cleanNum,
+                winningTicketsCount = winningTicketsCount,
+                totalPrizeAmount = totalPrizeAmount,
+                wasUpdate = previousWinner != null
+            )
+        )
+    }
+
     /**
      * Owner-Exclusive modification of a winning number for a specific draw on a specific date.
      * Strictly modifies ONLY internal Seller/Rotator finished draw records whose status is
@@ -2143,7 +2995,8 @@ class Prueba2Repository(
         tenantId: String,
         serverNowMillis: Long = System.currentTimeMillis(),
         actor: UserEntity? = null,
-        skipDynamicCapRecalc: Boolean = false
+        skipDynamicCapRecalc: Boolean = false,
+        timeZone: TimeZone = TimeZone.getDefault()
     ): Int {
         val draws = dao.observeDrawsByTenant(tenantId).first()
         val booths = dao.observeBoothsByTenant(tenantId).first()
@@ -2158,7 +3011,8 @@ class Prueba2Repository(
             users = users,
             tickets = tickets,
             existingSnapshots = existingSnapshots,
-            serverNowMillis = serverNowMillis
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone
         )
         val toUpsert = FinishedDrawSnapshotBuilder.findSnapshotsToUpsert(computed, existingSnapshots)
         val newlyArchived = if (toUpsert.isNotEmpty()) {
@@ -2184,32 +3038,56 @@ class Prueba2Repository(
             emptyList()
         }
 
-        if (!skipDynamicCapRecalc) {
-            // Apply general Dynamic Local Draw Cap rule across all CapMode.DYNAMIC booths
-            recalculateDynamicBoothCapsForTenant(
+        if (tenantId == SecurityConstants.TENANT_INTERNAL && toUpsert.isNotEmpty()) {
+            val allAfterUpsert = dao.getFinishedDrawRecordsByTenant(tenantId)
+            val existingDaily = dao.getDailyDrawRegistryByTenant(tenantId)
+            val dailyUpdates = DailyDrawRegistryBuilder.buildEntriesToUpsert(
                 tenantId = tenantId,
+                draws = draws,
+                existingEntries = existingDaily,
+                serverNowMillis = serverNowMillis,
                 actor = actor,
-                forceOverrideTemporary = newlyArchived.isNotEmpty()
+                finishedRecords = allAfterUpsert,
+                tickets = tickets
             )
+            if (dailyUpdates.isNotEmpty()) {
+                dao.upsertDailyDrawRegistryEntries(dailyUpdates)
+            }
+            draws.forEach { draw ->
+                val desiredCajaStatus = DailyDrawRegistryBuilder.computeCajaPaymentStatusForDraw(
+                    draw = draw,
+                    finishedRecords = allAfterUpsert,
+                    tickets = tickets
+                )
+                if (draw.cajaPaymentStatus != desiredCajaStatus) {
+                    dao.updateDraw(draw.copy(cajaPaymentStatus = desiredCajaStatus))
+                }
+            }
         }
 
+        // Note: Dynamic booth maximum prize caps are configured strictly once per day
+        // when the system automatically generates the daily draws (`syncDailyDrawRegistry` -> `validateAndUpdateDailyDynamicBoothCaps`).
         return toUpsert.size
     }
 
     /**
      * General Daily Rule:
-     * Each calendar day (and on periodic syncs), automatically validates the dynamic local draw cap
-     * specification across ALL booths configured with [CapMode.DYNAMIC] in the system, and updates
-     * each booth's per-draw maximum prize caps ([BoothEntity.drawSalesLimitsCsv]) automatically.
-     * On a new calendar day, prior-day temporary expansions are reset to the freshly computed dynamic caps.
+     * Executed each day at the moment the system automatically generates the daily draws.
+     * Evaluates the average of the last 3 finished sales of each draw for every booth configured
+     * with [CapMode.DYNAMIC] and applies the 9-tier maximum prize cap schedule
+     * (`5,000 / 6,500 / 8,500 / 9,000 / 10,500 / 12,000 / 15,000 / 18,000 / 50,000`).
+     * Resets prior-day temporary expansions to the freshly calculated tiered dynamic caps.
      */
     suspend fun validateAndUpdateDailyDynamicBoothCaps(
         serverNowMillis: Long = System.currentTimeMillis(),
-        actor: UserEntity? = null
+        actor: UserEntity? = null,
+        timeZone: TimeZone = TimeZone.getDefault(),
+        forceDailyReset: Boolean = false
     ): Int {
-        val todayKey = DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis)
+        val todayKey = DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis, timeZone)
         val lastValidatedDay = prefs.preferencesFlow.first().lastDynamicCapValidationDayKey
-        val isNewDay = DynamicBoothCapCalculator.isDailyValidationDue(lastValidatedDay, serverNowMillis)
+        val isNewDay = DynamicBoothCapCalculator.isDailyValidationDue(lastValidatedDay, serverNowMillis, timeZone)
+        val shouldRunDailyAutoConfig = isNewDay || forceDailyReset
 
         val allTenants = (
             dao.observeAllTenants().first().map { it.tenantId } +
@@ -2217,13 +3095,29 @@ class Prueba2Repository(
                 SecurityConstants.TENANT_INTERNAL
             ).filter { it.isNotBlank() }.distinct()
 
-        // Ensure all finished draw snapshots are archived before evaluating the last 3 draws
+        val allBoothsBefore = dao.observeAllBooths().first()
+        // If already ran today and no new daily draws were generated, only migrate legacy non-temporary
+        // booths whose stored caps do not yet belong to the 9-tier schedule.
+        val hasUnmigratedDynamicBooth = !shouldRunDailyAutoConfig && allBoothsBefore.any { booth ->
+            booth.capModeEnum == CapMode.DYNAMIC &&
+                !booth.isLimitTemporary &&
+                booth.permittedDrawIds.any { drawId ->
+                    val cap = booth.drawSalesLimitsMap[drawId]
+                    cap == null || cap !in DynamicBoothCapCalculator.VALID_TIER_CAPS
+                }
+        }
+        if (!shouldRunDailyAutoConfig && !hasUnmigratedDynamicBooth) {
+            return 0
+        }
+
+        // Ensure all finished draw snapshots are archived before evaluating the last 3 sales of each draw
         allTenants.forEach { tId ->
             syncFinishedDrawSnapshots(
                 tenantId = tId,
                 serverNowMillis = serverNowMillis,
                 actor = actor,
-                skipDynamicCapRecalc = true
+                skipDynamicCapRecalc = true,
+                timeZone = timeZone
             )
         }
 
@@ -2235,7 +3129,7 @@ class Prueba2Repository(
             booths = allBooths,
             drawsByTenant = drawsByTenant,
             finishedRecordsByTenant = finishedRecordsByTenant,
-            forceOverrideTemporary = isNewDay
+            forceOverrideTemporary = shouldRunDailyAutoConfig
         )
 
         changes.forEach { (previousBooth, updatedBooth) ->
@@ -2253,7 +3147,7 @@ class Prueba2Repository(
                 finishedRecords = finishedRecordsByTenant[updatedBooth.tenantId].orEmpty()
             )
             val detailSummary = evaluations.values.joinToString(", ") { eval ->
-                "${eval.drawName}: suma(${eval.sampleCount})=C$${"%.2f".format(eval.sumOfLastDraws)} -> prom=C$${"%.2f".format(eval.averageAmount)} -> tope=C$${"%.2f".format(eval.adjustedDynamicCap)}"
+                "${eval.drawName}: prom(${eval.sampleCount})=C$${"%.2f".format(eval.averageAmount)} [${DynamicBoothCapCalculator.tierBracketLabel(eval.averageAmount)}] -> tope=C$${"%.2f".format(eval.adjustedDynamicCap)}"
             }
             recordAudit(
                 actor = actor,
@@ -2261,11 +3155,11 @@ class Prueba2Repository(
                 action = "BOOTH_DYNAMIC_CAP_DAILY_UPDATED",
                 entityType = "BOOTH",
                 entityId = updatedBooth.id,
-                plainDetails = "Validación automática diaria ($todayKey) en puesto '${updatedBooth.name}' (últimos 3 sorteos del mismo nombre, mín. C$ 5,000): $detailSummary"
+                plainDetails = "Configuración diaria automática ($todayKey) de Tope Dinámico por rangos en puesto '${updatedBooth.name}': $detailSummary"
             )
         }
 
-        if (isNewDay) {
+        if (shouldRunDailyAutoConfig) {
             prefs.setLastDynamicCapValidationDayKey(todayKey)
             val dynamicTotal = allBooths.count { it.capModeEnum == CapMode.DYNAMIC }
             recordAudit(
@@ -2274,7 +3168,7 @@ class Prueba2Repository(
                 action = "DAILY_DYNAMIC_CAP_VALIDATION",
                 entityType = "SYSTEM",
                 entityId = todayKey,
-                plainDetails = "Validación diaria automática de tope dinámico ejecutada ($todayKey): $dynamicTotal puesto(s) dinámico(s) evaluado(s), ${changes.size} actualizado(s)."
+                plainDetails = "Configuración diaria automática de tope dinámico ejecutada al generar sorteos ($todayKey): $dynamicTotal puesto(s) dinámico(s) evaluado(s), ${changes.size} actualizado(s)."
             )
         }
 
@@ -2282,10 +3176,126 @@ class Prueba2Repository(
     }
 
     /**
+     * Financial Risk Management & Prevention Daily Rule:
+     * Executed each day right after the system automatically generates the daily draws.
+     * For every draw in the internal system (`SecurityConstants.TENANT_INTERNAL`), builds 5 daily
+     * general matrices for the last 5 days summing equivalent prize (`amount * payoutMultiplier`)
+     * across ALL internal booths. Any number sold across the 5 daily matrices of the same draw
+     * has its 5-day average prize calculated, and strictly the Top 2 highest average-prize numbers
+     * for each draw are automatically marked as restricted (`isRestricted = true`, `SOURCE_SYSTEM`).
+     *
+     * Rules enforced:
+     * - Never exceeds 2 system-auto-restricted numbers per draw.
+     * - Preserves all numbers manually restricted by the Owner (`SOURCE_OWNER`).
+     * - Whenever today's Top 2 favorites differ from yesterday's system-auto-restricted numbers,
+     *   yesterday's system-auto-restricted numbers are reverted to normal and replaced by today's Top 2.
+     */
+    suspend fun evaluateAndApplyDailyFiveDayRiskRestrictions(
+        serverNowMillis: Long = System.currentTimeMillis(),
+        actor: UserEntity? = null,
+        timeZone: TimeZone = TimeZone.getDefault(),
+        forceDailyReset: Boolean = false
+    ): Int {
+        val currentPrefs = prefs.preferencesFlow.first()
+        val todayKey = DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis, timeZone)
+        val isNewDay = FiveDayRiskAutoRestrictEngine.isDailyEvaluationDue(
+            lastValidatedDayKey = currentPrefs.lastAutoRiskRestrictDayKey,
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone
+        )
+
+        val internalDraws = dao.observeDrawsByTenant(SecurityConstants.TENANT_INTERNAL).first()
+        if (internalDraws.isEmpty()) return 0
+
+        val allExistingInternalRules = dao.observeNumberRulesByTenant(SecurityConstants.TENANT_INTERNAL).first()
+        val previousAutoPairs = FiveDayRiskAutoRestrictEngine.decodeAutoRestrictedPairs(
+            currentPrefs.autoRiskRestrictedPairsCsv
+        )
+        val rulesByDrawId = allExistingInternalRules.groupBy { it.drawId }
+        val prevAutoByDrawId = previousAutoPairs.groupBy({ it.first }, { it.second })
+
+        // Self-heal immediately if any draw currently has > 2 system-auto-restricted numbers
+        val hasExcessSystemRestrictions = internalDraws.any { draw ->
+            val drawRules = rulesByDrawId[draw.id].orEmpty()
+            val prevNums = prevAutoByDrawId[draw.id].orEmpty().toSet()
+            val systemCount = drawRules.count { rule ->
+                rule.isRestricted && (
+                    rule.restrictionSource == NumberRuleEntity.SOURCE_SYSTEM ||
+                        (rule.restrictionSource.isBlank() && rule.number.padStart(2, '0') in prevNums)
+                    )
+            }
+            systemCount > FiveDayRiskAutoRestrictEngine.TOP_RESTRICTED_COUNT
+        }
+
+        if (!isNewDay && !forceDailyReset && !hasExcessSystemRestrictions) return 0
+
+        val internalTickets = dao.observeTicketsByTenant(SecurityConstants.TENANT_INTERNAL).first()
+        val evaluations = FiveDayRiskAutoRestrictEngine.evaluateInternalDraws(
+            draws = internalDraws,
+            tickets = internalTickets,
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone
+        )
+
+        val newAutoPairs = LinkedHashSet<Pair<String, String>>()
+        val reconciliations = mutableListOf<Pair<DrawFiveDayRiskEvaluation, DrawAutoRestrictionReconciliation>>()
+        var updatedRuleCount = 0
+
+        evaluations.forEach { eval ->
+            val reconciliation = FiveDayRiskAutoRestrictEngine.reconcileDailyRulesForDraw(
+                evaluation = eval,
+                existingDrawRules = rulesByDrawId[eval.drawId].orEmpty(),
+                previousAutoNumbers = prevAutoByDrawId[eval.drawId].orEmpty().toSet()
+            )
+            reconciliation.rulesToUpsert.forEach { rule ->
+                dao.upsertNumberRule(rule)
+                updatedRuleCount++
+            }
+            reconciliation.activeSystemAutoNumbers.forEach { num ->
+                newAutoPairs.add(eval.drawId to num)
+            }
+            reconciliations.add(eval to reconciliation)
+        }
+
+        prefs.recordAutoRiskRestrictionRun(
+            dayKey = todayKey,
+            restrictedPairsCsv = FiveDayRiskAutoRestrictEngine.encodeAutoRestrictedPairs(newAutoPairs)
+        )
+
+        val auditSummary = reconciliations.joinToString(" | ") { (eval, rec) ->
+            val topDesc = if (eval.topTwoAutoRestricted.isEmpty()) {
+                "sin números en 5 matrices"
+            } else {
+                eval.topTwoAutoRestricted.joinToString(", ") { stat ->
+                    val originTag = if (stat.number in rec.preservedOwnerNumbers) "Dueño" else "Sistema"
+                    "Nº ${stat.number} [$originTag] (prom. C$ ${"%.2f".format(stat.averagePrize5Days)})"
+                }
+            }
+            val revertedDesc = if (rec.revertedToNormalNumbers.isNotEmpty()) {
+                " • normalizados ayer: ${rec.revertedToNormalNumbers.joinToString(",")}"
+            } else {
+                ""
+            }
+            "${eval.drawName}: Top 2 -> $topDesc$revertedDesc"
+        }
+        recordAudit(
+            actor = actor,
+            tenantId = SecurityConstants.TENANT_INTERNAL,
+            action = "DAILY_FIVE_DAY_RISK_AUTO_RESTRICT",
+            entityType = "NUMBER_RULE",
+            entityId = todayKey,
+            plainDetails = "Prevención automática de riesgo financiero ($todayKey, máx. 2 automáticos por sorteo / 5 matrices últimos 5 días): $auditSummary"
+        )
+
+        return updatedRuleCount
+    }
+
+    /**
      * General Dynamic Local Draw Cap rule:
-     * For every booth configured with [CapMode.DYNAMIC], calculates the sum and average of the
-     * last 3 finished draws of the same draw name belonging to that booth (minimum C$ 5,000.00),
-     * and persists the updated per-draw local caps into [BoothEntity.drawSalesLimitsCsv].
+     * For every booth configured with [CapMode.DYNAMIC], calculates the average of the
+     * last 3 finished sales of each draw belonging to that booth, maps it to the 9-tier
+     * maximum prize cap scale (C$ 5,000 – C$ 50,000), and persists the updated per-draw
+     * local caps into [BoothEntity.drawSalesLimitsCsv].
      */
     suspend fun recalculateDynamicBoothCapsForTenant(
         tenantId: String,
@@ -2319,7 +3329,8 @@ class Prueba2Repository(
             }
             val evaluations = DynamicBoothCapCalculator.computeDynamicLimitsForBooth(updated, draws, finishedRecords)
             val detailSummary = evaluations.values.joinToString(", ") { eval ->
-                "${eval.drawName}: suma(${eval.sampleCount})=C$${"%.2f".format(eval.sumOfLastDraws)} -> prom=C$${"%.2f".format(eval.averageAmount)} -> tope=C$${"%.2f".format(eval.adjustedDynamicCap)}"
+                val tier = DynamicBoothCapCalculator.tierBracketLabel(eval.averageAmount)
+                "${eval.drawName}: prom(${eval.sampleCount})=C$${"%.2f".format(eval.averageAmount)} [$tier] -> tope=C$${"%.2f".format(eval.adjustedDynamicCap)}"
             }
             recordAudit(
                 actor = actor,
@@ -2327,7 +3338,7 @@ class Prueba2Repository(
                 action = "BOOTH_DYNAMIC_CAP_RECALCULATED",
                 entityType = "BOOTH",
                 entityId = updated.id,
-                plainDetails = "Tope dinámico actualizado automáticamente en puesto '${updated.name}' (regla últimos 3 sorteos del mismo nombre, mín. C$ 5,000): $detailSummary"
+                plainDetails = "Tope dinámico actualizado automáticamente en puesto '${updated.name}' (escala por promedio de últimas 3 ventas): $detailSummary"
             )
             updatedCount++
         }
@@ -2348,7 +3359,11 @@ class Prueba2Repository(
         drawSalesLimits: Map<String, Double> = emptyMap(),
         capMode: CapMode,
         salesRegime: SalesRegime,
-        physicalPrintEnabled: Boolean
+        physicalPrintEnabled: Boolean,
+        qrPrintEnabled: Boolean = true,
+        raffleNamePrintEnabled: Boolean = true,
+        monthlyRentAmount: Double = 0.0,
+        monthlyElectricityAmount: Double = 0.0
     ): Result<BoothEntity> {
         // Finalized Governance: Strictly Administrator-exclusive post creation
         if (actor.roleEnum != UserRole.ADMINISTRATOR) {
@@ -2371,14 +3386,25 @@ class Prueba2Repository(
         if (salesLimit <= 0.0) {
             return Result.failure(IllegalArgumentException("El límite de venta por número (C$) es obligatorio y debe ser mayor a 0."))
         }
+        if (monthlyRentAmount < 0.0 || monthlyElectricityAmount < 0.0) {
+            return Result.failure(IllegalArgumentException("Los gastos mensuales de Alquiler y Energía no pueden ser negativos."))
+        }
         val seller = dao.getUserById(assignedSellerId)
             ?: return Result.failure(IllegalArgumentException("Debe asignar un Vendedor/Rotador preexistente en la base de datos."))
         if (seller.tenantId != actor.tenantId) {
             return Result.failure(IllegalStateException("Aislamiento Multi-Tenant: El vendedor no pertenece a este entorno."))
         }
         val sellerBelongsToAdmin = seller.administratorId == actor.id || seller.createdByUserId == actor.id
-        if (!seller.roleEnum.isStandardSeller || !sellerBelongsToAdmin) {
-            return Result.failure(IllegalStateException("Normativa: Solo puede asignar puestos a Vendedores/Rotadores asignados o agregados por usted."))
+        if (seller.roleEnum != UserRole.SELLER || !sellerBelongsToAdmin) {
+            return Result.failure(
+                IllegalStateException(
+                    if (seller.roleEnum == UserRole.ROTATOR) {
+                        "Regla General: El puesto debe tener asignado un Vendedor titular. Los Rotadores se asignan temporalmente por sorteo y fecha desde la opción 'Asignar Rotador' del puesto."
+                    } else {
+                        "Normativa: Solo puede asignar puestos a Vendedores asignados o agregados por usted."
+                    }
+                )
+            )
         }
         val existingTenantBooths = dao.observeBoothsByTenant(actor.tenantId).first()
         val alreadyAssignedBooth = existingTenantBooths.firstOrNull { it.assignedSellerId == seller.id }
@@ -2447,9 +3473,13 @@ class Prueba2Repository(
             capMode = capMode.name,
             salesRegime = salesRegime.name,
             physicalPrintEnabled = physicalPrintEnabled,
+            qrPrintEnabled = qrPrintEnabled,
+            raffleNamePrintEnabled = raffleNamePrintEnabled,
             isSuspended = false,
             isExternalRental = actor.isExternalRental,
-            externalCompanyName = actor.externalCompanyName
+            externalCompanyName = actor.externalCompanyName,
+            monthlyRentAmount = monthlyRentAmount.coerceAtLeast(0.0),
+            monthlyElectricityAmount = monthlyElectricityAmount.coerceAtLeast(0.0)
         )
         dao.insertBooth(booth)
         // Update Seller / Rotator user record with assigned booth for HR control
@@ -2501,7 +3531,7 @@ class Prueba2Repository(
             action = "BOOTH_CREATED",
             entityType = "BOOTH",
             entityId = booth.id,
-            plainDetails = "ID Puesto='${booth.boothCode}' | Rifa='${booth.raffleName}' | Puesto='${booth.name}' (${booth.location}) creado por Admin. LogoGuardadoBD=${cleanLogoUri.isNotBlank()}, Vendedor=${seller.username}, LímitePorNúmero=C$ ${"%.2f".format(booth.salesLimit)}, TopesLocalesSorteos=${resolvedDrawLimits.size}, Clasificación=${if (booth.isExternalRental) "EXTERNO (${booth.externalCompanyName})" else "INTERNO"}"
+            plainDetails = "ID Puesto='${booth.boothCode}' | Rifa='${booth.raffleName}' | Puesto='${booth.name}' (${booth.location}) creado por Admin. LogoGuardadoBD=${cleanLogoUri.isNotBlank()}, Vendedor=${seller.username}, LímitePorNúmero=C$ ${"%.2f".format(booth.salesLimit)}, AlquilerMensual=C$ ${"%.2f".format(booth.monthlyRentAmount)}, EnergíaMensual=C$ ${"%.2f".format(booth.monthlyElectricityAmount)}, TopesLocalesSorteos=${resolvedDrawLimits.size}, Clasificación=${if (booth.isExternalRental) "EXTERNO (${booth.externalCompanyName})" else "INTERNO"}"
         )
         return Result.success(booth)
     }
@@ -2539,7 +3569,11 @@ class Prueba2Repository(
         drawSalesLimits: Map<String, Double> = emptyMap(),
         capMode: CapMode,
         salesRegime: SalesRegime,
-        physicalPrintEnabled: Boolean
+        physicalPrintEnabled: Boolean,
+        qrPrintEnabled: Boolean = booth.qrPrintEnabled,
+        raffleNamePrintEnabled: Boolean = booth.raffleNamePrintEnabled,
+        monthlyRentAmount: Double = booth.monthlyRentAmount,
+        monthlyElectricityAmount: Double = booth.monthlyElectricityAmount
     ): Result<BoothEntity> {
         if (actor.roleEnum != UserRole.ADMINISTRATOR || booth.adminId != actor.id) {
             return Result.failure(
@@ -2559,6 +3593,9 @@ class Prueba2Repository(
         if (salesLimit <= 0.0) {
             return Result.failure(IllegalArgumentException("El límite de venta por número (C$) debe ser mayor a 0."))
         }
+        if (monthlyRentAmount < 0.0 || monthlyElectricityAmount < 0.0) {
+            return Result.failure(IllegalArgumentException("Los gastos mensuales de Alquiler y Energía no pueden ser negativos."))
+        }
         if (permittedDrawIds.isEmpty()) {
             return Result.failure(IllegalArgumentException("Debe asociar al menos un sorteo al puesto."))
         }
@@ -2566,8 +3603,13 @@ class Prueba2Repository(
             ?: return Result.failure(IllegalArgumentException("Debe asignar un Vendedor/Rotador preexistente."))
         val sellerBelongsToAdmin = seller.administratorId == actor.id || seller.createdByUserId == actor.id
         val isKeepingCurrentSeller = seller.id == booth.assignedSellerId
+        if (!isKeepingCurrentSeller && seller.roleEnum == UserRole.ROTATOR) {
+            return Result.failure(
+                IllegalStateException("Regla General: Un puesto solo puede tener como titular a un Vendedor. Para que un Rotador venda en este puesto, utilice 'Asignar Rotador' especificando sorteo(s) y fechas de vigencia.")
+            )
+        }
         if (!seller.roleEnum.isStandardSeller || (!sellerBelongsToAdmin && !isKeepingCurrentSeller)) {
-            return Result.failure(IllegalStateException("Normativa: Solo puede asignar Vendedores/Rotadores asignados o agregados por usted."))
+            return Result.failure(IllegalStateException("Normativa: Solo puede asignar Vendedores asignados o agregados por usted."))
         }
         val existingTenantBooths = dao.observeBoothsByTenant(booth.tenantId).first()
         val otherAssignedBooth = existingTenantBooths.firstOrNull { it.id != booth.id && it.assignedSellerId == seller.id }
@@ -2621,8 +3663,12 @@ class Prueba2Repository(
             capMode = capMode.name,
             salesRegime = salesRegime.name,
             physicalPrintEnabled = physicalPrintEnabled,
+            qrPrintEnabled = qrPrintEnabled,
+            raffleNamePrintEnabled = raffleNamePrintEnabled,
             isExternalRental = actor.isExternalRental,
-            externalCompanyName = actor.externalCompanyName
+            externalCompanyName = actor.externalCompanyName,
+            monthlyRentAmount = monthlyRentAmount.coerceAtLeast(0.0),
+            monthlyElectricityAmount = monthlyElectricityAmount.coerceAtLeast(0.0)
         )
         dao.updateBooth(updated)
 
@@ -2798,7 +3844,9 @@ class Prueba2Repository(
         salesRegime: SalesRegime,
         capMode: CapMode,
         physicalPrintEnabled: Boolean,
-        isSuspended: Boolean
+        isSuspended: Boolean,
+        qrPrintEnabled: Boolean = booth.qrPrintEnabled,
+        raffleNamePrintEnabled: Boolean = booth.raffleNamePrintEnabled
     ): Result<Unit> {
         if (actor.roleEnum != UserRole.ADMINISTRATOR || booth.adminId != actor.id) {
             return Result.failure(IllegalStateException("Normativa: Únicamente el Administrador propietario puede modificar o suspender puestos."))
@@ -2807,6 +3855,8 @@ class Prueba2Repository(
             salesRegime = salesRegime.name,
             capMode = capMode.name,
             physicalPrintEnabled = physicalPrintEnabled,
+            qrPrintEnabled = qrPrintEnabled,
+            raffleNamePrintEnabled = raffleNamePrintEnabled,
             isSuspended = isSuspended
         )
         val updated = if (capMode == CapMode.DYNAMIC) {
@@ -2833,7 +3883,7 @@ class Prueba2Repository(
             action = "BOOTH_MODIFIED",
             entityType = "BOOTH",
             entityId = booth.id,
-            plainDetails = "Puesto '${booth.name}': Régimen ${booth.salesRegime}->${salesRegime.name}, Tope ${booth.capMode}->${capMode.name}, Impresión=$physicalPrintEnabled, Suspendido=$isSuspended"
+            plainDetails = "Puesto '${booth.name}': Régimen ${booth.salesRegime}->${salesRegime.name}, Tope ${booth.capMode}->${capMode.name}, Impresión=$physicalPrintEnabled, ImpresiónQR=$qrPrintEnabled, ImprimirNombreRifa=$raffleNamePrintEnabled, Suspendido=$isSuspended"
         )
         return Result.success(Unit)
     }
@@ -2993,6 +4043,38 @@ class Prueba2Repository(
         serverNowMillis: Long = System.currentTimeMillis(),
         timeZone: TimeZone = TimeZone.getDefault(),
         targetDrawDateMillis: Long? = null
+    ): Result<TicketReceiptResult> = withContext(Dispatchers.IO) {
+        executeTicketSaleInternal(
+            seller = seller,
+            draw = draw,
+            booth = booth,
+            cart = cart,
+            customer = customer,
+            customerName = customerName,
+            customerPhone = customerPhone,
+            paymentMethod = paymentMethod,
+            currency = currency,
+            useLoyaltyFreeTicket = useLoyaltyFreeTicket,
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone,
+            targetDrawDateMillis = targetDrawDateMillis
+        )
+    }
+
+    private suspend fun executeTicketSaleInternal(
+        seller: UserEntity,
+        draw: DrawEntity,
+        booth: BoothEntity?,
+        cart: List<CartLineItem>,
+        customer: CustomerEntity?,
+        customerName: String,
+        customerPhone: String,
+        paymentMethod: PaymentMethod,
+        currency: CurrencyCode = CurrencyCode.NIO,
+        useLoyaltyFreeTicket: Boolean = false,
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault(),
+        targetDrawDateMillis: Long? = null
     ): Result<TicketReceiptResult> {
         val sysPrefs = prefs.preferencesFlow.first()
         if (!seller.roleEnum.isStandardSeller) {
@@ -3033,45 +4115,49 @@ class Prueba2Repository(
             )
             return Result.failure(IllegalStateException("Bloqueo Automático por Hora Límite del Servidor: El sorteo '${draw.name}' (cierre ${draw.cutoffTime}) superó la hora oficial permitida y ya no admite ventas."))
         }
-        val tenantBooths = dao.observeBoothsByTenant(seller.tenantId).first()
-        val assignedBooth = tenantBooths.firstOrNull {
-            booth != null && it.id == booth.id && it.assignedSellerId == seller.id
-        } ?: tenantBooths.firstOrNull { it.assignedSellerId == seller.id && !it.isSuspended }
-            ?: tenantBooths.firstOrNull { it.assignedSellerId == seller.id }
-
-        if (assignedBooth == null) {
+        val tenantBooths = dao.getBoothsByTenantOnce(seller.tenantId)
+        val tenantDrawsById = dao.getDrawsByTenantOnce(seller.tenantId).associateBy { it.id }
+        val tenantAssignments = dao.getRotatorBoothAssignmentsByTenant(seller.tenantId)
+        val authResult = RotatorAssignmentEngine.authorizeUserSale(
+            user = seller,
+            preferredBooth = booth,
+            draw = draw,
+            targetDateKey = effectiveDateKey,
+            tenantBooths = tenantBooths,
+            assignments = tenantAssignments,
+            drawsById = tenantDrawsById,
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone,
+            activeSellerBoothSessions = sysPrefs.activeSellerBoothSessions
+        )
+        if (!authResult.authorized || authResult.booth == null) {
+            val reason = authResult.denialReason
+                ?: "Acceso denegado: Solo el vendedor asignado al puesto o un rotador con asignación vigente puede vender."
             recordAudit(
                 actor = seller,
                 tenantId = seller.tenantId,
-                action = "POS_SALE_BLOCKED_UNASSIGNED_BOOTH",
+                action = "POS_SALE_BLOCKED_GENERAL_RULE",
                 entityType = "USER",
                 entityId = seller.id,
-                plainDetails = "Acceso a venta denegado: ${seller.fullName} (${seller.roleEnum.labelEs}) intentó vender en '${draw.name}' sin tener un puesto asignado."
+                plainDetails = "Venta bloqueada (Regla General): ${seller.fullName} (${seller.roleEnum.labelEs}) en '${draw.name}' ($effectiveDateDisplay). Motivo: $reason"
             )
-            return Result.failure(
-                IllegalStateException("Acceso denegado: No tienes un puesto asignado. Contacta a tu Administrador para que te asigne un puesto y habilitar las ventas.")
-            )
+            return Result.failure(IllegalStateException(reason))
         }
-        if (assignedBooth.isSuspended) {
-            return Result.failure(IllegalStateException("El puesto '${assignedBooth.name}' se encuentra suspendido."))
-        }
-        if (assignedBooth.permittedDrawIds.isNotEmpty() && draw.id !in assignedBooth.permittedDrawIds) {
-            return Result.failure(IllegalStateException("El puesto '${assignedBooth.name}' no está autorizado para vender en '${draw.name}'."))
-        }
+        val assignedBooth = authResult.booth
         if (cart.isEmpty()) {
             return Result.failure(IllegalArgumentException("Agregue al menos un número al boleto."))
         }
 
-        val rulesMap = dao.observeNumberRulesByTenant(draw.tenantId).first()
-            .filter { it.drawId == draw.id }
+        val rulesMap = dao.getNumberRulesByTenantAndDrawOnce(draw.tenantId, draw.id)
             .associateBy { it.number }
 
-        val existingTickets = dao.observeTicketsByTenant(draw.tenantId).first()
-            .filter {
-                it.drawId == draw.id &&
-                    !it.isVoided &&
-                    DailyDrawRegistryBuilder.dayKeyOf(it.createdAt, timeZone) == effectiveDateKey
-            }
+        val (dayStartMs, dayEndMs) = DailyDrawRegistryBuilder.dayBoundsMillis(effectiveSaleMillis, timeZone)
+        val existingTickets = dao.getActiveTicketsForDrawInRange(
+            tenantId = draw.tenantId,
+            drawId = draw.id,
+            startMillis = dayStartMs,
+            endMillis = dayEndMs
+        )
 
         // P0 CRITICAL PROFITABILITY ENGINE: Exact Restricted Numbers Rules (0)-(5) & Permitted-First Order
         val regime = assignedBooth.salesRegimeEnum
@@ -3092,7 +4178,7 @@ class Prueba2Repository(
                 if (buyerPrevRestricted + cartRestrictedAmt > draw.maxRestrictedPerBuyer) {
                     return Result.failure(
                         IllegalStateException(
-                            "Límite por comprador (${customer.uniqueCode}) en números restringidos excedido (${"%.2f".format(buyerPrevRestricted + cartRestrictedAmt)} / ${"%.2f".format(draw.maxRestrictedPerBuyer)})."
+                            "Límite por comprador (${customer.uniqueCode}) en números restringidos excedido (${formatNetCordobas(buyerPrevRestricted + cartRestrictedAmt)} / ${formatNetCordobas(draw.maxRestrictedPerBuyer)})."
                         )
                     )
                 }
@@ -3127,7 +4213,7 @@ class Prueba2Repository(
                 if (ticketNumTotal > assignedBooth.salesLimit + 0.0001) {
                     return Result.failure(
                         IllegalStateException(
-                            "Límite de venta por número en un solo boleto excedido en '${assignedBooth.name}' para el Nº ${line.number} (C$ ${"%.2f".format(ticketNumTotal)} / máx. C$ ${"%.2f".format(assignedBooth.salesLimit)} por boleto)."
+                            "Límite de venta por número en un solo boleto excedido en '${assignedBooth.name}' para el Nº ${line.number} (${formatNetCordobas(ticketNumTotal)} / máx. ${formatNetCordobas(assignedBooth.salesLimit)} por boleto)."
                         )
                     )
                 }
@@ -3137,7 +4223,7 @@ class Prueba2Repository(
                 val customCap = rulesMap[line.number]?.customCap
                 if (customCap != null && customCap > 0.0 && projected > customCap) {
                     return Result.failure(
-                        IllegalStateException("Tope manual excedido para el Nº ${line.number}: acumulado C$ ${"%.2f".format(projected)} supera C$ ${"%.2f".format(customCap)}.")
+                        IllegalStateException("Tope manual excedido para el Nº ${line.number}: acumulado ${formatNetCordobas(projected)} supera ${formatNetCordobas(customCap)}.")
                     )
                 }
                 volumeByNumber[line.number] = projected
@@ -3161,7 +4247,7 @@ class Prueba2Repository(
                 val maxLocalSalePerNum = localDrawPrizeCap / draw.payoutMultiplier.coerceAtLeast(1.0)
                 return Result.failure(
                     IllegalStateException(
-                        "Tope de premio local del sorteo '${draw.name}' en el puesto '${assignedBooth.name}' excedido para el Nº $badNum: premio equivalente C$ ${"%.2f".format(projectedBoothEqPrize)} supera el tope local de C$ ${"%.2f".format(localDrawPrizeCap)} (venta máx. C$ ${"%.2f".format(maxLocalSalePerNum)} por número a ${draw.payoutMultiplier.toInt()}x)."
+                        "Tope de premio local del sorteo '${draw.name}' en el puesto '${assignedBooth.name}' excedido para el Nº $badNum: premio equivalente ${formatNetCordobas(projectedBoothEqPrize)} supera el tope local de ${formatNetCordobas(localDrawPrizeCap)} (venta máx. ${formatNetCordobas(maxLocalSalePerNum)} por número a ${draw.payoutMultiplier.toInt()}x)."
                     )
                 )
             }
@@ -3182,23 +4268,27 @@ class Prueba2Repository(
             val maxSalePerNumber = draw.maxTotalRiskCap / draw.payoutMultiplier.coerceAtLeast(1.0)
             return Result.failure(
                 IllegalStateException(
-                    "Tope de pérdida/premio equivalente excedido en '${draw.name}' para el Nº $badNum: premio equivalente acumulado C$ ${"%.2f".format(projectedEqPrize)} supera el tope máximo de C$ ${"%.2f".format(draw.maxTotalRiskCap)} (venta máx. C$ ${"%.2f".format(maxSalePerNumber)} por número a ${draw.payoutMultiplier.toInt()}x)."
+                    "Tope de pérdida/premio equivalente excedido en '${draw.name}' para el Nº $badNum: premio equivalente acumulado ${formatNetCordobas(projectedEqPrize)} supera el tope máximo de ${formatNetCordobas(draw.maxTotalRiskCap)} (venta máx. ${formatNetCordobas(maxSalePerNumber)} por número a ${draw.payoutMultiplier.toInt()}x)."
                 )
             )
         }
+        val highValueRuleValidation = RestrictedNumberValidator.validateHighValueCompanionRule(cart)
+        if (!highValueRuleValidation.isValid) {
+            return Result.failure(IllegalStateException(highValueRuleValidation.message))
+        }
+
         val cappedNumbers = cart.map { it.number }.distinct()
             .map { num -> num to ((volumeByNumber[num] ?: 0.0) * draw.payoutMultiplier) }
             .filter { (_, eqPrize) -> eqPrize >= draw.maxTotalRiskCap - 0.0001 }
 
-        val activePromos = allPromotions.first()
-            .filter { it.targetBoothId == assignedBooth.id && it.isActive && it.sellerPrintEnabled }
+        val activePromos = dao.getActivePromotionsForBoothOnce(assignedBooth.id)
             .map { it.title }
 
-        val physicalPrint = sysPrefs.globalPhysicalPrintEnabled && assignedBooth.physicalPrintEnabled
+        val physicalPrint = assignedBooth.physicalPrintEnabled
         val folioUuid = UUID.randomUUID().toString()
         val totalAmount = cart.sumOf { it.amount }
         val qrCode = SecurityConstants.generateQrVerificationCode(folioUuid, draw.id, cart.first().number, totalAmount)
-        val royaltyCode = if (activePromos.isNotEmpty() || totalAmount >= 50.0) {
+        val royaltyCode = if (activePromos.isNotEmpty()) {
             "REG-${SecurityConstants.sha256Hex("$folioUuid|$totalAmount").take(6).uppercase()}"
         } else ""
 
@@ -3242,6 +4332,12 @@ class Prueba2Repository(
             )
         }
         dao.insertTickets(entities)
+        if (draw.tenantId == SecurityConstants.TENANT_INTERNAL &&
+            totalAmount > 0.0 &&
+            draw.cajaPaymentStatus != CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT.name
+        ) {
+            dao.updateDraw(draw.copy(cajaPaymentStatus = CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT.name))
+        }
 
         // Update Customer Loyalty Points & Referral Bonus
         if (customer != null) {
@@ -3276,7 +4372,7 @@ class Prueba2Repository(
                     sellerId = seller.id,
                     severity = "CRITICAL",
                     category = "RISK_CAP",
-                    message = "Nº $hitNum alcanzó el 100% del tope de premio equivalente (C$ ${"%.2f".format(hitEqPrize)} / C$ ${"%.2f".format(draw.maxTotalRiskCap)}) en ${draw.name}. Ventas adicionales en Nº $hitNum bloqueadas."
+                    message = "Nº $hitNum alcanzó el 100% del tope de premio equivalente (${formatNetCordobas(hitEqPrize)} / ${formatNetCordobas(draw.maxTotalRiskCap)}) en ${draw.name}. Ventas adicionales en Nº $hitNum bloqueadas."
                 )
             )
             recordAudit(
@@ -3285,24 +4381,27 @@ class Prueba2Repository(
                 action = "NUMBER_EQUIVALENT_PRIZE_CAP_REACHED",
                 entityType = "DRAW",
                 entityId = draw.id,
-                plainDetails = "ALERTA CRÍTICA: Nº $hitNum alcanzó el tope de premio equivalente/pérdida máxima (C$ ${"%.2f".format(hitEqPrize)} / C$ ${"%.2f".format(draw.maxTotalRiskCap)}) en '${draw.name}'."
+                plainDetails = "ALERTA CRÍTICA: Nº $hitNum alcanzó el tope de premio equivalente/pérdida máxima (${formatNetCordobas(hitEqPrize)} / ${formatNetCordobas(draw.maxTotalRiskCap)}) en '${draw.name}'."
             )
         }
 
-        // Automated Cash Holding Threshold Check for Supervising Administrator
+        // Automated Cash Holding Threshold Check for Supervising Administrator (indexed SQL aggregation)
         if (paymentMethod == PaymentMethod.CASH && !useLoyaltyFreeTicket) {
             val supervisingAdmin = dao.getUserById(assignedBooth.adminId)
             if (supervisingAdmin != null) {
-                val adminBoothIds = dao.observeBoothsByTenant(draw.tenantId).first()
-                    .filter { it.adminId == supervisingAdmin.id }.map { it.id }.toSet()
-                val uncollectedCash = dao.observeTicketsByTenant(draw.tenantId).first()
-                    .filter { !it.isVoided && it.boothId in adminBoothIds && it.paymentEnum == PaymentMethod.CASH && it.shiftStateEnum != ShiftAccountingState.SETTLED }
-                    .sumOf { it.amount }
+                val adminBoothIds = dao.getAdminBoothIdsOnce(draw.tenantId, supervisingAdmin.id)
+                val uncollectedCash = if (adminBoothIds.isEmpty()) {
+                    0.0
+                } else {
+                    dao.sumUncollectedCashForBooths(draw.tenantId, adminBoothIds)
+                }
                 if (uncollectedCash >= supervisingAdmin.cashHoldingLimit) {
-                    val existingAlert = allFraudAlerts.first().any {
-                        !it.isResolved && it.category == "CASH_THRESHOLD" && it.sellerId == supervisingAdmin.id
-                    }
-                    if (!existingAlert) {
+                    val existingAlertCount = dao.countUnresolvedFraudAlertsByCategoryAndSeller(
+                        tenantId = draw.tenantId,
+                        category = "CASH_THRESHOLD",
+                        sellerId = supervisingAdmin.id
+                    )
+                    if (existingAlertCount == 0) {
                         dao.insertFraudAlert(
                             FraudAnomalyAlertEntity(
                                 tenantId = draw.tenantId,
@@ -3310,12 +4409,20 @@ class Prueba2Repository(
                                 sellerId = supervisingAdmin.id,
                                 severity = "HIGH",
                                 category = "CASH_THRESHOLD",
-                                message = "Umbral de efectivo excedido para Admin ${supervisingAdmin.fullName}: ${"%.2f".format(uncollectedCash)} / límite ${"%.2f".format(supervisingAdmin.cashHoldingLimit)}. Requerida entrega a Caja."
+                                message = "Umbral de efectivo excedido para Admin ${supervisingAdmin.fullName}: ${formatNetCordobas(uncollectedCash)} / límite ${formatNetCordobas(supervisingAdmin.cashHoldingLimit)}. Requerida entrega a Caja."
                             )
                         )
                     }
                 }
             }
+        }
+
+        if (seller.roleEnum == UserRole.ROTATOR) {
+            syncRotatorAssignmentsLifecycle(
+                tenantId = draw.tenantId,
+                serverNowMillis = serverNowMillis,
+                timeZone = timeZone
+            )
         }
 
         recordAudit(
@@ -3347,11 +4454,579 @@ class Prueba2Repository(
                 paymentMethod = paymentMethod,
                 qrVerificationCode = qrCode,
                 physicalPrinted = physicalPrint,
+                printQrEnabled = assignedBooth.qrPrintEnabled,
+                printRaffleNameEnabled = assignedBooth.raffleNamePrintEnabled,
                 appliedPromotions = activePromos,
                 royaltyCode = royaltyCode,
                 isLoyaltyFreeTicket = useLoyaltyFreeTicket,
                 reprintCount = 0,
                 timestamp = effectiveSaleMillis,
+                drawDateKey = effectiveDateKey,
+                drawDateDisplay = effectiveDateDisplay
+            )
+        )
+    }
+
+    data class RealTimePosAddResult(
+        val draftFolioUuid: String,
+        val addedLines: List<TicketSaleEntity>,
+        val rejectedItems: List<CartEntryRejection>,
+        val activeDraftLines: List<TicketSaleEntity>
+    ) {
+        val hasRejections: Boolean get() = rejectedItems.isNotEmpty()
+        val rejectionSummaryMessage: String?
+            get() = if (rejectedItems.isEmpty()) null else rejectedItems.joinToString("\n") { "• ${it.reason}" }
+    }
+
+    /**
+     * Validates each candidate number + amount in real time against live shift caps, booth local limits,
+     * and restricted number directives. Every valid entry is immediately persisted (sold/reserved in real time)
+     * under [draftFolioUuid] so its shift cap capacity is consumed immediately and final emission never denies it.
+     * Rejected entries are NOT added and their exact reasons are returned for immediate seller feedback.
+     */
+    suspend fun validateAndSellPosEntriesInRealTime(
+        seller: UserEntity,
+        draw: DrawEntity,
+        booth: BoothEntity?,
+        draftFolioUuid: String,
+        candidates: List<CartLineItem>,
+        customer: CustomerEntity? = null,
+        customerName: String = "",
+        customerPhone: String = "",
+        paymentMethod: PaymentMethod = PaymentMethod.CASH,
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Result<RealTimePosAddResult> = withContext(Dispatchers.IO) {
+        val sysPrefs = prefs.preferencesFlow.first()
+        if (!seller.roleEnum.isStandardSeller) {
+            return@withContext Result.failure(IllegalStateException("Normativa POS: La venta de boletos es exclusiva para Vendedores y Rotadores/Suplentes."))
+        }
+        if (candidates.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Ingrese al menos un número y monto válido."))
+        }
+        if (draftFolioUuid.isBlank() || dao.countFinalizedTicketsByFolio(draftFolioUuid) > 0) {
+            return@withContext Result.failure(
+                IllegalStateException("Esta factura ya fue emitida. Inicie una factura nueva para agregar números.")
+            )
+        }
+
+        val tenantBooths = dao.getBoothsByTenantOnce(seller.tenantId)
+        val tenantDraws = dao.getDrawsByTenantOnce(seller.tenantId)
+        val liveDraw = tenantDraws.firstOrNull { it.id == draw.id } ?: draw
+        val todayKey = DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis, timeZone)
+        val tenantAssignments = dao.getRotatorBoothAssignmentsByTenant(seller.tenantId)
+        val authResult = RotatorAssignmentEngine.authorizeUserSale(
+            user = seller,
+            preferredBooth = booth,
+            draw = liveDraw,
+            targetDateKey = todayKey,
+            tenantBooths = tenantBooths,
+            assignments = tenantAssignments,
+            drawsById = tenantDraws.associateBy { it.id },
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone,
+            activeSellerBoothSessions = sysPrefs.activeSellerBoothSessions
+        )
+        if (!authResult.authorized || authResult.booth == null) {
+            return@withContext Result.failure(
+                IllegalStateException(
+                    authResult.denialReason
+                        ?: "Acceso denegado: Solo el vendedor asignado al puesto o un rotador con asignación vigente puede vender."
+                )
+            )
+        }
+        val assignedBooth = authResult.booth
+
+        val rulesMap = dao.getNumberRulesByTenantAndDrawOnce(liveDraw.tenantId, liveDraw.id)
+            .associateBy { it.number }
+        val (dayStartMs, dayEndMs) = DailyDrawRegistryBuilder.dayBoundsMillis(serverNowMillis, timeZone)
+        val allDrawShiftTickets = dao.getActiveTicketsForDrawInRange(
+            tenantId = liveDraw.tenantId,
+            drawId = liveDraw.id,
+            startMillis = dayStartMs,
+            endMillis = dayEndMs
+        )
+
+        val currentDraftRows = allDrawShiftTickets
+            .filter { it.ticketFolioUuid == draftFolioUuid && it.isPosDraft }
+            .sortedBy { it.createdAt }
+        val otherShiftTickets = allDrawShiftTickets
+            .filter { it.ticketFolioUuid != draftFolioUuid }
+
+        val batchResult = RestrictedNumberValidator.filterAndValidateEntriesForCart(
+            currentCart = currentDraftRows.map { CartLineItem(it.number, it.amount) },
+            candidates = candidates,
+            draw = liveDraw,
+            booth = assignedBooth,
+            rulesMap = rulesMap,
+            existingDrawShiftTickets = otherShiftTickets,
+            selectedCustomer = customer,
+            globalOperationsPaused = sysPrefs.globalOperationsPaused,
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone
+        )
+
+        if (batchResult.addedItems.isEmpty()) {
+            return@withContext Result.success(
+                RealTimePosAddResult(
+                    draftFolioUuid = draftFolioUuid,
+                    addedLines = emptyList(),
+                    rejectedItems = batchResult.rejectedItems,
+                    activeDraftLines = currentDraftRows
+                )
+            )
+        }
+
+        val resolvedPlainName = when {
+            customer != null -> cryptoVault.decrypt(customer.nameEnc)
+            customerName.isNotBlank() -> customerName.trim()
+            else -> "Venta Anónima"
+        }
+        val resolvedPlainPhone = when {
+            customer != null -> cryptoVault.decrypt(customer.phoneEnc)
+            else -> customerPhone.trim()
+        }
+        val encCustomer = customer?.nameEnc ?: cryptoVault.encrypt(resolvedPlainName)
+        val encPhone = customer?.phoneEnc ?: cryptoVault.encrypt(resolvedPlainPhone)
+        val draftQrTag = "${TicketSaleEntity.POS_DRAFT_QR_PREFIX}${draftFolioUuid.take(8).uppercase()}"
+        val baseTs = maxOf(serverNowMillis, (currentDraftRows.maxOfOrNull { it.createdAt } ?: 0L) + 1L)
+
+        val newEntities = batchResult.addedItems.mapIndexed { idx, line ->
+            TicketSaleEntity(
+                ticketFolioUuid = draftFolioUuid,
+                tenantId = liveDraw.tenantId,
+                drawId = liveDraw.id,
+                boothId = assignedBooth.id,
+                boothCode = assignedBooth.displayBoothCode,
+                boothName = assignedBooth.name,
+                sellerId = seller.id,
+                customerId = customer?.id,
+                customerCode = customer?.uniqueCode ?: "",
+                customerNameEnc = encCustomer,
+                customerPhoneEnc = encPhone,
+                number = line.number,
+                amount = line.amount,
+                currency = CurrencyCode.NIO.name,
+                paymentMethod = paymentMethod.name,
+                qrCodeHash = draftQrTag,
+                physicalPrinted = false,
+                originalPrinted = false,
+                shiftState = ShiftAccountingState.ACTIVE_TRANSIT.name,
+                isOfflineQueued = seller.isOfflineMode,
+                royaltyCode = "",
+                isLoyaltyFreeTicket = false,
+                createdAt = baseTs + idx
+            )
+        }
+        dao.insertTickets(newEntities)
+
+        Result.success(
+            RealTimePosAddResult(
+                draftFolioUuid = draftFolioUuid,
+                addedLines = newEntities,
+                rejectedItems = batchResult.rejectedItems,
+                activeDraftLines = currentDraftRows + newEntities
+            )
+        )
+    }
+
+    /**
+     * Removes a single real-time reserved line from the active digital POS invoice (releasing its shift cap),
+     * preventing removal of a permitted number if remaining restricted lines in the invoice still depend on it.
+     */
+    suspend fun removeRealTimePosDraftLine(
+        actor: UserEntity,
+        draw: DrawEntity?,
+        booth: BoothEntity?,
+        draftFolioUuid: String,
+        ticketSaleId: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val draftRows = dao.getPosDraftTicketsByFolio(draftFolioUuid)
+
+        val target = draftRows.firstOrNull { it.id == ticketSaleId } ?: return@withContext Result.success(Unit)
+        if (actor.roleEnum == UserRole.SELLER) {
+            val tenantAssignments = dao.getRotatorBoothAssignmentsByTenant(actor.tenantId)
+            val tenantDrawsById = dao.getDrawsByTenantOnce(actor.tenantId).associateBy { it.id }
+            val draftDateKey = RotatorAssignmentEngine.dayKeyOf(target.createdAt)
+            val drawLock = RotatorAssignmentEngine.findSellerDrawDenialByRotator(
+                seller = actor,
+                boothId = booth?.id ?: target.boothId,
+                boothName = booth?.name ?: target.boothName,
+                boothPermittedDrawIds = booth?.permittedDrawIds.orEmpty(),
+                drawId = target.drawId,
+                drawName = draw?.name ?: tenantDrawsById[target.drawId]?.name.orEmpty(),
+                targetDateKey = draftDateKey,
+                assignments = tenantAssignments,
+                drawsById = tenantDrawsById,
+                serverNowMillis = System.currentTimeMillis()
+            )
+            if (drawLock != null) {
+                return@withContext Result.failure(IllegalStateException(drawLock.message))
+            }
+        }
+        val remaining = draftRows.filter { it.id != ticketSaleId }
+
+        if (remaining.isNotEmpty() && draw != null && booth?.salesRegimeEnum == SalesRegime.CONDITIONAL) {
+            val rulesMap = dao.getNumberRulesByTenantAndDrawOnce(draw.tenantId, draw.id)
+                .associateBy { it.number }
+            val validation = RestrictedNumberValidator.validateCart(
+                remaining.map { CartLineItem(it.number, it.amount) },
+                rulesMap
+            )
+            if (!validation.isValid) {
+                return@withContext Result.failure(
+                    IllegalStateException(
+                        "No se puede quitar el Nº ${target.number} porque otros números restringidos en la factura dependen de él. Quite primero los restringidos. (${validation.message})"
+                    )
+                )
+            }
+        }
+
+        dao.deleteTicketById(ticketSaleId)
+        Result.success(Unit)
+    }
+
+    /**
+     * Discards all unfinalized real-time POS draft lines for [draftFolioUuid], immediately releasing shift caps.
+     */
+    suspend fun discardRealTimePosDraft(draftFolioUuid: String) = withContext(Dispatchers.IO) {
+        if (draftFolioUuid.isNotBlank()) {
+            dao.deletePosDraftTicketsByFolio(draftFolioUuid)
+        }
+    }
+
+    /**
+     * Synchronizes in-progress checkout metadata (customer, payment method, loyalty toggle) onto persisted
+     * `isPosDraft == true` rows so closing and reopening the app restores the complete sale state.
+     */
+    suspend fun updateRealTimePosDraftMetadata(
+        actor: UserEntity,
+        draftFolioUuid: String,
+        customer: CustomerEntity?,
+        customerName: String,
+        customerPhone: String,
+        paymentMethod: PaymentMethod,
+        useLoyaltyFreeTicket: Boolean
+    ) = withContext(Dispatchers.IO) {
+        if (draftFolioUuid.isBlank()) return@withContext
+        val draftRows = dao.getPosDraftTicketsByFolio(draftFolioUuid)
+        if (draftRows.isEmpty()) return@withContext
+
+        val resolvedPlainName = when {
+            customer != null -> cryptoVault.decrypt(customer.nameEnc)
+            customerName.isNotBlank() -> customerName.trim()
+            else -> "Venta Anónima"
+        }
+        val resolvedPlainPhone = when {
+            customer != null -> cryptoVault.decrypt(customer.phoneEnc)
+            else -> customerPhone.trim()
+        }
+        val encCustomer = customer?.nameEnc ?: cryptoVault.encrypt(resolvedPlainName)
+        val encPhone = customer?.phoneEnc ?: cryptoVault.encrypt(resolvedPlainPhone)
+
+        // Skip redundant DB write (which would trigger Room invalidation) if metadata is already identical
+        val alreadyMatches = draftRows.all { row ->
+            row.customerId == customer?.id &&
+                row.customerCode == (customer?.uniqueCode ?: "") &&
+                row.paymentMethod == paymentMethod.name &&
+                row.isLoyaltyFreeTicket == useLoyaltyFreeTicket &&
+                (customer != null || (row.customerNameEnc == encCustomer && row.customerPhoneEnc == encPhone))
+        }
+        if (alreadyMatches) return@withContext
+
+        val updated = draftRows.map { row ->
+            row.copy(
+                customerId = customer?.id,
+                customerCode = customer?.uniqueCode ?: "",
+                customerNameEnc = encCustomer,
+                customerPhoneEnc = encPhone,
+                paymentMethod = paymentMethod.name,
+                isLoyaltyFreeTicket = useLoyaltyFreeTicket
+            )
+        }
+        dao.updateTickets(updated)
+    }
+
+    /**
+     * Finalizes and emits an active real-time POS digital invoice whose lines were already validated and sold
+     * in real time upon adding. Converts the draft rows in place into the official emitted invoice with its
+     * cryptographic QR, loyalty updates, alerts, and audit log—never denying for shift caps or restricted rules.
+     */
+    suspend fun finalizeRealTimePosInvoice(
+        seller: UserEntity,
+        draw: DrawEntity,
+        booth: BoothEntity?,
+        draftFolioUuid: String,
+        fallbackCart: List<CartLineItem>,
+        customer: CustomerEntity?,
+        customerName: String,
+        customerPhone: String,
+        paymentMethod: PaymentMethod,
+        currency: CurrencyCode = CurrencyCode.NIO,
+        useLoyaltyFreeTicket: Boolean = false,
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Result<TicketReceiptResult> = withContext(Dispatchers.IO) {
+        val sysPrefs = prefs.preferencesFlow.first()
+        if (!seller.roleEnum.isStandardSeller) {
+            return@withContext Result.failure(IllegalStateException("Normativa POS: La venta de boletos es exclusiva para Vendedores y Rotadores/Suplentes."))
+        }
+
+        val draftRows = dao.getPosDraftTicketsByFolio(draftFolioUuid)
+
+        if (draftRows.isEmpty()) {
+            return@withContext if (fallbackCart.isNotEmpty()) {
+                executeTicketSale(
+                    seller = seller,
+                    draw = draw,
+                    booth = booth,
+                    cart = fallbackCart,
+                    customer = customer,
+                    customerName = customerName,
+                    customerPhone = customerPhone,
+                    paymentMethod = paymentMethod,
+                    currency = currency,
+                    useLoyaltyFreeTicket = useLoyaltyFreeTicket,
+                    serverNowMillis = serverNowMillis,
+                    timeZone = timeZone
+                )
+            } else {
+                Result.failure(IllegalArgumentException("Agregue al menos un número al boleto."))
+            }
+        }
+
+        val tenantBooths = dao.getBoothsByTenantOnce(seller.tenantId)
+        val tenantDrawsById = dao.getDrawsByTenantOnce(seller.tenantId).associateBy { it.id }
+        val todayKeyForAuth = DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis, timeZone)
+        val tenantAssignments = dao.getRotatorBoothAssignmentsByTenant(seller.tenantId)
+        val authResult = RotatorAssignmentEngine.authorizeUserSale(
+            user = seller,
+            preferredBooth = booth,
+            draw = draw,
+            targetDateKey = todayKeyForAuth,
+            tenantBooths = tenantBooths,
+            assignments = tenantAssignments,
+            drawsById = tenantDrawsById,
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone,
+            activeSellerBoothSessions = sysPrefs.activeSellerBoothSessions
+        )
+        if (!authResult.authorized || authResult.booth == null) {
+            return@withContext Result.failure(
+                IllegalStateException(
+                    authResult.denialReason
+                        ?: "Acceso denegado: Solo el vendedor asignado al puesto o un rotador con asignación vigente puede vender."
+                )
+            )
+        }
+        val assignedBooth = authResult.booth
+
+        // General Sales Department Rule: > C$ 40 cannot be sold/printed alone without at least another distinct number >= C$ 40
+        val draftCartForRule = draftRows.map { CartLineItem(it.number, it.amount) }
+        val highValueRuleValidation = RestrictedNumberValidator.validateHighValueCompanionRule(draftCartForRule)
+        if (!highValueRuleValidation.isValid) {
+            return@withContext Result.failure(IllegalStateException(highValueRuleValidation.message))
+        }
+
+        // Loyalty free ticket eligibility check
+        if (useLoyaltyFreeTicket) {
+            if (customer == null) {
+                return@withContext Result.failure(IllegalArgumentException("Seleccione un cliente registrado para canjear puntos por boleto gratis."))
+            }
+            if (customer.loyaltyPoints < sysPrefs.loyaltyRedeemThreshold) {
+                return@withContext Result.failure(
+                    IllegalStateException("Puntos insuficientes (${customer.loyaltyPoints}/${sysPrefs.loyaltyRedeemThreshold} pts requeridos).")
+                )
+            }
+        }
+
+        val effectiveDateKey = DailyDrawRegistryBuilder.dayKeyOf(serverNowMillis, timeZone)
+        val effectiveDateDisplay = DailyDrawRegistryBuilder.displayDateOf(serverNowMillis, timeZone)
+        val officialCurrency = CurrencyCode.NIO
+
+        val activePromos = dao.getActivePromotionsForBoothOnce(assignedBooth.id)
+            .map { it.title }
+
+        val physicalPrint = assignedBooth.physicalPrintEnabled
+        val totalAmount = draftRows.sumOf { it.amount }
+        val qrCode = SecurityConstants.generateQrVerificationCode(
+            draftFolioUuid,
+            draw.id,
+            draftRows.first().number,
+            totalAmount
+        )
+        val royaltyCode = if (activePromos.isNotEmpty()) {
+            "REG-${SecurityConstants.sha256Hex("$draftFolioUuid|$totalAmount").take(6).uppercase()}"
+        } else ""
+
+        val resolvedPlainName = when {
+            customer != null -> cryptoVault.decrypt(customer.nameEnc)
+            customerName.isNotBlank() -> customerName.trim()
+            else -> "Venta Anónima"
+        }
+        val resolvedPlainPhone = when {
+            customer != null -> cryptoVault.decrypt(customer.phoneEnc)
+            else -> customerPhone.trim()
+        }
+        val encCustomer = customer?.nameEnc ?: cryptoVault.encrypt(resolvedPlainName)
+        val encPhone = customer?.phoneEnc ?: cryptoVault.encrypt(resolvedPlainPhone)
+
+        val finalizedEntities = draftRows.mapIndexed { idx, row ->
+            row.copy(
+                boothId = assignedBooth.id,
+                boothCode = assignedBooth.displayBoothCode,
+                boothName = assignedBooth.name,
+                customerId = customer?.id,
+                customerCode = customer?.uniqueCode ?: "",
+                customerNameEnc = encCustomer,
+                customerPhoneEnc = encPhone,
+                currency = officialCurrency.name,
+                paymentMethod = paymentMethod.name,
+                qrCodeHash = qrCode,
+                physicalPrinted = physicalPrint,
+                shiftState = ShiftAccountingState.ACTIVE_TRANSIT.name,
+                isOfflineQueued = seller.isOfflineMode,
+                royaltyCode = royaltyCode,
+                isLoyaltyFreeTicket = useLoyaltyFreeTicket,
+                createdAt = serverNowMillis + idx
+            )
+        }
+        dao.updateTickets(finalizedEntities)
+
+        // Update Customer Loyalty Points & Referral Bonus
+        if (customer != null) {
+            val nextPoints = if (useLoyaltyFreeTicket) {
+                (customer.loyaltyPoints - sysPrefs.loyaltyRedeemThreshold).coerceAtLeast(0)
+            } else {
+                customer.loyaltyPoints + sysPrefs.loyaltyPointsPerTicket
+            }
+            dao.updateCustomer(
+                customer.copy(
+                    loyaltyPoints = nextPoints,
+                    totalSpent = customer.totalSpent + (if (useLoyaltyFreeTicket) 0.0 else totalAmount)
+                )
+            )
+            if (customer.referredByCode.isNotBlank() && customer.totalSpent <= 0.01 && !useLoyaltyFreeTicket) {
+                val referrer = dao.getCustomerByReferralCode(customer.referredByCode)
+                if (referrer != null) {
+                    dao.updateCustomer(referrer.copy(loyaltyPoints = referrer.loyaltyPoints + 20))
+                }
+            }
+        }
+
+        // Check if any finalized number reached 100% of shift max equivalent prize loss cap (indexed range query)
+        val (dayStartMs, dayEndMs) = DailyDrawRegistryBuilder.dayBoundsMillis(serverNowMillis, timeZone)
+        val allShiftTicketsNow = dao.getActiveTicketsForDrawInRange(
+            tenantId = draw.tenantId,
+            drawId = draw.id,
+            startMillis = dayStartMs,
+            endMillis = dayEndMs
+        )
+        val volumeByNumber = HashMap<String, Double>(allShiftTicketsNow.size)
+        for (t in allShiftTicketsNow) {
+            volumeByNumber[t.number] = (volumeByNumber[t.number] ?: 0.0) + t.amount
+        }
+        val cappedNumbers = finalizedEntities.map { it.number }.distinct()
+            .map { num -> num to ((volumeByNumber[num] ?: 0.0) * draw.payoutMultiplier) }
+            .filter { (_, eqPrize) -> eqPrize >= draw.maxTotalRiskCap - 0.0001 }
+        if (cappedNumbers.isNotEmpty()) {
+            val (hitNum, hitEqPrize) = cappedNumbers.maxBy { it.second }
+            dao.insertFraudAlert(
+                FraudAnomalyAlertEntity(
+                    tenantId = draw.tenantId,
+                    boothId = assignedBooth.id,
+                    sellerId = seller.id,
+                    severity = "CRITICAL",
+                    category = "RISK_CAP",
+                    message = "Nº $hitNum alcanzó el 100% del tope de premio equivalente (${formatNetCordobas(hitEqPrize)} / ${formatNetCordobas(draw.maxTotalRiskCap)}) en ${draw.name}. Ventas adicionales en Nº $hitNum bloqueadas."
+                )
+            )
+            recordAudit(
+                actor = seller,
+                tenantId = draw.tenantId,
+                action = "NUMBER_EQUIVALENT_PRIZE_CAP_REACHED",
+                entityType = "DRAW",
+                entityId = draw.id,
+                plainDetails = "ALERTA CRÍTICA: Nº $hitNum alcanzó el tope de premio equivalente/pérdida máxima (${formatNetCordobas(hitEqPrize)} / ${formatNetCordobas(draw.maxTotalRiskCap)}) en '${draw.name}'."
+            )
+        }
+
+        // Automated Cash Holding Threshold Check for Supervising Administrator (indexed SQL aggregation)
+        if (paymentMethod == PaymentMethod.CASH && !useLoyaltyFreeTicket) {
+            val supervisingAdmin = dao.getUserById(assignedBooth.adminId)
+            if (supervisingAdmin != null) {
+                val adminBoothIds = dao.getAdminBoothIdsOnce(draw.tenantId, supervisingAdmin.id)
+                val uncollectedCash = if (adminBoothIds.isEmpty()) {
+                    0.0
+                } else {
+                    dao.sumUncollectedCashForBooths(draw.tenantId, adminBoothIds)
+                }
+                if (uncollectedCash >= supervisingAdmin.cashHoldingLimit) {
+                    val existingAlertCount = dao.countUnresolvedFraudAlertsByCategoryAndSeller(
+                        tenantId = draw.tenantId,
+                        category = "CASH_THRESHOLD",
+                        sellerId = supervisingAdmin.id
+                    )
+                    if (existingAlertCount == 0) {
+                        dao.insertFraudAlert(
+                            FraudAnomalyAlertEntity(
+                                tenantId = draw.tenantId,
+                                boothId = assignedBooth.id,
+                                sellerId = supervisingAdmin.id,
+                                severity = "HIGH",
+                                category = "CASH_THRESHOLD",
+                                message = "Umbral de efectivo excedido para Admin ${supervisingAdmin.fullName}: ${formatNetCordobas(uncollectedCash)} / límite ${formatNetCordobas(supervisingAdmin.cashHoldingLimit)}. Requerida entrega a Caja."
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        if (seller.roleEnum == UserRole.ROTATOR) {
+            syncRotatorAssignmentsLifecycle(
+                tenantId = draw.tenantId,
+                serverNowMillis = serverNowMillis,
+                timeZone = timeZone
+            )
+        }
+
+        recordAudit(
+            actor = seller,
+            tenantId = draw.tenantId,
+            action = "TICKET_SOLD",
+            entityType = "TICKET",
+            entityId = draftFolioUuid,
+            plainDetails = "Venta tiempo real ${paymentMethod.labelEs} (${officialCurrency.symbol}) por ${"%.2f".format(totalAmount)} (${finalizedEntities.size} líneas) en ${draw.name}. Cliente=${customer?.uniqueCode ?: "Anónimo"}, Canje=$useLoyaltyFreeTicket, Impreso=$physicalPrint"
+        )
+
+        Result.success(
+            TicketReceiptResult(
+                folioUuid = draftFolioUuid,
+                ticketIds = finalizedEntities.map { it.id },
+                raffleName = assignedBooth.raffleName.ifBlank { seller.assignedRaffleName },
+                drawName = draw.name,
+                boothName = assignedBooth.name,
+                boothReceiptIconKey = assignedBooth.receiptIconKey,
+                boothCustomLogoUri = assignedBooth.customLogoUri,
+                boothIsExternal = assignedBooth.isExternalRental,
+                boothExternalCompany = assignedBooth.externalCompanyName,
+                sellerName = seller.fullName,
+                customerCode = customer?.uniqueCode ?: "",
+                customerDisplayName = resolvedPlainName,
+                items = finalizedEntities.map { CartLineItem(it.number, it.amount) },
+                totalAmount = if (useLoyaltyFreeTicket) 0.0 else totalAmount,
+                currency = officialCurrency,
+                paymentMethod = paymentMethod,
+                qrVerificationCode = qrCode,
+                physicalPrinted = physicalPrint,
+                printQrEnabled = assignedBooth.qrPrintEnabled,
+                printRaffleNameEnabled = assignedBooth.raffleNamePrintEnabled,
+                appliedPromotions = activePromos,
+                royaltyCode = royaltyCode,
+                isLoyaltyFreeTicket = useLoyaltyFreeTicket,
+                reprintCount = 0,
+                timestamp = serverNowMillis,
                 drawDateKey = effectiveDateKey,
                 drawDateDisplay = effectiveDateDisplay
             )
@@ -3521,12 +5196,32 @@ class Prueba2Repository(
         }
 
         val tenantBooths = dao.observeBoothsByTenant(seller.tenantId).first()
+        val tenantDrawsById = dao.observeDrawsByTenant(seller.tenantId).first().associateBy { it.id }
+        val tenantAssignments = dao.getRotatorBoothAssignmentsByTenant(seller.tenantId)
+
+        // Resolve initial booth & enforce General Rule on EVERY selected (draw, date) target
+        val resolvedBoothPair = RotatorAssignmentEngine.resolveActiveBoothForUser(
+            user = seller,
+            tenantBooths = tenantBooths,
+            assignments = tenantAssignments,
+            drawsById = tenantDrawsById,
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone
+        )
         val assignedBooth = tenantBooths.firstOrNull {
-            booth != null && it.id == booth.id && it.assignedSellerId == seller.id
-        } ?: tenantBooths.firstOrNull { it.assignedSellerId == seller.id && !it.isSuspended }
-            ?: tenantBooths.firstOrNull { it.assignedSellerId == seller.id }
+            booth != null && it.id == booth.id && (
+                (seller.roleEnum == UserRole.SELLER && it.assignedSellerId == seller.id) ||
+                    (seller.roleEnum == UserRole.ROTATOR && resolvedBoothPair.first?.id == it.id)
+                )
+        } ?: resolvedBoothPair.first
             ?: return Result.failure(
-                IllegalStateException("Acceso denegado: No tienes un puesto asignado para replicar ventas.")
+                IllegalStateException(
+                    if (seller.roleEnum == UserRole.ROTATOR) {
+                        "Regla General: Como Rotador/Suplente necesitas una asignación temporal activa de tu Administrador para replicar ventas."
+                    } else {
+                        "Acceso denegado: No tienes un puesto asignado para replicar ventas."
+                    }
+                )
             )
 
         if (assignedBooth.isSuspended) {
@@ -3548,6 +5243,26 @@ class Prueba2Repository(
                 timeZone = timeZone
             )
             val targetKey = DailyDrawRegistryBuilder.dayKeyOf(effectiveTargetMillis, timeZone)
+            val targetAuth = RotatorAssignmentEngine.authorizeUserSale(
+                user = seller,
+                preferredBooth = assignedBooth,
+                draw = freshDraw,
+                targetDateKey = targetKey,
+                tenantBooths = tenantBooths,
+                assignments = tenantAssignments,
+                drawsById = tenantDrawsById,
+                serverNowMillis = serverNowMillis,
+                timeZone = timeZone,
+                activeSellerBoothSessions = sysPrefs.activeSellerBoothSessions
+            )
+            if (!targetAuth.authorized) {
+                return Result.failure(
+                    IllegalStateException(
+                        targetAuth.denialReason
+                            ?: "No autorizado para vender en '${freshDraw.name}' ($targetKey)."
+                    )
+                )
+            }
             val eval = TicketReplicationEvaluator.evaluateCandidateDraw(
                 draw = freshDraw,
                 booth = assignedBooth,
@@ -3630,6 +5345,197 @@ class Prueba2Repository(
         )
     }
 
+    /**
+     * Atomically validates and executes direct multi-draw / future-date sales across one or more
+     * independent (draw, date, items) invoice requests, allowing the seller to sell for other active
+     * draws today and future dates after today and charge the combined grand total of all invoices.
+     */
+    suspend fun executeMultiDrawDirectSales(
+        seller: UserEntity,
+        booth: BoothEntity?,
+        invoiceRequests: List<MultiDrawDirectInvoiceRequest>,
+        paymentMethod: PaymentMethod,
+        customer: CustomerEntity? = null,
+        customerName: String = "",
+        customerPhone: String = "",
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Result<MultiDrawSaleReceiptResult> {
+        val sysPrefs = prefs.preferencesFlow.first()
+        if (!seller.roleEnum.isStandardSeller) {
+            return Result.failure(IllegalStateException("Normativa POS: La venta de boletos es exclusiva para Vendedores y Rotadores/Suplentes."))
+        }
+        if (sysPrefs.globalOperationsPaused) {
+            return Result.failure(IllegalStateException("Operaciones globales pausadas por el Dueño."))
+        }
+
+        // Merge any duplicate (draw, date) keys cleanly and preserve chronological order
+        val mergedRequests = invoiceRequests
+            .filter { it.items.isNotEmpty() }
+            .groupBy { it.selectionKey }
+            .values
+            .map { group ->
+                val first = group.first()
+                first.copy(items = group.flatMap { it.items })
+            }
+            .sortedWith(
+                compareBy<MultiDrawDirectInvoiceRequest> { it.targetDateKey }
+                    .thenBy { it.draw.cutoffTime }
+                    .thenBy { it.draw.name }
+            )
+        if (mergedRequests.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Agregue al menos una factura con números y montos válidos antes de cobrar."))
+        }
+
+        val tenantBooths = dao.observeBoothsByTenant(seller.tenantId).first()
+        val tenantDrawsById = dao.observeDrawsByTenant(seller.tenantId).first().associateBy { it.id }
+        val tenantAssignments = dao.getRotatorBoothAssignmentsByTenant(seller.tenantId)
+
+        val resolvedBoothPair = RotatorAssignmentEngine.resolveActiveBoothForUser(
+            user = seller,
+            tenantBooths = tenantBooths,
+            assignments = tenantAssignments,
+            drawsById = tenantDrawsById,
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone
+        )
+        val assignedBooth = tenantBooths.firstOrNull {
+            booth != null && it.id == booth.id && (
+                (seller.roleEnum == UserRole.SELLER && it.assignedSellerId == seller.id) ||
+                    (seller.roleEnum == UserRole.ROTATOR && resolvedBoothPair.first?.id == it.id)
+                )
+        } ?: resolvedBoothPair.first
+            ?: return Result.failure(
+                IllegalStateException(
+                    if (seller.roleEnum == UserRole.ROTATOR) {
+                        "Regla General: Como Rotador/Suplente necesitas una asignación temporal activa de tu Administrador para vender."
+                    } else {
+                        "Acceso denegado: No tienes un puesto asignado para realizar ventas."
+                    }
+                )
+            )
+
+        if (assignedBooth.isSuspended) {
+            return Result.failure(IllegalStateException("El puesto '${assignedBooth.name}' se encuentra suspendido."))
+        }
+
+        val allRules = dao.observeNumberRulesByTenant(seller.tenantId).first()
+        val allTickets = dao.observeTicketsByTenant(seller.tenantId).first()
+        val dailyRegistry = dao.getDailyDrawRegistryByTenant(seller.tenantId)
+        val registryByDrawAndDate = dailyRegistry.associateBy { "${it.drawId}|${it.drawDateKey}" }
+
+        // Phase 1: Upfront validation of EVERY requested invoice so zero partial invoices are emitted on failure
+        val evaluatedSelections = mutableListOf<ActiveDrawReplicationCandidate>()
+        for (req in mergedRequests) {
+            val freshDraw = dao.getDrawById(req.draw.id) ?: req.draw
+            val effectiveTargetMillis = TicketReplicationEvaluator.resolveEffectiveSaleTimestampForDate(
+                targetDateMillis = req.targetDateMillis,
+                serverNowMillis = serverNowMillis,
+                timeZone = timeZone
+            )
+            val targetKey = DailyDrawRegistryBuilder.dayKeyOf(effectiveTargetMillis, timeZone)
+            val targetAuth = RotatorAssignmentEngine.authorizeUserSale(
+                user = seller,
+                preferredBooth = assignedBooth,
+                draw = freshDraw,
+                targetDateKey = targetKey,
+                tenantBooths = tenantBooths,
+                assignments = tenantAssignments,
+                drawsById = tenantDrawsById,
+                serverNowMillis = serverNowMillis,
+                timeZone = timeZone,
+                activeSellerBoothSessions = sysPrefs.activeSellerBoothSessions
+            )
+            if (!targetAuth.authorized) {
+                return Result.failure(
+                    IllegalStateException(
+                        targetAuth.denialReason
+                            ?: "No autorizado para vender en '${freshDraw.name}' ($targetKey)."
+                    )
+                )
+            }
+            val eval = TicketReplicationEvaluator.evaluateCandidateDraw(
+                draw = freshDraw,
+                booth = assignedBooth,
+                items = req.items,
+                rulesForDraw = allRules.filter { it.drawId == freshDraw.id },
+                existingActiveTicketsForDraw = allTickets.filter {
+                    it.drawId == freshDraw.id &&
+                        !it.isVoided &&
+                        DailyDrawRegistryBuilder.dayKeyOf(it.createdAt, timeZone) == targetKey
+                },
+                todayRegistryEntry = registryByDrawAndDate["${freshDraw.id}|$targetKey"],
+                serverNowMillis = serverNowMillis,
+                globalOperationsPaused = sysPrefs.globalOperationsPaused,
+                customer = customer,
+                timeZone = timeZone,
+                targetDateMillis = effectiveTargetMillis
+            )
+            if (!eval.isEligible) {
+                return Result.failure(
+                    IllegalStateException("${freshDraw.name} (${eval.drawDateDisplay}): ${eval.validationMessage}")
+                )
+            }
+            evaluatedSelections.add(eval)
+        }
+
+        // Phase 2: Emit each validated (draw, date) sale as a completely independent official invoice
+        val emittedReceipts = mutableListOf<TicketReceiptResult>()
+        for (candidate in evaluatedSelections) {
+            val res = executeTicketSale(
+                seller = seller,
+                draw = candidate.draw,
+                booth = assignedBooth,
+                cart = candidate.normalizedItems,
+                customer = customer,
+                customerName = customerName,
+                customerPhone = customerPhone,
+                paymentMethod = paymentMethod,
+                currency = CurrencyCode.NIO,
+                useLoyaltyFreeTicket = false,
+                serverNowMillis = serverNowMillis,
+                timeZone = timeZone,
+                targetDrawDateMillis = candidate.targetDateMillis
+            )
+            val receipt = res.getOrElse { err ->
+                return Result.failure(err)
+            }
+            emittedReceipts.add(receipt)
+        }
+
+        val grandTotal = emittedReceipts.sumOf { it.totalAmount }
+        val drawDateSummary = emittedReceipts.joinToString(", ") { rec ->
+            if (rec.drawDateDisplay.isNotBlank()) "${rec.drawName} (${rec.drawDateDisplay})" else rec.drawName
+        }
+        val foliosSummary = emittedReceipts.joinToString(", ") { it.folioUuid.take(8).uppercase() }
+        val distinctDates = emittedReceipts.mapNotNull { it.drawDateDisplay.takeIf { d -> d.isNotBlank() } }.distinct()
+        val dateSummaryDisplay = when {
+            distinctDates.isEmpty() -> DailyDrawRegistryBuilder.displayDateOf(serverNowMillis, timeZone)
+            distinctDates.size == 1 -> distinctDates.first()
+            else -> distinctDates.joinToString(" • ")
+        }
+
+        recordAudit(
+            actor = seller,
+            tenantId = seller.tenantId,
+            action = if (emittedReceipts.size > 1) "POS_MULTI_DRAW_FUTURE_SALE" else "POS_FUTURE_DRAW_SALE",
+            entityType = "TICKET",
+            entityId = emittedReceipts.first().folioUuid,
+            plainDetails = "Venta directa Multi-Sorteo / Fechas emitida en ${emittedReceipts.size} factura(s) independiente(s) [$drawDateSummary] • Total cobrado C$ ${"%.2f".format(grandTotal)} (${paymentMethod.labelEs}) • #Fac emitidos: $foliosSummary"
+        )
+
+        return Result.success(
+            MultiDrawSaleReceiptResult(
+                sourceFolioUuid = "",
+                sourceQrCode = "",
+                receipts = emittedReceipts,
+                grandTotalCharged = grandTotal,
+                dateDisplay = dateSummaryDisplay,
+                timestamp = System.currentTimeMillis()
+            )
+        )
+    }
+
     // --- 8. Cashier, Córdobas (C$) Handovers & Capital Banca ---
     suspend fun submitCashHandover(
         actor: UserEntity,
@@ -3676,7 +5582,7 @@ class Prueba2Repository(
             ) {
                 return Result.failure(
                     IllegalStateException(
-                        "Normativa: Existen C$ ${"%.2f".format(pendingEval.remainingPendingPrizesToDeliver)} en premios Pendientes de Pago (${pendingEval.totalPendingTicketsCount} boleto(s)). Debe requerir este total y entregarlo a Caja junto con la recaudación de los puestos."
+                        "Normativa: Existen ${formatNetCordobas(pendingEval.remainingPendingPrizesToDeliver)} en premios Pendientes de Pago (${pendingEval.totalPendingTicketsCount} boleto(s)). Debe requerir este total y entregarlo a Caja junto con la recaudación de los puestos."
                     )
                 )
             }
@@ -3689,6 +5595,7 @@ class Prueba2Repository(
         val net = netCollection + safePendingPrizes
         val toRole = when (type) {
             HandoverType.ADMIN_TO_CASHIER -> UserRole.CASHIER.name
+            HandoverType.CASHIER_TO_MANAGEMENT -> UserRole.MANAGEMENT.name
             HandoverType.CASHIER_TO_HR -> UserRole.HR.name
             HandoverType.MGMT_TO_OWNER -> UserRole.OWNER.name
             HandoverType.OWNER_CAPITAL_ALLOCATION -> UserRole.MANAGEMENT.name
@@ -3729,10 +5636,19 @@ class Prueba2Repository(
             )
             if (actor.roleEnum == UserRole.ADMINISTRATOR) {
                 dao.markFinishedDrawRecordsCollectedForAdmin(actor.tenantId, actor.id)
+                if (actor.tenantId == SecurityConstants.TENANT_INTERNAL) {
+                    dao.markFinishedDrawRecordsPaidToCajaForAdmin(actor.tenantId, actor.id, now)
+                }
             } else {
                 dao.markFinishedDrawRecordsCollectedForTenant(actor.tenantId)
+                if (actor.tenantId == SecurityConstants.TENANT_INTERNAL) {
+                    dao.markFinishedDrawRecordsPaidToCajaForTenant(actor.tenantId, now)
+                }
             }
-        } else if (type == HandoverType.MGMT_TO_OWNER) {
+            if (actor.tenantId == SecurityConstants.TENANT_INTERNAL) {
+                syncDailyDrawRegistry(serverNowMillis = now, tenantId = actor.tenantId, actor = actor)
+            }
+        } else if (type == HandoverType.MGMT_TO_OWNER || type == HandoverType.CASHIER_TO_MANAGEMENT) {
             dao.markCashierExpensesDeducted(actor.tenantId)
         } else if (type == HandoverType.OWNER_CAPITAL_ALLOCATION) {
             prefs.updateCapitalBanca(safeGross)
@@ -3763,8 +5679,8 @@ class Prueba2Repository(
         val newStatus = if (approve) ApprovalStatus.APPROVED else ApprovalStatus.REJECTED
         dao.updateHandover(handover.copy(status = newStatus.name, approvedByUserId = actor.id))
 
-        if (approve && handover.typeEnum == HandoverType.MGMT_TO_OWNER) {
-            // Automatically deduct periodic fund handover from Capital Banca
+        if (approve && (handover.typeEnum == HandoverType.MGMT_TO_OWNER || handover.typeEnum == HandoverType.CASHIER_TO_MANAGEMENT)) {
+            // Automatically deduct periodic fund handover to Management/Owner from Capital Banca
             prefs.adjustCapitalBanca(-handover.netAmount)
         }
         val pendingSummary = if (handover.pendingPrizesAmount > 0.0) {
@@ -3838,6 +5754,766 @@ class Prueba2Repository(
         return Result.success(Unit)
     }
 
+    // --- 9B. Manual Temporary Rotator Booth Assignment (Specific Draws & Dates + Automatic Reversion + HR Ledger) ---
+    suspend fun assignRotatorToBooth(
+        actor: UserEntity,
+        booth: BoothEntity,
+        rotator: UserEntity,
+        allDraws: Boolean,
+        selectedDrawId: String? = null,
+        selectedDrawIds: List<String> = emptyList(),
+        startDateKey: String,
+        endDateKey: String,
+        ratePerDraw: Double,
+        notes: String = "",
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Result<RotatorBoothAssignmentEntity> {
+        if (actor.roleEnum != UserRole.ADMINISTRATOR || booth.adminId != actor.id) {
+            return Result.failure(
+                IllegalStateException("Normativa: Únicamente el Administrador propietario del puesto puede asignar manualmente un Rotador.")
+            )
+        }
+        if (booth.isSuspended) {
+            return Result.failure(IllegalStateException("No se puede asignar un Rotador a un puesto suspendido."))
+        }
+        if (rotator.roleEnum != UserRole.ROTATOR) {
+            return Result.failure(IllegalArgumentException("El usuario seleccionado debe tener rol Rotador / Suplente."))
+        }
+        val rotatorBelongsToAdmin = rotator.tenantId == actor.tenantId &&
+            (rotator.administratorId == actor.id || rotator.createdByUserId == actor.id)
+        if (!rotatorBelongsToAdmin) {
+            return Result.failure(
+                IllegalStateException("Normativa: Solo puede asignar Rotadores registrados bajo su cuenta de Administrador.")
+            )
+        }
+        if (booth.assignedSellerId.isBlank()) {
+            return Result.failure(
+                IllegalStateException("El puesto '${booth.name}' debe tener un Vendedor titular asignado antes de programar un Rotador.")
+            )
+        }
+        val titularSeller = dao.getUserById(booth.assignedSellerId)
+            ?: return Result.failure(IllegalStateException("No se encontró el Vendedor titular del puesto '${booth.name}'."))
+
+        val cleanStart = startDateKey.trim()
+        val cleanEnd = endDateKey.trim()
+        val todayKey = RotatorAssignmentEngine.dayKeyOf(serverNowMillis, timeZone)
+        if (cleanStart.isBlank() || cleanEnd.isBlank() || cleanStart > cleanEnd) {
+            return Result.failure(IllegalArgumentException("El rango de fechas de vigencia es inválido (la fecha inicio debe ser menor o igual a la fecha fin)."))
+        }
+        if (cleanEnd < todayKey) {
+            return Result.failure(IllegalArgumentException("No puede programar una asignación temporal de Rotador con fecha fin en el pasado."))
+        }
+        val dateKeys = RotatorAssignmentEngine.expandDateKeys(cleanStart, cleanEnd, timeZone)
+        if (dateKeys.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Seleccione al menos una fecha válida de vigencia."))
+        }
+
+        val tenantDraws = RestrictedNumberValidator.sortDrawsByCutoffAscending(
+            dao.observeDrawsByTenant(actor.tenantId).first()
+        )
+        val drawsById = tenantDraws.associateBy { it.id }
+        val boothPermittedDraws = if (booth.permittedDrawIds.isNotEmpty()) {
+            tenantDraws.filter { it.id in booth.permittedDrawIds }
+        } else {
+            tenantDraws
+        }
+        if (boothPermittedDraws.isEmpty()) {
+            return Result.failure(IllegalStateException("El puesto '${booth.name}' no tiene sorteos permitidos configurados."))
+        }
+
+        val effectiveSelectedIds = selectedDrawIds
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .ifEmpty { listOfNotNull(selectedDrawId?.trim()?.takeIf { it.isNotBlank() }) }
+            .distinct()
+
+        val isOnlyToday = cleanStart == todayKey && cleanEnd == todayKey
+        val selectableTodayDraws = RotatorAssignmentEngine.filterSelectableDrawsForDates(
+            boothDraws = boothPermittedDraws,
+            startDateKey = cleanStart,
+            endDateKey = cleanEnd,
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone
+        )
+
+        val requestedAllDraws = allDraws || (effectiveSelectedIds.size == boothPermittedDraws.size && boothPermittedDraws.all { it.id in effectiveSelectedIds })
+        val coveredDraws = if (requestedAllDraws) {
+            if (isOnlyToday) {
+                if (selectableTodayDraws.isEmpty()) {
+                    return Result.failure(
+                        IllegalStateException("Todos los sorteos de hoy ya finalizaron según la hora oficial del servidor. Seleccione otra fecha para asignar al rotador.")
+                    )
+                }
+                selectableTodayDraws
+            } else {
+                boothPermittedDraws
+            }
+        } else {
+            val matched = boothPermittedDraws.filter { it.id in effectiveSelectedIds }
+            if (matched.isEmpty()) {
+                return Result.failure(IllegalArgumentException("Seleccione al menos un sorteo válido autorizado en el puesto '${booth.name}'."))
+            }
+            if (isOnlyToday) {
+                val blockedFinished = matched.filter { d ->
+                    RotatorAssignmentEngine.isDrawBlockedForAssignmentDates(d, cleanStart, cleanEnd, serverNowMillis, timeZone)
+                }
+                if (blockedFinished.isNotEmpty()) {
+                    val names = blockedFinished.joinToString(", ") { "${it.name} (${it.cutoffTime})" }
+                    return Result.failure(
+                        IllegalStateException("No se pueden seleccionar sorteos finalizados para la fecha de hoy: $names.")
+                    )
+                }
+            }
+            matched
+        }
+        val effectiveAllDraws = requestedAllDraws && coveredDraws.size == boothPermittedDraws.size
+
+        // Reject if ALL covered (draw, date) instances are already finished right now
+        val hasAtLeastOneOpenOrFutureSlot = dateKeys.any { dKey ->
+            coveredDraws.any { d ->
+                !RotatorAssignmentEngine.isDrawInstanceFinished(d, dKey, serverNowMillis, timeZone)
+            }
+        }
+        if (!hasAtLeastOneOpenOrFutureSlot) {
+            return Result.failure(
+                IllegalStateException("Los sorteos y fechas seleccionados ya finalizaron según la hora oficial del servidor. Elija un sorteo aún abierto o una fecha futura.")
+            )
+        }
+
+        // First expire any stale active assignments so expired ones never block new scheduling
+        syncRotatorAssignmentsLifecycle(actor.tenantId, serverNowMillis, timeZone)
+        val existingAssignments = dao.getRotatorBoothAssignmentsByTenant(actor.tenantId)
+        val tenantBoothsById = dao.observeBoothsByTenant(actor.tenantId).first().associateBy { it.id }
+
+        // Conflict check: strictly deny if rotator is already assigned to another booth (or same booth) on same date(s) & draw(s)
+        val conflict = RotatorAssignmentEngine.checkRotatorAssignmentConflicts(
+            rotatorId = rotator.id,
+            rotatorName = rotator.fullName,
+            targetBooth = booth,
+            coveredDraws = coveredDraws,
+            dateKeys = dateKeys,
+            existingAssignments = existingAssignments,
+            drawsById = drawsById,
+            boothsById = tenantBoothsById,
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone
+        )
+        if (conflict != null) {
+            return Result.failure(IllegalStateException(conflict.message))
+        }
+
+        val safeRatePerDraw = ratePerDraw.coerceAtLeast(0.0)
+        val drawSummaryLabel = when {
+            effectiveAllDraws -> "Todos los sorteos (${coveredDraws.joinToString(", ") { it.name }})"
+            coveredDraws.size == 1 -> "${coveredDraws.first().name} (${coveredDraws.first().cutoffTime})"
+            else -> coveredDraws.joinToString(", ") { "${it.name} (${it.cutoffTime})" }
+        }
+
+        val assignment = RotatorBoothAssignmentEntity(
+            tenantId = actor.tenantId,
+            adminId = actor.id,
+            adminName = actor.fullName,
+            boothId = booth.id,
+            boothCode = booth.displayBoothCode,
+            boothName = booth.name,
+            previousSellerId = titularSeller.id,
+            previousSellerName = titularSeller.fullName,
+            rotatorId = rotator.id,
+            rotatorName = rotator.fullName,
+            allDraws = effectiveAllDraws,
+            targetDrawIdsCsv = coveredDraws.joinToString(",") { it.id },
+            targetDrawNames = drawSummaryLabel,
+            startDateKey = cleanStart,
+            endDateKey = cleanEnd,
+            ratePerDraw = safeRatePerDraw,
+            status = RotatorBoothAssignmentEntity.STATUS_ACTIVE,
+            notes = notes.trim(),
+            createdAt = serverNowMillis,
+            completedAt = null
+        )
+        dao.upsertRotatorBoothAssignment(assignment)
+
+        // Persist one HR non-worked shift row per (draw, date) for titular Seller salary calculation & Rotator earnings
+        val shiftRows = mutableListOf<SellerNonWorkedShiftEntity>()
+        val drawOrderById = boothPermittedDraws.mapIndexed { idx, d -> d.id to idx }.toMap()
+        val boothDrawCount = boothPermittedDraws.size.coerceAtLeast(1)
+
+        dateKeys.forEach { dKey ->
+            val dateMillis = RotatorAssignmentEngine.startOfDayMillisForKey(dKey, timeZone)
+            coveredDraws.forEach { d ->
+                if (RotatorAssignmentEngine.isDrawInstanceFinished(d, dKey, serverNowMillis, timeZone)) {
+                    return@forEach
+                }
+                val drawIdx = drawOrderById[d.id] ?: 0
+                val sellerDeduction = RotatorAssignmentEngine.computeSellerShiftWageDeduction(
+                    seller = titularSeller,
+                    drawOrderIndex = drawIdx,
+                    boothDrawCount = boothDrawCount
+                )
+                val effectiveRotatorRate = if (safeRatePerDraw > 0.0) {
+                    safeRatePerDraw
+                } else {
+                    RotatorAssignmentEngine.suggestDefaultRotatorRatePerDraw(
+                        rotator = rotator,
+                        titularSeller = titularSeller,
+                        drawOrderIndex = drawIdx,
+                        boothDrawCount = boothDrawCount
+                    )
+                }
+                shiftRows.add(
+                    SellerNonWorkedShiftEntity(
+                        id = RotatorAssignmentEngine.shiftRecordId(assignment.id, d.id, dKey),
+                        tenantId = actor.tenantId,
+                        assignmentId = assignment.id,
+                        adminId = actor.id,
+                        boothId = booth.id,
+                        boothCode = booth.displayBoothCode,
+                        boothName = booth.name,
+                        sellerId = titularSeller.id,
+                        sellerName = titularSeller.fullName,
+                        rotatorId = rotator.id,
+                        rotatorName = rotator.fullName,
+                        drawId = d.id,
+                        drawName = d.name,
+                        cutoffTime = d.cutoffTime,
+                        shiftDateKey = dKey,
+                        shiftDateMillis = dateMillis,
+                        sellerShiftWageDeduction = sellerDeduction,
+                        rotatorRatePerDraw = effectiveRotatorRate,
+                        rotatorSalesTotal = 0.0,
+                        rotatorTicketCount = 0,
+                        rotatorSoldInDraw = false,
+                        rotatorEarnedAmount = 0.0,
+                        status = SellerNonWorkedShiftEntity.STATUS_SCHEDULED,
+                        createdAt = serverNowMillis,
+                        updatedAt = serverNowMillis
+                    )
+                )
+            }
+        }
+        if (shiftRows.isNotEmpty()) {
+            dao.upsertSellerNonWorkedShifts(shiftRows)
+        }
+
+        val vigenciaLabel = RotatorAssignmentEngine.formatVigenciaRange(cleanStart, cleanEnd)
+        recordAudit(
+            actor = actor,
+            tenantId = actor.tenantId,
+            action = "ROTATOR_TEMP_ASSIGNED_TO_BOOTH",
+            entityType = "ROTATOR_ASSIGNMENT",
+            entityId = assignment.id,
+            plainDetails = "Rotador ${rotator.fullName} asignado manualmente al puesto '${booth.name}' [${booth.displayBoothCode}] (Titular previo: ${titularSeller.fullName}) • Alcance: $drawSummaryLabel • Vigencia: $vigenciaLabel • ${shiftRows.size} turno(s) guardados en BD para RRHH (Tarifa/sorteo: C$ ${"%.2f".format(safeRatePerDraw)})."
+        )
+        return Result.success(assignment)
+    }
+
+    /**
+     * Allows an Administrator to manually end/revert an active Rotator assignment early,
+     * immediately restoring the booth to its permanent titular Seller and cancelling only
+     * unworked future shifts (preserving any shifts where the Rotator already sold tickets!).
+     */
+    suspend fun cancelRotatorBoothAssignment(
+        actor: UserEntity,
+        assignment: RotatorBoothAssignmentEntity,
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Result<Unit> {
+        if (actor.roleEnum != UserRole.ADMINISTRATOR || assignment.adminId != actor.id) {
+            return Result.failure(
+                IllegalStateException("Normativa: Únicamente el Administrador propietario puede finalizar esta asignación de Rotador.")
+            )
+        }
+        if (!assignment.isActiveStatus) {
+            return Result.failure(IllegalStateException("Esta asignación ya se encuentra finalizada o cancelada."))
+        }
+        // First sync any sales the rotator already made so covered draws are preserved for RRHH
+        syncRotatorAssignmentsLifecycle(assignment.tenantId, serverNowMillis, timeZone)
+
+        val linkedShifts = dao.getSellerNonWorkedShiftsByAssignment(assignment.id)
+        val hasSoldShifts = linkedShifts.any { it.rotatorSoldInDraw }
+        val updatedShifts = linkedShifts.mapNotNull { shift ->
+            if (!shift.rotatorSoldInDraw && !shift.isCancelled) {
+                shift.copy(
+                    status = SellerNonWorkedShiftEntity.STATUS_CANCELLED,
+                    updatedAt = serverNowMillis
+                )
+            } else {
+                null
+            }
+        }
+        if (updatedShifts.isNotEmpty()) {
+            dao.upsertSellerNonWorkedShifts(updatedShifts)
+        }
+
+        val finalStatus = if (hasSoldShifts) {
+            RotatorBoothAssignmentEntity.STATUS_COMPLETED
+        } else {
+            RotatorBoothAssignmentEntity.STATUS_CANCELLED
+        }
+        dao.upsertRotatorBoothAssignment(
+            assignment.copy(
+                status = finalStatus,
+                completedAt = serverNowMillis
+            )
+        )
+        recordAudit(
+            actor = actor,
+            tenantId = assignment.tenantId,
+            action = "ROTATOR_ASSIGNMENT_REVERTED_TO_SELLER",
+            entityType = "ROTATOR_ASSIGNMENT",
+            entityId = assignment.id,
+            plainDetails = "Asignación de rotador ${assignment.rotatorName} en puesto '${assignment.boothName}' finalizada manualmente ($finalStatus). Puesto restituido al vendedor titular ${assignment.previousSellerName}."
+        )
+        return Result.success(Unit)
+    }
+
+    /**
+     * Synchronizes all Rotator assignments and HR non-worked shift rows for [tenantId]:
+     * - Automatically completes expired assignments so booths revert cleanly to their titular Sellers.
+     * - Updates rotator sales, ticket counts, sold-draw flags, and per-draw earnings in SQLite.
+     */
+    suspend fun syncRotatorAssignmentsLifecycle(
+        tenantId: String,
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ) {
+        if (tenantId.isBlank()) return
+        val assignments = dao.getRotatorBoothAssignmentsByTenant(tenantId)
+        val existingShifts = dao.getSellerNonWorkedShiftsByTenant(tenantId)
+        if (assignments.isEmpty() && existingShifts.isEmpty()) return
+
+        val booths = dao.observeBoothsByTenant(tenantId).first()
+        val draws = dao.observeDrawsByTenant(tenantId).first()
+        val users = dao.observeUsersByTenant(tenantId).first()
+        val tickets = dao.observeTicketsByTenant(tenantId).first()
+
+        val eval = RotatorAssignmentEngine.evaluateLifecycleAndSales(
+            assignments = assignments,
+            existingShifts = existingShifts,
+            booths = booths,
+            draws = draws,
+            users = users,
+            tickets = tickets,
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone
+        )
+
+        if (eval.updatedShifts.isNotEmpty()) {
+            dao.upsertSellerNonWorkedShifts(eval.updatedShifts)
+        }
+        if (eval.expiredAssignmentsToComplete.isNotEmpty()) {
+            dao.upsertRotatorBoothAssignments(eval.expiredAssignmentsToComplete)
+            eval.expiredAssignmentsToComplete.forEach { completed ->
+                recordAudit(
+                    actor = null,
+                    tenantId = tenantId,
+                    action = "ROTATOR_ASSIGNMENT_EXPIRED_RESTORED",
+                    entityType = "ROTATOR_ASSIGNMENT",
+                    entityId = completed.id,
+                    plainDetails = "Vigencia cumplida (${RotatorAssignmentEngine.formatVigenciaRange(completed.startDateKey, completed.endDateKey)} • ${completed.targetDrawNames}): el puesto '${completed.boothName}' se reconfiguró automáticamente al vendedor titular ${completed.previousSellerName} tras finalizar turno de ${completed.rotatorName}."
+                )
+            }
+        }
+    }
+
+    /**
+     * Transfers operating funds from Finanzas de Caja (Capital Banca) into the HR Loan Petty Cash
+     * (Fondo para Préstamos) and returns an official printable/PDF debit report.
+     */
+    suspend fun transferCajaToLoanFund(
+        actor: UserEntity,
+        tenantId: String,
+        amount: Double,
+        reason: String = "Fondeo para administración de préstamos RRHH",
+        linkedLoanFolio: String = "",
+        beneficiaryName: String = "",
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+    ): Result<CajaToLoanFundDebitReport> {
+        if (actor.roleEnum !in listOf(UserRole.HR, UserRole.MANAGEMENT, UserRole.OWNER, UserRole.CASHIER, UserRole.ADMINISTRATOR)) {
+            return Result.failure(IllegalStateException("Sin permisos para debitar Finanzas de Caja hacia Préstamos."))
+        }
+        val cleanAmt = HrManagementEngine.roundMoney(amount)
+        if (cleanAmt <= 0.0) {
+            return Result.failure(IllegalArgumentException("Ingrese un monto válido mayor a C$ 0 para transferir desde Caja."))
+        }
+        val currentPrefs = prefs.preferencesFlow.first()
+        val prevCaja = currentPrefs.capitalBancaBalance
+        val prevLoanFund = currentPrefs.loanFundBalance
+        if (cleanAmt > prevCaja) {
+            return Result.failure(
+                IllegalStateException(
+                    "Fondos insuficientes en Finanzas de Caja (Disponible: ${formatNetCurrency("C$", prevCaja)}, Solicitado: ${formatNetCurrency("C$", cleanAmt)})."
+                )
+            )
+        }
+        val datePart = HrManagementEngine.dayKeyOf(serverNowMillis, timeZone).replace("-", "")
+        val folio = "DEB-CAJA-$datePart-${java.util.UUID.randomUUID().toString().take(4).uppercase()}"
+        val cleanReason = reason.trim().ifBlank { "Fondeo para administración de préstamos RRHH" }
+
+        prefs.adjustCapitalBanca(-cleanAmt)
+        val newLoanFund = prefs.adjustLoanFundBalance(cleanAmt)
+        val newCaja = HrManagementEngine.roundMoney((prevCaja - cleanAmt).coerceAtLeast(0.0))
+
+        dao.insertCashierExpense(
+            CashierExpenseEntity(
+                tenantId = tenantId,
+                cashierId = actor.id,
+                cashierName = actor.fullName,
+                category = "LOAN_FUND_TRANSFER",
+                description = "Débito Caja -> Administración de Préstamos RRHH ($folio): $cleanReason" +
+                    if (beneficiaryName.isNotBlank()) " • Beneficiario: $beneficiaryName" else "",
+                invoiceRef = folio,
+                amount = cleanAmt,
+                currency = CurrencyCode.NIO.name,
+                deductedInHandover = true,
+                createdAt = serverNowMillis
+            )
+        )
+
+        dao.insertHrLoanFundMovement(
+            HrLoanFundMovementEntity(
+                folioNumber = folio,
+                tenantId = tenantId,
+                loanId = "",
+                loanFolio = linkedLoanFolio,
+                userId = actor.id,
+                userFullName = beneficiaryName.ifBlank { "Caja General -> Fondo Préstamos" },
+                userRole = actor.roleEnum.labelEs,
+                movementType = HrLoanFundMovementType.FUND_DEPOSIT_CAJA.name,
+                isInflow = true,
+                amount = cleanAmt,
+                capitalPortion = cleanAmt,
+                interestPortion = 0.0,
+                balanceAfter = newLoanFund,
+                periodLabel = "Fondeo Caja",
+                notes = cleanReason,
+                actorUserId = actor.id,
+                actorName = actor.fullName,
+                createdAt = serverNowMillis
+            )
+        )
+
+        recordAudit(
+            actor = actor,
+            tenantId = tenantId,
+            action = "CAJA_DEBIT_TO_LOAN_FUND",
+            entityType = "LOAN_FUND",
+            entityId = folio,
+            plainDetails = "Débito de Finanzas de Caja por ${formatNetCurrency("C$", cleanAmt)} hacia Fondo de Préstamos ($folio). Caja: ${formatNetCurrency("C$", prevCaja)} -> ${formatNetCurrency("C$", newCaja)}. Fondo Préstamos: ${formatNetCurrency("C$", prevLoanFund)} -> ${formatNetCurrency("C$", newLoanFund)}."
+        )
+
+        return Result.success(
+            CajaToLoanFundDebitReport(
+                folioNumber = folio,
+                amountDebited = cleanAmt,
+                previousCajaBalance = prevCaja,
+                newCajaBalance = newCaja,
+                previousLoanFundBalance = prevLoanFund,
+                newLoanFundBalance = newLoanFund,
+                linkedLoanFolio = linkedLoanFolio,
+                beneficiaryName = beneficiaryName,
+                actorName = actor.fullName,
+                actorRole = actor.roleEnum.labelEs,
+                reason = cleanReason,
+                createdAt = serverNowMillis
+            )
+        )
+    }
+
+    /**
+     * Sends a persistent debit request from RRHH Préstamos to Departamento de Caja when
+     * the loan disbursement exceeds the available HR Loan Fund balance.
+     */
+    suspend fun createCajaLoanFundDebitRequest(
+        actor: UserEntity,
+        tenantId: String,
+        requestedAmount: Double,
+        targetEmployee: UserEntity?,
+        reason: String,
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+    ): Result<CajaLoanFundRequestEntity> {
+        val cleanAmt = HrManagementEngine.roundMoney(requestedAmount)
+        if (cleanAmt <= 0.0) {
+            return Result.failure(IllegalArgumentException("Ingrese un monto válido mayor a C$ 0 para solicitar a Caja."))
+        }
+        val currentPrefs = prefs.preferencesFlow.first()
+        val loanFundNow = HrManagementEngine.roundMoney(currentPrefs.loanFundBalance)
+        val shortfall = HrManagementEngine.roundMoney((cleanAmt - loanFundNow).coerceAtLeast(0.0))
+        val datePart = HrManagementEngine.dayKeyOf(serverNowMillis, timeZone).replace("-", "")
+        val folio = "SOL-CAJA-$datePart-${java.util.UUID.randomUUID().toString().take(4).uppercase()}"
+        val cleanReason = reason.trim().ifBlank {
+            if (targetEmployee != null) {
+                "Solicitud de fondeo desde Caja para desembolso de préstamo a ${targetEmployee.fullName}"
+            } else {
+                "Solicitud de débito desde Departamento de Caja para Fondo de Préstamos RRHH"
+            }
+        }
+        val entity = CajaLoanFundRequestEntity(
+            folioNumber = folio,
+            tenantId = tenantId,
+            requestedByUserId = actor.id,
+            requestedByName = actor.fullName,
+            requestedByRole = actor.roleEnum.labelEs,
+            targetEmployeeId = targetEmployee?.id ?: "",
+            targetEmployeeName = targetEmployee?.fullName ?: "",
+            targetEmployeeRole = targetEmployee?.roleEnum?.labelEs ?: "",
+            requestedAmount = cleanAmt,
+            loanFundBalanceAtRequest = loanFundNow,
+            shortfallAmount = shortfall,
+            reason = cleanReason,
+            status = CajaLoanRequestStatus.PENDING.name,
+            createdAt = serverNowMillis
+        )
+        dao.insertCajaLoanFundRequest(entity)
+        recordAudit(
+            actor = actor,
+            tenantId = tenantId,
+            action = "CAJA_LOAN_DEBIT_REQUESTED",
+            entityType = "CAJA_LOAN_REQUEST",
+            entityId = folio,
+            plainDetails = "Solicitud de débito a Departamento de Caja ($folio) por ${formatNetCurrency("C$", cleanAmt)} (Fondo Préstamos actual: ${formatNetCurrency("C$", loanFundNow)}). Motivo: $cleanReason"
+        )
+        return Result.success(entity)
+    }
+
+    /**
+     * Resolves a pending RRHH debit request inside Departamento de Caja:
+     * - If approved: debits Caja (Capital Banca), credits HR Loan Fund, logs audit & CashierExpense,
+     *   and marks request APPROVED with the generated debit folio.
+     * - If rejected: marks request REJECTED with resolutionNote and logs audit.
+     */
+    suspend fun resolveCajaLoanFundDebitRequest(
+        actor: UserEntity,
+        requestId: String,
+        approve: Boolean,
+        decisionNote: String = "",
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+    ): Result<CajaToLoanFundDebitReport?> {
+        if (actor.roleEnum !in listOf(UserRole.CASHIER, UserRole.MANAGEMENT, UserRole.OWNER, UserRole.HR)) {
+            return Result.failure(IllegalStateException("Sin permisos para resolver solicitudes de giro de Caja."))
+        }
+        val req = dao.getCajaLoanFundRequestById(requestId)
+            ?: return Result.failure(IllegalStateException("Solicitud de giro no encontrada."))
+        if (req.statusEnum != CajaLoanRequestStatus.PENDING) {
+            return Result.failure(IllegalStateException("Esta solicitud ya fue procesada (${req.statusEnum.labelEs})."))
+        }
+
+        if (!approve) {
+            val cleanNote = decisionNote.trim().ifBlank { "Rechazada desde Departamento de Caja" }
+            dao.updateCajaLoanFundRequest(
+                req.copy(
+                    status = CajaLoanRequestStatus.REJECTED.name,
+                    resolvedByUserId = actor.id,
+                    resolvedByName = actor.fullName,
+                    resolutionNote = cleanNote,
+                    resolvedAt = serverNowMillis
+                )
+            )
+            recordAudit(
+                actor = actor,
+                tenantId = req.tenantId,
+                action = "CAJA_LOAN_DEBIT_REJECTED",
+                entityType = "CAJA_LOAN_REQUEST",
+                entityId = req.folioNumber,
+                plainDetails = "Solicitud ${req.folioNumber} por ${formatNetCurrency("C$", req.requestedAmount)} rechazada por ${actor.fullName}. Nota: $cleanNote"
+            )
+            return Result.success(null)
+        }
+
+        val transferReason = buildString {
+            append("Giro aprobado (${req.folioNumber}): ")
+            append(req.reason)
+            if (decisionNote.isNotBlank()) {
+                append(" • Nota Caja: ")
+                append(decisionNote.trim())
+            }
+        }
+        val transferResult = transferCajaToLoanFund(
+            actor = actor,
+            tenantId = req.tenantId,
+            amount = req.requestedAmount,
+            reason = transferReason,
+            linkedLoanFolio = req.folioNumber,
+            beneficiaryName = req.targetEmployeeName.ifBlank { req.requestedByName },
+            serverNowMillis = serverNowMillis,
+            timeZone = timeZone
+        )
+        val report = transferResult.getOrElse { return Result.failure(it) }
+        dao.updateCajaLoanFundRequest(
+            req.copy(
+                status = CajaLoanRequestStatus.APPROVED.name,
+                resolvedByUserId = actor.id,
+                resolvedByName = actor.fullName,
+                resolutionNote = decisionNote.trim().ifBlank { "Giro efectuado desde Departamento de Caja" },
+                linkedDebitFolio = report.folioNumber,
+                resolvedAt = serverNowMillis
+            )
+        )
+        return Result.success(report)
+    }
+
+    /**
+     * Creates and immediately disburses an internal loan from the dedicated HR Loan Fund ("Fondo para Préstamos").
+     * Strictly enforces max 1 active/pending loan per user, supports Weekly/Biweekly/Monthly frequency and
+     * Interest-Only vs Segmented Amortized mode, and optionally debits Finanzas de Caja if the loan fund is insufficient.
+     */
+    suspend fun createInternalLoanByHr(
+        actor: UserEntity,
+        employee: UserEntity,
+        principal: Double,
+        interestRatePct: Double,
+        durationPeriods: Int,
+        frequency: LoanPaymentFrequency,
+        repaymentMode: LoanRepaymentMode,
+        notes: String = "",
+        debitCajaIfInsufficient: Boolean = false,
+        customCajaTransferAmount: Double = 0.0,
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+    ): Result<LoanCreationResult> {
+        val allowed = actor.roleEnum in listOf(UserRole.HR, UserRole.MANAGEMENT, UserRole.OWNER, UserRole.ADMINISTRATOR)
+        if (!allowed) {
+            return Result.failure(IllegalStateException("Solo RRHH, Gerencia, Dueño o Administrador pueden crear préstamos internos."))
+        }
+        if (actor.roleEnum == UserRole.ADMINISTRATOR) {
+            val isLinked = employee.roleEnum.isStandardSeller &&
+                (employee.administratorId == actor.id || employee.createdByUserId == actor.id)
+            if (!isLinked) {
+                return Result.failure(IllegalStateException("Como Administrador solo puede crear préstamos a sus Vendedores/Rotadores vinculados."))
+            }
+        }
+        if (employee.isLiquidated || !employee.isActive) {
+            return Result.failure(IllegalStateException("No se puede otorgar préstamo a un usuario inactivo o liquidado."))
+        }
+        val cleanPrincipal = HrManagementEngine.roundMoney(principal)
+        if (cleanPrincipal <= 0.0) {
+            return Result.failure(IllegalArgumentException("El monto del préstamo debe ser mayor a C$ 0."))
+        }
+
+        // Strict validation: deny more than 1 active/pending loan per user
+        val existingActive = allInternalLoans.first().firstOrNull { loan ->
+            loan.tenantId == employee.tenantId &&
+                loan.employeeId == employee.id &&
+                loan.statusEnum != ApprovalStatus.REJECTED &&
+                loan.remainingBalance > 0.01
+        }
+        if (existingActive != null) {
+            return Result.failure(
+                IllegalStateException(
+                    "Denegado: ${employee.fullName} ya tiene un préstamo activo (${existingActive.displayFolio} • Saldo: ${formatNetCurrency("C$", existingActive.remainingBalance)}). No se permite más de 1 préstamo activo por usuario."
+                )
+            )
+        }
+
+        val datePart = HrManagementEngine.dayKeyOf(serverNowMillis, timeZone).replace("-", "")
+        val loanFolio = "PREST-$datePart-${java.util.UUID.randomUUID().toString().take(4).uppercase()}"
+
+        val currentPrefs = prefs.preferencesFlow.first()
+        var availableLoanFund = currentPrefs.loanFundBalance
+        var cajaDebitReport: CajaToLoanFundDebitReport? = null
+
+        if (cleanPrincipal > availableLoanFund) {
+            val shortfall = HrManagementEngine.roundMoney(cleanPrincipal - availableLoanFund)
+            if (!debitCajaIfInsufficient) {
+                return Result.failure(
+                    IllegalStateException(
+                        "Fondo para préstamos insuficiente (Disponible: ${formatNetCurrency("C$", availableLoanFund)}, Faltante: ${formatNetCurrency("C$", shortfall)}). Active la opción para debitar de Finanzas de Caja y generar el reporte de débito."
+                    )
+                )
+            }
+            val transferAmt = HrManagementEngine.roundMoney(
+                if (customCajaTransferAmount >= shortfall) customCajaTransferAmount else shortfall
+            )
+            val transferRes = transferCajaToLoanFund(
+                actor = actor,
+                tenantId = employee.tenantId,
+                amount = transferAmt,
+                reason = "Cobertura de fondo insuficiente para préstamo $loanFolio de ${employee.fullName}",
+                linkedLoanFolio = loanFolio,
+                beneficiaryName = employee.fullName,
+                serverNowMillis = serverNowMillis,
+                timeZone = timeZone
+            )
+            if (transferRes.isFailure) {
+                return Result.failure(transferRes.exceptionOrNull() ?: IllegalStateException("No se pudo debitar de Finanzas de Caja."))
+            }
+            cajaDebitReport = transferRes.getOrNull()
+            availableLoanFund = cajaDebitReport?.newLoanFundBalance ?: prefs.preferencesFlow.first().loanFundBalance
+        }
+
+        val schedule = HrLoanEngine.computeLoanSchedulePreview(
+            principal = cleanPrincipal,
+            interestRatePct = interestRatePct,
+            durationPeriods = durationPeriods,
+            frequency = frequency,
+            repaymentMode = repaymentMode
+        )
+
+        val balanceAfterDisburse = prefs.adjustLoanFundBalance(-cleanPrincipal)
+        val loan = InternalLoanEntity(
+            tenantId = employee.tenantId,
+            administratorId = employee.administratorId.ifBlank { if (actor.roleEnum == UserRole.ADMINISTRATOR) actor.id else "" },
+            employeeId = employee.id,
+            employeeName = employee.fullName,
+            principalAmount = schedule.principal,
+            interestRatePct = schedule.interestRatePct,
+            totalInstallments = schedule.durationPeriods,
+            remainingBalance = schedule.initialRemainingBalance,
+            installmentCapital = schedule.installmentCapital,
+            installmentInterest = schedule.installmentInterest,
+            status = ApprovalStatus.APPROVED.name,
+            approvedByUserId = actor.id,
+            createdAt = serverNowMillis,
+            folioNumber = loanFolio,
+            paymentFrequency = frequency.name,
+            repaymentMode = repaymentMode.name,
+            durationPeriods = schedule.durationPeriods,
+            totalCapitalPaid = 0.0,
+            totalInterestPaid = 0.0,
+            lastPaymentAt = null,
+            notes = notes.trim()
+        )
+        dao.insertInternalLoan(loan)
+
+        dao.insertHrLoanFundMovement(
+            HrLoanFundMovementEntity(
+                folioNumber = loanFolio,
+                tenantId = employee.tenantId,
+                loanId = loan.id,
+                loanFolio = loanFolio,
+                userId = employee.id,
+                userFullName = employee.fullName,
+                userRole = employee.roleEnum.labelEs,
+                movementType = HrLoanFundMovementType.LOAN_DISBURSEMENT.name,
+                isInflow = false,
+                amount = cleanPrincipal,
+                capitalPortion = cleanPrincipal,
+                interestPortion = 0.0,
+                balanceAfter = balanceAfterDisburse,
+                periodLabel = "${frequency.labelEs} (${schedule.durationPeriods} periodos)",
+                notes = "Desembolso préstamo ${repaymentMode.shortLabelEs} al ${schedule.interestRatePct}%" +
+                    if (notes.isNotBlank()) " • ${notes.trim()}" else "",
+                actorUserId = actor.id,
+                actorName = actor.fullName,
+                createdAt = serverNowMillis
+            )
+        )
+
+        recordAudit(
+            actor = actor,
+            tenantId = employee.tenantId,
+            action = "INTERNAL_LOAN_CREATED_DISBURSED",
+            entityType = "LOAN",
+            entityId = loan.id,
+            plainDetails = "Préstamo $loanFolio para ${employee.fullName}: Capital ${formatNetCurrency("C$", cleanPrincipal)}, ${schedule.interestRatePct}%, ${frequency.labelEs} (${schedule.durationPeriods} periodos), ${repaymentMode.shortLabelEs}. Saldo Fondo Préstamos: ${formatNetCurrency("C$", balanceAfterDisburse)}."
+        )
+        return Result.success(LoanCreationResult(loan = loan, cajaDebitReport = cajaDebitReport))
+    }
+
     suspend fun requestInternalLoan(
         actor: UserEntity,
         employee: UserEntity,
@@ -3845,66 +6521,60 @@ class Prueba2Repository(
         interestRatePct: Double,
         installments: Int
     ): Result<Unit> {
-        if (actor.roleEnum != UserRole.ADMINISTRATOR) {
-            return Result.failure(
-                IllegalStateException("Normativa: Únicamente el Administrador tiene facultad exclusiva para generar préstamos internos a sus vendedores/suplentes vinculados.")
-            )
-        }
-        val isLinkedToAdmin = employee.roleEnum.isStandardSeller &&
-            (employee.administratorId == actor.id || employee.createdByUserId == actor.id)
-        if (!isLinkedToAdmin) {
-            return Result.failure(
-                IllegalStateException("Normativa: Solo puede generar préstamos a Vendedores o Rotadores/Suplentes registrados bajo su ID de Administrador.")
-            )
-        }
-        val reserve = prefs.preferencesFlow.first().benefitsReserveBalance
-        if (principal <= 0.0 || principal > reserve) {
-            return Result.failure(
-                IllegalStateException("Liquidez insuficiente en Caja de Prestaciones y Beneficios (Disponible: C$ ${"%.2f".format(reserve)}).")
-            )
-        }
-        val safeInst = installments.coerceIn(1, 24)
-        val totalInterest = principal * (interestRatePct / 100.0)
-        val loan = InternalLoanEntity(
-            tenantId = employee.tenantId,
-            administratorId = actor.id,
-            employeeId = employee.id,
-            employeeName = employee.fullName,
-            principalAmount = principal,
-            interestRatePct = interestRatePct,
-            totalInstallments = safeInst,
-            remainingBalance = principal + totalInterest,
-            installmentCapital = principal / safeInst,
-            installmentInterest = totalInterest / safeInst,
-            status = ApprovalStatus.LOCKED_PENDING.name
-        )
-        dao.insertInternalLoan(loan)
-        recordAudit(
+        val res = createInternalLoanByHr(
             actor = actor,
-            tenantId = employee.tenantId,
-            action = "INTERNAL_LOAN_REQUESTED",
-            entityType = "LOAN",
-            entityId = loan.id,
-            plainDetails = "Préstamo interno de C$ $principal al ${interestRatePct}% ($safeInst cuotas) generado por Admin ${actor.id.take(8)} para ${employee.fullName}."
+            employee = employee,
+            principal = principal,
+            interestRatePct = interestRatePct,
+            durationPeriods = installments,
+            frequency = LoanPaymentFrequency.BIWEEKLY,
+            repaymentMode = LoanRepaymentMode.AMORTIZED,
+            debitCajaIfInsufficient = false
         )
-        return Result.success(Unit)
+        return res.map { Unit }
     }
 
     suspend fun approveInternalLoan(actor: UserEntity, loan: InternalLoanEntity, approve: Boolean): Result<Unit> {
-        if (actor.roleEnum != UserRole.ADMINISTRATOR || loan.administratorId != actor.id) {
+        val allowed = actor.roleEnum in listOf(UserRole.HR, UserRole.MANAGEMENT, UserRole.OWNER) ||
+            (actor.roleEnum == UserRole.ADMINISTRATOR && loan.administratorId == actor.id)
+        if (!allowed) {
             return Result.failure(
-                IllegalStateException("Normativa: Únicamente el Administrador vinculado tiene facultad exclusiva para gestionar y desembolsar préstamos de sus usuarios.")
+                IllegalStateException("Sin permisos para gestionar o desembolsar este préstamo.")
             )
         }
         if (loan.statusEnum != ApprovalStatus.LOCKED_PENDING) {
             return Result.failure(IllegalStateException("Este préstamo ya fue procesado (${loan.statusEnum.labelEs})."))
         }
+        val now = System.currentTimeMillis()
         if (approve) {
-            val reserve = prefs.preferencesFlow.first().benefitsReserveBalance
-            if (loan.principalAmount > reserve) {
-                return Result.failure(IllegalStateException("Liquidez insuficiente en Caja de Prestaciones y Beneficios."))
+            val fund = prefs.preferencesFlow.first().loanFundBalance
+            if (loan.principalAmount > fund) {
+                return Result.failure(IllegalStateException("Liquidez insuficiente en Fondo para Préstamos (Disponible: ${formatNetCurrency("C$", fund)})."))
             }
-            prefs.adjustBenefitsReserve(-loan.principalAmount)
+            val newBal = prefs.adjustLoanFundBalance(-loan.principalAmount)
+            val emp = dao.getUserById(loan.employeeId)
+            dao.insertHrLoanFundMovement(
+                HrLoanFundMovementEntity(
+                    folioNumber = loan.displayFolio,
+                    tenantId = loan.tenantId,
+                    loanId = loan.id,
+                    loanFolio = loan.displayFolio,
+                    userId = loan.employeeId,
+                    userFullName = loan.employeeName,
+                    userRole = emp?.roleEnum?.labelEs ?: "",
+                    movementType = HrLoanFundMovementType.LOAN_DISBURSEMENT.name,
+                    isInflow = false,
+                    amount = loan.principalAmount,
+                    capitalPortion = loan.principalAmount,
+                    interestPortion = 0.0,
+                    balanceAfter = newBal,
+                    periodLabel = "${loan.frequencyEnum.labelEs} (${loan.effectiveDurationPeriods})",
+                    notes = "Desembolso aprobado por ${actor.fullName}",
+                    actorUserId = actor.id,
+                    actorName = actor.fullName,
+                    createdAt = now
+                )
+            )
         }
         dao.updateInternalLoan(
             loan.copy(
@@ -3918,7 +6588,7 @@ class Prueba2Repository(
             action = if (approve) "INTERNAL_LOAN_DISBURSED" else "INTERNAL_LOAN_CANCELLED",
             entityType = "LOAN",
             entityId = loan.id,
-            plainDetails = "Préstamo ${loan.employeeName} por C$ ${"%.2f".format(loan.principalAmount)} gestionado por Admin ${actor.id.take(8)} -> ${if (approve) "DESEMBOLSADO" else "CANCELADO"}"
+            plainDetails = "Préstamo ${loan.employeeName} por ${formatNetCurrency("C$", loan.principalAmount)} gestionado por ${actor.fullName} -> ${if (approve) "DESEMBOLSADO" else "CANCELADO"}"
         )
         return Result.success(Unit)
     }
@@ -3929,23 +6599,30 @@ class Prueba2Repository(
         newInterestRatePct: Double,
         newInstallments: Int
     ): Result<Unit> {
-        if (actor.roleEnum != UserRole.ADMINISTRATOR || loan.administratorId != actor.id) {
+        val allowed = actor.roleEnum in listOf(UserRole.HR, UserRole.MANAGEMENT, UserRole.OWNER) ||
+            (actor.roleEnum == UserRole.ADMINISTRATOR && loan.administratorId == actor.id)
+        if (!allowed) {
             return Result.failure(
-                IllegalStateException("Normativa: Únicamente el Administrador vinculado puede modificar los términos del préstamo de sus usuarios.")
+                IllegalStateException("Sin permisos para modificar los términos de este préstamo.")
             )
         }
         if (loan.statusEnum != ApprovalStatus.LOCKED_PENDING) {
             return Result.failure(IllegalStateException("Solo se pueden ajustar cuotas/interés antes del desembolso."))
         }
-        val safeInst = newInstallments.coerceIn(1, 24)
-        val safeRate = newInterestRatePct.coerceIn(0.0, 50.0)
-        val totalInterest = loan.principalAmount * (safeRate / 100.0)
+        val schedule = HrLoanEngine.computeLoanSchedulePreview(
+            principal = loan.principalAmount,
+            interestRatePct = newInterestRatePct,
+            durationPeriods = newInstallments,
+            frequency = loan.frequencyEnum,
+            repaymentMode = loan.repaymentModeEnum
+        )
         val updated = loan.copy(
-            interestRatePct = safeRate,
-            totalInstallments = safeInst,
-            remainingBalance = loan.principalAmount + totalInterest,
-            installmentCapital = loan.principalAmount / safeInst,
-            installmentInterest = totalInterest / safeInst
+            interestRatePct = schedule.interestRatePct,
+            totalInstallments = schedule.durationPeriods,
+            durationPeriods = schedule.durationPeriods,
+            remainingBalance = schedule.initialRemainingBalance,
+            installmentCapital = schedule.installmentCapital,
+            installmentInterest = schedule.installmentInterest
         )
         dao.updateInternalLoan(updated)
         recordAudit(
@@ -3954,20 +6631,32 @@ class Prueba2Repository(
             action = "INTERNAL_LOAN_TERMS_UPDATED",
             entityType = "LOAN",
             entityId = loan.id,
-            plainDetails = "Admin ${actor.id.take(8)} ajustó préstamo de ${loan.employeeName}: interés ${loan.interestRatePct}% -> ${safeRate}%, cuotas ${loan.totalInstallments} -> $safeInst."
+            plainDetails = "${actor.fullName} ajustó préstamo de ${loan.employeeName}: interés ${loan.interestRatePct}% -> ${schedule.interestRatePct}%, periodos ${loan.effectiveDurationPeriods} -> ${schedule.durationPeriods}."
         )
         return Result.success(Unit)
     }
 
-    suspend fun recordLoanRepaymentByAdmin(
+    /**
+     * Records a loan payment (periodic installment, interest-only, capital payment, or full payoff),
+     * credits the HR Loan Petty Cash (loanFundBalance), and logs exact capital/interest inflow rows.
+     */
+    suspend fun recordLoanPayment(
         actor: UserEntity,
         loan: InternalLoanEntity,
-        paymentAmount: Double
-    ): Result<Unit> {
-        if (actor.roleEnum != UserRole.ADMINISTRATOR || loan.administratorId != actor.id) {
-            return Result.failure(
-                IllegalStateException("Normativa: Únicamente el Administrador vinculado puede registrar abonos y gestionar préstamos de sus usuarios.")
-            )
+        paymentKind: LoanPaymentKind,
+        capitalAmount: Double = 0.0,
+        interestAmount: Double = 0.0,
+        periodLabel: String = "",
+        notes: String = "",
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault(),
+        allowAdminCollectionDeduction: Boolean = false
+    ): Result<LoanPaymentReceiptData> {
+        val allowed = actor.roleEnum in listOf(UserRole.HR, UserRole.MANAGEMENT, UserRole.OWNER) ||
+            (actor.roleEnum == UserRole.ADMINISTRATOR && (loan.administratorId == actor.id || allowAdminCollectionDeduction)) ||
+            (actor.roleEnum == UserRole.CASHIER && allowAdminCollectionDeduction)
+        if (!allowed) {
+            return Result.failure(IllegalStateException("Sin permisos para registrar pagos en este préstamo."))
         }
         if (loan.statusEnum != ApprovalStatus.APPROVED) {
             return Result.failure(IllegalStateException("Solo se pueden registrar abonos sobre préstamos activos desembolsados."))
@@ -3975,22 +6664,218 @@ class Prueba2Repository(
         if (loan.remainingBalance <= 0.01) {
             return Result.failure(IllegalStateException("Este préstamo ya se encuentra saldado por completo."))
         }
-        val applied = paymentAmount.coerceIn(0.0, loan.remainingBalance)
-        if (applied <= 0.0) {
+
+        val capPaid: Double
+        val intPaid: Double
+        val newBalance: Double
+
+        if (loan.repaymentModeEnum == LoanRepaymentMode.INTEREST_ONLY) {
+            when (paymentKind) {
+                LoanPaymentKind.INTEREST_ONLY, LoanPaymentKind.PERIODIC_INSTALLMENT -> {
+                    capPaid = 0.0
+                    intPaid = HrManagementEngine.roundMoney(
+                        if (interestAmount > 0.0) interestAmount else loan.installmentInterest
+                    )
+                    newBalance = loan.remainingBalance // Interest-only does not reduce principal
+                }
+                LoanPaymentKind.CAPITAL_ONLY -> {
+                    capPaid = HrManagementEngine.roundMoney(capitalAmount.coerceIn(0.0, loan.remainingBalance))
+                    intPaid = 0.0
+                    newBalance = HrManagementEngine.roundMoney((loan.remainingBalance - capPaid).coerceAtLeast(0.0))
+                }
+                LoanPaymentKind.FULL_PAYOFF -> {
+                    capPaid = HrManagementEngine.roundMoney(loan.remainingBalance)
+                    intPaid = HrManagementEngine.roundMoney(interestAmount.coerceAtLeast(0.0))
+                    newBalance = 0.0
+                }
+            }
+        } else {
+            // AMORTIZED: remainingBalance holds remaining principal + remaining scheduled interest
+            when (paymentKind) {
+                LoanPaymentKind.PERIODIC_INSTALLMENT -> {
+                    val requestedTotal = HrManagementEngine.roundMoney(capitalAmount + interestAmount)
+                    if (requestedTotal > 0.005) {
+                        val cappedCap = HrManagementEngine.roundMoney(capitalAmount.coerceIn(0.0, loan.remainingBalance))
+                        val cappedInt = HrManagementEngine.roundMoney(
+                            interestAmount.coerceIn(0.0, (loan.remainingBalance - cappedCap).coerceAtLeast(0.0))
+                        )
+                        capPaid = cappedCap
+                        intPaid = cappedInt
+                    } else {
+                        val c = loan.installmentCapital.coerceAtMost(loan.remainingBalance)
+                        val i = loan.installmentInterest.coerceAtMost((loan.remainingBalance - c).coerceAtLeast(0.0))
+                        capPaid = HrManagementEngine.roundMoney(c)
+                        intPaid = HrManagementEngine.roundMoney(i)
+                    }
+                    newBalance = HrManagementEngine.roundMoney((loan.remainingBalance - capPaid - intPaid).coerceAtLeast(0.0))
+                }
+                LoanPaymentKind.INTEREST_ONLY -> {
+                    capPaid = 0.0
+                    intPaid = HrManagementEngine.roundMoney(
+                        (if (interestAmount > 0.0) interestAmount else loan.installmentInterest)
+                            .coerceAtMost(loan.remainingBalance)
+                    )
+                    newBalance = HrManagementEngine.roundMoney((loan.remainingBalance - intPaid).coerceAtLeast(0.0))
+                }
+                LoanPaymentKind.CAPITAL_ONLY -> {
+                    capPaid = HrManagementEngine.roundMoney(capitalAmount.coerceIn(0.0, loan.remainingBalance))
+                    intPaid = 0.0
+                    newBalance = HrManagementEngine.roundMoney((loan.remainingBalance - capPaid).coerceAtLeast(0.0))
+                }
+                LoanPaymentKind.FULL_PAYOFF -> {
+                    val pendingPrincipal = (loan.principalAmount - loan.totalCapitalPaid).coerceIn(0.0, loan.remainingBalance)
+                    capPaid = HrManagementEngine.roundMoney(pendingPrincipal)
+                    intPaid = HrManagementEngine.roundMoney((loan.remainingBalance - capPaid).coerceAtLeast(0.0))
+                    newBalance = 0.0
+                }
+            }
+        }
+
+        val totalCollected = HrManagementEngine.roundMoney(capPaid + intPaid)
+        if (totalCollected <= 0.005) {
             return Result.failure(IllegalArgumentException("Ingrese un monto de abono válido mayor a C$ 0."))
         }
-        val newBalance = (loan.remainingBalance - applied).coerceAtLeast(0.0)
-        dao.updateInternalLoan(loan.copy(remainingBalance = newBalance))
-        prefs.adjustBenefitsReserve(applied)
+
+        val updatedLoan = loan.copy(
+            remainingBalance = if (newBalance <= 0.01) 0.0 else newBalance,
+            totalCapitalPaid = HrManagementEngine.roundMoney(loan.totalCapitalPaid + capPaid),
+            totalInterestPaid = HrManagementEngine.roundMoney(loan.totalInterestPaid + intPaid),
+            lastPaymentAt = serverNowMillis
+        )
+        dao.updateInternalLoan(updatedLoan)
+
+        val isCancelledNow = updatedLoan.remainingBalance <= 0.01
+        val datePart = HrManagementEngine.dayKeyOf(serverNowMillis, timeZone).replace("-", "")
+        val folioPrefix = if (isCancelledNow) "CANC" else "ABONO"
+        val payFolio = "$folioPrefix-$datePart-${java.util.UUID.randomUUID().toString().take(4).uppercase()}"
+        val emp = dao.getUserById(loan.employeeId)
+        val cleanPeriod = periodLabel.trim().ifBlank {
+            if (isCancelledNow) "Cancelación Total del Préstamo" else "Pago ${loan.frequencyEnum.labelEs}"
+        }
+        val cleanNotes = notes.trim().ifBlank {
+            if (isCancelledNow) "Cancelación Total / Préstamo Saldado" else paymentKind.labelEs
+        }
+
+        if (capPaid > 0.005) {
+            val balAfterCap = prefs.adjustLoanFundBalance(capPaid)
+            dao.insertHrLoanFundMovement(
+                HrLoanFundMovementEntity(
+                    folioNumber = payFolio,
+                    tenantId = loan.tenantId,
+                    loanId = loan.id,
+                    loanFolio = loan.displayFolio,
+                    userId = loan.employeeId,
+                    userFullName = loan.employeeName,
+                    userRole = emp?.roleEnum?.labelEs ?: "",
+                    movementType = HrLoanFundMovementType.CAPITAL_PAYMENT.name,
+                    isInflow = true,
+                    amount = capPaid,
+                    capitalPortion = capPaid,
+                    interestPortion = 0.0,
+                    balanceAfter = balAfterCap,
+                    periodLabel = cleanPeriod,
+                    notes = cleanNotes,
+                    actorUserId = actor.id,
+                    actorName = actor.fullName,
+                    createdAt = serverNowMillis
+                )
+            )
+        }
+
+        if (intPaid > 0.005) {
+            val balAfterInt = prefs.adjustLoanFundBalance(intPaid)
+            dao.insertHrLoanFundMovement(
+                HrLoanFundMovementEntity(
+                    folioNumber = payFolio,
+                    tenantId = loan.tenantId,
+                    loanId = loan.id,
+                    loanFolio = loan.displayFolio,
+                    userId = loan.employeeId,
+                    userFullName = loan.employeeName,
+                    userRole = emp?.roleEnum?.labelEs ?: "",
+                    movementType = HrLoanFundMovementType.INTEREST_PAYMENT.name,
+                    isInflow = true,
+                    amount = intPaid,
+                    capitalPortion = 0.0,
+                    interestPortion = intPaid,
+                    balanceAfter = balAfterInt,
+                    periodLabel = cleanPeriod,
+                    notes = cleanNotes,
+                    actorUserId = actor.id,
+                    actorName = actor.fullName,
+                    createdAt = serverNowMillis + 1L
+                )
+            )
+        }
+
+        val totalPeriods = updatedLoan.effectiveDurationPeriods
+        val paidInstallmentNum: Int? = if (isCancelledNow) {
+            totalPeriods
+        } else if (updatedLoan.repaymentModeEnum == LoanRepaymentMode.INTEREST_ONLY) {
+            val perInt = updatedLoan.installmentInterest.coerceAtLeast(0.01)
+            kotlin.math.floor((updatedLoan.totalInterestPaid + 0.01) / perInt).toInt()
+                .coerceIn(1, totalPeriods)
+        } else {
+            val perCuota = updatedLoan.periodicDeductionAmount.coerceAtLeast(0.01)
+            kotlin.math.floor((updatedLoan.totalCapitalPaid + updatedLoan.totalInterestPaid + 0.01) / perCuota).toInt()
+                .coerceIn(1, totalPeriods)
+        }
+
         recordAudit(
             actor = actor,
             tenantId = loan.tenantId,
-            action = "INTERNAL_LOAN_REPAYMENT",
+            action = if (isCancelledNow) "INTERNAL_LOAN_FULL_CANCELLATION" else "INTERNAL_LOAN_REPAYMENT",
             entityType = "LOAN",
             entityId = loan.id,
-            plainDetails = "Admin ${actor.id.take(8)} registró abono de C$ ${"%.2f".format(applied)} al préstamo de ${loan.employeeName}. Saldo restante: C$ ${"%.2f".format(newBalance)}."
+            plainDetails = "${actor.fullName} registró ${paymentKind.labelEs} ($payFolio) al préstamo ${loan.displayFolio} de ${loan.employeeName}: Cap ${formatNetCurrency("C$", capPaid)} + Int ${formatNetCurrency("C$", intPaid)}. Saldo restante: ${formatNetCurrency("C$", updatedLoan.remainingBalance)}."
         )
-        return Result.success(Unit)
+        return Result.success(
+            LoanPaymentReceiptData(
+                receiptFolio = payFolio,
+                loan = updatedLoan,
+                employeeName = updatedLoan.employeeName,
+                employeeIdNumber = emp?.idNumber.orEmpty(),
+                employeeRole = emp?.roleEnum?.labelEs.orEmpty(),
+                paymentKind = if (isCancelledNow) LoanPaymentKind.FULL_PAYOFF else paymentKind,
+                installmentNumber = paidInstallmentNum,
+                totalInstallments = totalPeriods,
+                capitalPaid = capPaid,
+                interestPaid = intPaid,
+                totalPaid = totalCollected,
+                previousBalance = loan.remainingBalance,
+                newRemainingBalance = updatedLoan.remainingBalance,
+                isLoanCancelledPayoff = isCancelledNow,
+                periodLabel = cleanPeriod,
+                notes = cleanNotes,
+                hrActorName = actor.fullName,
+                hrActorRole = actor.roleEnum.labelEs,
+                paidAtMillis = serverNowMillis
+            )
+        )
+    }
+
+    suspend fun recordLoanRepaymentByAdmin(
+        actor: UserEntity,
+        loan: InternalLoanEntity,
+        paymentAmount: Double
+    ): Result<Unit> {
+        val isFull = paymentAmount >= (loan.remainingBalance - 0.01) && loan.repaymentModeEnum == LoanRepaymentMode.AMORTIZED
+        val kind = when {
+            isFull -> LoanPaymentKind.FULL_PAYOFF
+            loan.repaymentModeEnum == LoanRepaymentMode.INTEREST_ONLY -> LoanPaymentKind.CAPITAL_ONLY
+            else -> LoanPaymentKind.PERIODIC_INSTALLMENT
+        }
+        val intPart = if (kind == LoanPaymentKind.PERIODIC_INSTALLMENT) {
+            loan.installmentInterest.coerceAtMost(paymentAmount)
+        } else 0.0
+        val capPart = (paymentAmount - intPart).coerceAtLeast(0.0)
+        return recordLoanPayment(
+            actor = actor,
+            loan = loan,
+            paymentKind = kind,
+            capitalAmount = capPart,
+            interestAmount = intPart
+        ).map { Unit }
     }
 
     suspend fun generatePayrollReceipt(
@@ -4006,39 +6891,92 @@ class Prueba2Repository(
             )
         }
 
-        val tickets = dao.observeTicketsByTenant(employee.tenantId).first().filter { !it.isVoided }
+        val tickets = dao.observeTicketsByTenant(employee.tenantId).first().filter { !it.isVoided && !it.isPosDraft }
         val shifts = allSubstituteShifts.first().filter { it.tenantId == employee.tenantId }
+        val nonWorkedShifts = dao.getSellerNonWorkedShiftsByTenant(employee.tenantId).filter { !it.isCancelled }
+        val tenantAssignments = dao.getRotatorBoothAssignmentsByTenant(employee.tenantId)
+        val tenantBooths = dao.observeBoothsByTenant(employee.tenantId).first()
+        val tenantDrawsById = dao.observeDrawsByTenant(employee.tenantId).first().associateBy { it.id }
         val activeLoans = allInternalLoans.first().filter {
             it.employeeId == employee.id && it.status == ApprovalStatus.APPROVED.name && it.remainingBalance > 0.01
         }
 
-        val sellerSales = tickets.filter { it.sellerId == employee.id }.sumOf { it.amount }
-        val adminBoothIds = dao.observeBoothsByTenant(employee.tenantId).first().filter { it.adminId == employee.id }.map { it.id }.toSet()
-        val adminSales = tickets.filter { it.boothId in adminBoothIds }.sumOf { it.amount }
+        val sellerSales = tickets.filter { it.sellerId == employee.id && !it.isLoyaltyFreeTicket }.sumOf { it.amount }
+        val adminBoothIds = tenantBooths.filter { it.adminId == employee.id }.map { it.id }.toSet()
+        val adminSales = tickets.filter { it.boothId in adminBoothIds && !it.isLoyaltyFreeTicket }.sumOf { it.amount }
 
-        val commissions = if (employee.compEnum == CompensationType.PERCENTAGE) {
-            when (employee.roleEnum) {
-                UserRole.SELLER, UserRole.ROTATOR -> sellerSales * (employee.commissionPct / 100.0)
+        val rotatorSummary = if (employee.roleEnum == UserRole.ROTATOR) {
+            RotatorAssignmentEngine.buildRotatorSummary(
+                rotator = employee,
+                assignments = tenantAssignments,
+                shifts = nonWorkedShifts,
+                tickets = tickets,
+                drawsById = tenantDrawsById,
+                boothsById = tenantBooths.associateBy { it.id },
+                serverNowMillis = System.currentTimeMillis()
+            )
+        } else null
+
+        val sellerNonWorkedSummary = if (employee.roleEnum == UserRole.SELLER) {
+            RotatorAssignmentEngine.buildSellerNonWorkedSummary(
+                seller = employee,
+                shifts = nonWorkedShifts
+            )
+        } else null
+
+        val commissions = when {
+            employee.roleEnum == UserRole.ROTATOR -> 0.0 // Rotator earns strictly by draws sold (tracked in substituteCredits)
+            employee.compEnum == CompensationType.PERCENTAGE -> when (employee.roleEnum) {
+                UserRole.SELLER -> sellerSales * (employee.commissionPct / 100.0)
                 UserRole.ADMINISTRATOR -> adminSales * (employee.commissionPct / 100.0)
                 else -> 0.0
             }
-        } else 0.0
+            else -> 0.0
+        }
 
-        val baseSalary = if (employee.compEnum == CompensationType.FIXED) {
-            employee.dailyWage * daysWorked
-        } else 0.0
+        val baseSalary = when {
+            employee.roleEnum == UserRole.ROTATOR -> 0.0 // Rotator earns per draw sold, never unearned fixed daily base
+            employee.isBiweeklyFixedSalary && employee.biweeklyFixedSalary > 0.0 -> {
+                if (daysWorked == 15) employee.biweeklyFixedSalary else (employee.biweeklyFixedSalary / 15.0) * daysWorked
+            }
+            employee.compEnum == CompensationType.FIXED && !employee.roleEnum.isStandardSeller && employee.monthlyFixedSalary > 0.0 -> {
+                if (daysWorked >= 30) employee.monthlyFixedSalary else (employee.monthlyFixedSalary / 30.0) * daysWorked
+            }
+            employee.compEnum == CompensationType.FIXED -> employee.dailyWage * daysWorked
+            else -> 0.0
+        }
 
-        val shiftDeductions = shifts.filter { it.absentSellerId == employee.id }.sumOf { it.shiftWageAmount }
-        val substituteCredits = shifts.filter { it.rotatorId == employee.id }.sumOf { it.shiftWageAmount }
-        val goalBonus = if (employee.compEnum == CompensationType.FIXED && (sellerSales >= employee.salesGoalTarget || daysWorked >= 6)) employee.goalBonusAmount else 0.0
+        val manualShiftDeductions = shifts.filter { it.absentSellerId == employee.id }.sumOf { it.shiftWageAmount }
+        val nonWorkedDbDeductions = sellerNonWorkedSummary?.totalWageDeduction ?: 0.0
+        val shiftDeductions = manualShiftDeductions + nonWorkedDbDeductions
+
+        val manualSubstituteCredits = shifts.filter { it.rotatorId == employee.id }.sumOf { it.shiftWageAmount }
+        val rotatorSoldDrawsCredits = rotatorSummary?.totalEarnedByDrawsSold ?: 0.0
+        val substituteCredits = if (employee.roleEnum == UserRole.ROTATOR) {
+            rotatorSoldDrawsCredits + manualSubstituteCredits
+        } else {
+            manualSubstituteCredits
+        }
+
+        val goalBonus = if (
+            employee.roleEnum != UserRole.ROTATOR &&
+            employee.compEnum == CompensationType.FIXED &&
+            (sellerSales >= employee.salesGoalTarget || daysWorked >= 6)
+        ) {
+            employee.goalBonusAmount
+        } else 0.0
 
         val grossEarned = (baseSalary + commissions + substituteCredits + goalBonus - shiftDeductions).coerceAtLeast(0.0)
-        // Statutory reserve provisions accumulated into Caja de Prestaciones y Beneficios
-        val vacationAccrual = grossEarned * 0.0416
-        val aguinaldoAccrual = grossEarned * 0.0833
-        val severanceAccrual = grossEarned * 0.0533
+        // Statutory reserve provisions accumulated into Caja de Prestaciones y Beneficios (only for FIXED non-rotator employees)
+        val hasStatutoryAccruals = employee.roleEnum != UserRole.ROTATOR && employee.compEnum == CompensationType.FIXED
+        val vacationAccrual = if (hasStatutoryAccruals) grossEarned * 0.0416 else 0.0
+        val aguinaldoAccrual = if (hasStatutoryAccruals) grossEarned * 0.0833 else 0.0
+        val severanceAccrual = if (hasStatutoryAccruals) grossEarned * 0.0533 else 0.0
 
-        val loanCapDed = activeLoans.sumOf { it.installmentCapital.coerceAtMost(it.remainingBalance) }
+        val loanCapDed = activeLoans.sumOf {
+            if (it.repaymentModeEnum == LoanRepaymentMode.INTEREST_ONLY) 0.0
+            else it.installmentCapital.coerceAtMost(it.remainingBalance)
+        }
         val loanIntDed = activeLoans.sumOf { it.installmentInterest }
 
         val netPayable = (grossEarned - loanCapDed - loanIntDed).coerceAtLeast(0.0)
@@ -4115,21 +7053,91 @@ class Prueba2Repository(
             )
         }
 
-        // Apply internal loan balance reductions
-        if (receipt.loanCapitalDeduction > 0.0) {
+        // Apply internal loan balance reductions & credit HR Loan Petty Cash
+        val totalLoanDed = HrManagementEngine.roundMoney(receipt.loanCapitalDeduction + receipt.loanInterestDeduction)
+        if (totalLoanDed > 0.005) {
+            val now = System.currentTimeMillis()
             val loans = allInternalLoans.first().filter {
                 it.employeeId == receipt.employeeId && it.status == ApprovalStatus.APPROVED.name && it.remainingBalance > 0.01
             }
             loans.forEach { loan ->
-                val reduced = (loan.remainingBalance - (loan.installmentCapital + loan.installmentInterest)).coerceAtLeast(0.0)
+                val capDed = if (loan.repaymentModeEnum == LoanRepaymentMode.INTEREST_ONLY) {
+                    0.0
+                } else {
+                    HrManagementEngine.roundMoney(loan.installmentCapital.coerceAtMost(loan.remainingBalance))
+                }
+                val intDed = HrManagementEngine.roundMoney(
+                    if (loan.repaymentModeEnum == LoanRepaymentMode.INTEREST_ONLY) {
+                        loan.installmentInterest
+                    } else {
+                        loan.installmentInterest.coerceAtMost((loan.remainingBalance - capDed).coerceAtLeast(0.0))
+                    }
+                )
+                val newRem = if (loan.repaymentModeEnum == LoanRepaymentMode.INTEREST_ONLY) {
+                    loan.remainingBalance
+                } else {
+                    HrManagementEngine.roundMoney((loan.remainingBalance - capDed - intDed).coerceAtLeast(0.0))
+                }
                 dao.updateInternalLoan(
                     loan.copy(
-                        remainingBalance = reduced,
-                        status = if (reduced <= 0.01) ApprovalStatus.APPROVED.name else loan.status
+                        remainingBalance = if (newRem <= 0.01) 0.0 else newRem,
+                        totalCapitalPaid = HrManagementEngine.roundMoney(loan.totalCapitalPaid + capDed),
+                        totalInterestPaid = HrManagementEngine.roundMoney(loan.totalInterestPaid + intDed),
+                        lastPaymentAt = now
                     )
                 )
+                val movFolio = "REC-${receipt.id.take(6).uppercase()}"
+                if (capDed > 0.005) {
+                    val balAfter = prefs.adjustLoanFundBalance(capDed)
+                    dao.insertHrLoanFundMovement(
+                        HrLoanFundMovementEntity(
+                            folioNumber = movFolio,
+                            tenantId = loan.tenantId,
+                            loanId = loan.id,
+                            loanFolio = loan.displayFolio,
+                            userId = receipt.employeeId,
+                            userFullName = receipt.employeeName,
+                            userRole = receipt.employeeRole,
+                            movementType = HrLoanFundMovementType.CAPITAL_PAYMENT.name,
+                            isInflow = true,
+                            amount = capDed,
+                            capitalPortion = capDed,
+                            interestPortion = 0.0,
+                            balanceAfter = balAfter,
+                            periodLabel = receipt.periodLabel,
+                            notes = "Deducción Recibo Nómina ${receipt.id.take(8)} (${receipt.periodLabel})",
+                            actorUserId = actor.id,
+                            actorName = actor.fullName,
+                            createdAt = now
+                        )
+                    )
+                }
+                if (intDed > 0.005) {
+                    val balAfter = prefs.adjustLoanFundBalance(intDed)
+                    dao.insertHrLoanFundMovement(
+                        HrLoanFundMovementEntity(
+                            folioNumber = movFolio,
+                            tenantId = loan.tenantId,
+                            loanId = loan.id,
+                            loanFolio = loan.displayFolio,
+                            userId = receipt.employeeId,
+                            userFullName = receipt.employeeName,
+                            userRole = receipt.employeeRole,
+                            movementType = HrLoanFundMovementType.INTEREST_PAYMENT.name,
+                            isInflow = true,
+                            amount = intDed,
+                            capitalPortion = 0.0,
+                            interestPortion = intDed,
+                            balanceAfter = balAfter,
+                            periodLabel = receipt.periodLabel,
+                            notes = "Interés Recibo Nómina ${receipt.id.take(8)} (${receipt.periodLabel})",
+                            actorUserId = actor.id,
+                            actorName = actor.fullName,
+                            createdAt = now + 1L
+                        )
+                    )
+                }
             }
-            prefs.adjustBenefitsReserve(receipt.loanCapitalDeduction + receipt.loanInterestDeduction)
         }
 
         dao.updatePayrollReceipt(receipt.copy(status = PayrollStatus.LIQUIDADO.name))
@@ -4279,5 +7287,1984 @@ class Prueba2Repository(
             plainDetails = "Reporte Auditoría [Administrador: $adminDescriptor | Gerencia | Dueño]: ${event.type.labelEs} detectada en usuario ${actor.fullName} (@${actor.username}, ${actor.roleEnum.labelEs}) [$boothDescriptor]. ${event.summaryEs} Validación de ventas/eliminaciones restringida exclusivamente a hora del servidor en línea."
         )
     }
+
+    // --- 10. Extended HR Department: User Management, Holidays, Benefit Overrides, Liquidation & Batch Payroll ---
+
+    suspend fun updateUserByHrOrExecutive(
+        actor: UserEntity,
+        target: UserEntity,
+        fullName: String,
+        idNumber: String,
+        whatsappContact: String,
+        role: UserRole,
+        compensationType: CompensationType,
+        fixedSalaryPeriod: FixedSalaryPeriod,
+        commissionPct: Double,
+        monthlyFixedSalary: Double,
+        biweeklyFixedSalary: Double,
+        dailyWage: Double,
+        shift1Wage: Double,
+        shift2Wage: Double,
+        shift3Wage: Double,
+        goalBonusAmount: Double,
+        salesGoalTarget: Double,
+        cashHoldingLimit: Double,
+        isActive: Boolean,
+        newStartDateMillis: Long?,
+        serverNowMillis: Long = System.currentTimeMillis()
+    ): Result<UserEntity> {
+        if (actor.roleEnum != UserRole.HR && !actor.roleEnum.isExecutive) {
+            return Result.failure(IllegalStateException("Solo RRHH, Gerencia o Dueño pueden editar usuarios desde el departamento de RRHH."))
+        }
+        val hrManagedRoles = setOf(UserRole.SELLER, UserRole.ADMINISTRATOR, UserRole.ROTATOR)
+        if (target.roleEnum !in hrManagedRoles) {
+            return Result.failure(
+                IllegalStateException("En RRHH → Usuarios solo se permite gestionar usuarios de tipo Vendedor, Administrador y Rotador.")
+            )
+        }
+        if (role !in hrManagedRoles) {
+            return Result.failure(
+                IllegalStateException("En RRHH → Usuarios solo se permite asignar los roles Vendedor, Administrador o Rotador.")
+            )
+        }
+        val cleanName = fullName.trim()
+        if (cleanName.isBlank()) {
+            return Result.failure(IllegalArgumentException("El nombre completo es obligatorio."))
+        }
+        val currentStart = target.effectiveStartDateMillis
+        val resolvedStartDate = if (newStartDateMillis != null && newStartDateMillis != currentStart) {
+            if (!actor.roleEnum.isExecutive) {
+                return Result.failure(
+                    IllegalStateException("Restricción: Solo Gerencia y Dueño pueden modificar la Fecha de Inicio del usuario.")
+                )
+            }
+            newStartDateMillis
+        } else {
+            currentStart
+        }
+
+        val cleanIdNum = idNumber.trim()
+        val normalizedHrId = normalizeIdNumber(cleanIdNum)
+        if (normalizedHrId.isNotEmpty()) {
+            val existingById = dao.getUserByNormalizedIdNumber(normalizedHrId, excludeUserId = target.id)
+            if (existingById != null) {
+                return Result.failure(
+                    IllegalArgumentException(
+                        "Ya existe otro usuario registrado con el número de cédula '$cleanIdNum' (@${existingById.username} - ${existingById.fullName}). No se permiten cédulas duplicadas."
+                    )
+                )
+            }
+        }
+        val cleanWhats = whatsappContact.filter { it.isDigit() }
+        val updated = target.copy(
+            fullName = cleanName,
+            idNumber = cleanIdNum,
+            whatsappContact = cleanWhats,
+            role = role.name,
+            compensationType = compensationType.name,
+            fixedSalaryPeriod = fixedSalaryPeriod.name,
+            commissionPct = commissionPct.coerceIn(0.0, 100.0),
+            monthlyFixedSalary = monthlyFixedSalary.coerceAtLeast(0.0),
+            biweeklyFixedSalary = biweeklyFixedSalary.coerceAtLeast(0.0),
+            dailyWage = dailyWage.coerceAtLeast(0.0),
+            shift1Wage = shift1Wage.coerceAtLeast(0.0),
+            shift2Wage = shift2Wage.coerceAtLeast(0.0),
+            shift3Wage = shift3Wage.coerceAtLeast(0.0),
+            goalBonusAmount = goalBonusAmount.coerceAtLeast(0.0),
+            salesGoalTarget = salesGoalTarget.coerceAtLeast(0.0),
+            cashHoldingLimit = cashHoldingLimit.coerceAtLeast(0.0),
+            isActive = isActive,
+            startDateMillis = resolvedStartDate
+        )
+
+        val diffs = buildList {
+            if (target.fullName != updated.fullName) add("Nombre: '${target.fullName}' → '${updated.fullName}'")
+            if (target.idNumber != updated.idNumber) add("Cédula: '${target.idNumber}' → '${updated.idNumber}'")
+            if (target.whatsappContact != updated.whatsappContact) add("WhatsApp: '${target.whatsappContact}' → '${updated.whatsappContact}'")
+            if (target.role != updated.role) add("Rol: ${target.roleEnum.labelEs} → ${updated.roleEnum.labelEs}")
+            if (target.compensationType != updated.compensationType || target.fixedSalaryPeriod != updated.fixedSalaryPeriod) {
+                add("Pago: ${target.compensationDisplayLabel} → ${updated.compensationDisplayLabel}")
+            }
+            if (target.monthlyFixedSalary != updated.monthlyFixedSalary) {
+                add("Salario Mensual: C$${"%.0f".format(target.monthlyFixedSalary)} → C$${"%.0f".format(updated.monthlyFixedSalary)}")
+            }
+            if (target.biweeklyFixedSalary != updated.biweeklyFixedSalary) {
+                add("Salario Quincenal: C$${"%.0f".format(target.biweeklyFixedSalary)} → C$${"%.0f".format(updated.biweeklyFixedSalary)}")
+            }
+            if (target.dailyWage != updated.dailyWage) {
+                add("Pago Diario: C$${"%.0f".format(target.dailyWage)} → C$${"%.0f".format(updated.dailyWage)}")
+            }
+            if (target.shift1Wage != updated.shift1Wage || target.shift2Wage != updated.shift2Wage || target.shift3Wage != updated.shift3Wage) {
+                add("Turnos: (${"%.0f".format(target.shift1Wage)}/${"%.0f".format(target.shift2Wage)}/${"%.0f".format(target.shift3Wage)}) → (${"%.0f".format(updated.shift1Wage)}/${"%.0f".format(updated.shift2Wage)}/${"%.0f".format(updated.shift3Wage)})")
+            }
+            if (target.commissionPct != updated.commissionPct) {
+                add("Comisión: ${"%.1f".format(target.commissionPct)}% → ${"%.1f".format(updated.commissionPct)}%")
+            }
+            if (target.isActive != updated.isActive) {
+                add("Estado: ${if (target.isActive) "Activo" else "Inactivo"} → ${if (updated.isActive) "Activo" else "Inactivo"}")
+            }
+            if (currentStart != resolvedStartDate) {
+                add("Fecha Inicio: ${HrManagementEngine.displayDateOf(currentStart)} → ${HrManagementEngine.displayDateOf(resolvedStartDate)}")
+            }
+        }
+
+        dao.updateUser(updated)
+        val summary = if (diffs.isEmpty()) "Actualización de ficha sin cambios numéricos." else diffs.joinToString(" • ")
+        dao.insertHrUserChangeHistory(
+            HrUserChangeHistoryEntity(
+                tenantId = updated.tenantId,
+                targetUserId = updated.id,
+                targetUsername = updated.username,
+                targetFullName = updated.fullName,
+                targetRole = updated.role,
+                changeType = HrChangeType.MODIFIED.name,
+                changesSummary = summary,
+                actorUserId = actor.id,
+                actorName = actor.fullName,
+                actorRole = actor.roleEnum.labelEs,
+                createdAt = serverNowMillis
+            )
+        )
+        recordAudit(
+            actor = actor,
+            tenantId = updated.tenantId,
+            action = "HR_USER_MODIFIED",
+            entityType = "USER",
+            entityId = updated.id,
+            plainDetails = "RRHH (${actor.fullName}) editó a ${updated.fullName}: $summary"
+        )
+        return Result.success(updated)
+    }
+
+    /**
+     * Quick HR action to modify a Seller/Rotator's daily salary (`Salario por Día`) and automatically
+     * compute the per-draw equivalent across the 3 main daily draws (Mañana, Tarde, Noche).
+     */
+    suspend fun updateUserDailyWageByHr(
+        actor: UserEntity,
+        target: UserEntity,
+        newDailyWage: Double,
+        customShift1Wage: Double? = null,
+        customShift2Wage: Double? = null,
+        customShift3Wage: Double? = null,
+        serverNowMillis: Long = System.currentTimeMillis()
+    ): Result<UserEntity> {
+        if (actor.roleEnum != UserRole.HR && !actor.roleEnum.isExecutive) {
+            return Result.failure(IllegalStateException("Solo RRHH, Gerencia o Dueño pueden modificar el salario por día."))
+        }
+        val cleanDaily = newDailyWage.coerceAtLeast(0.0)
+        if (cleanDaily <= 0.0) {
+            return Result.failure(IllegalArgumentException("Ingrese un salario por día mayor a C$ 0."))
+        }
+        val perDrawThird = kotlin.math.round((cleanDaily / 3.0) * 100.0) / 100.0
+        val effS1 = customShift1Wage?.takeIf { it > 0.0 } ?: perDrawThird
+        val effS2 = customShift2Wage?.takeIf { it > 0.0 } ?: perDrawThird
+        val effS3 = customShift3Wage?.takeIf { it > 0.0 }
+            ?: (kotlin.math.round((cleanDaily - effS1 - effS2).coerceAtLeast(0.0) * 100.0) / 100.0)
+        val effectiveDaily = if (customShift1Wage != null || customShift2Wage != null || customShift3Wage != null) {
+            (kotlin.math.round((effS1 + effS2 + effS3) * 100.0) / 100.0).takeIf { it > 0.0 } ?: cleanDaily
+        } else {
+            cleanDaily
+        }
+
+        val updated = target.copy(
+            dailyWage = effectiveDaily,
+            shift1Wage = effS1,
+            shift2Wage = effS2,
+            shift3Wage = effS3,
+            biweeklyFixedSalary = kotlin.math.round(effectiveDaily * 15.0 * 100.0) / 100.0,
+            monthlyFixedSalary = kotlin.math.round(effectiveDaily * 30.0 * 100.0) / 100.0
+        )
+
+        dao.updateUser(updated)
+        val summary = "Salario por Día: ${formatNetCurrency("C$", target.dailyWage)} → ${formatNetCurrency("C$", updated.dailyWage)} • " +
+            "Por sorteo (Mañana/Tarde/Noche): ${formatNetCurrency("C$", effS1)} / ${formatNetCurrency("C$", effS2)} / ${formatNetCurrency("C$", effS3)}"
+        dao.insertHrUserChangeHistory(
+            HrUserChangeHistoryEntity(
+                tenantId = updated.tenantId,
+                targetUserId = updated.id,
+                targetUsername = updated.username,
+                targetFullName = updated.fullName,
+                targetRole = updated.role,
+                changeType = HrChangeType.MODIFIED.name,
+                changesSummary = summary,
+                actorUserId = actor.id,
+                actorName = actor.fullName,
+                actorRole = actor.roleEnum.labelEs,
+                createdAt = serverNowMillis
+            )
+        )
+        recordAudit(
+            actor = actor,
+            tenantId = updated.tenantId,
+            action = "HR_DAILY_WAGE_MODIFIED",
+            entityType = "USER",
+            entityId = updated.id,
+            plainDetails = "RRHH (${actor.fullName}) modificó salario diario de ${updated.fullName}: $summary"
+        )
+        return Result.success(updated)
+    }
+
+    suspend fun saveHrHoliday(
+        actor: UserEntity,
+        tenantId: String,
+        existingId: String?,
+        dateKey: String,
+        name: String,
+        payMultiplier: Double,
+        appliesToFixedSalary: Boolean,
+        notes: String,
+        serverNowMillis: Long = System.currentTimeMillis()
+    ): Result<HrHolidayEntity> {
+        if (actor.roleEnum != UserRole.HR && !actor.roleEnum.isExecutive) {
+            return Result.failure(IllegalStateException("Solo RRHH, Gerencia o Dueño pueden gestionar días feriados."))
+        }
+        val cleanKey = dateKey.trim()
+        val parsed = HrManagementEngine.parseDateKeyToStartMillis(cleanKey)
+            ?: return Result.failure(IllegalArgumentException("Fecha inválida. Use el formato AAAA-MM-DD (ej. 2026-05-01)."))
+        val cleanName = name.trim()
+        if (cleanName.isBlank()) {
+            return Result.failure(IllegalArgumentException("Ingrese el nombre del día feriado."))
+        }
+        val year = HrManagementEngine.yearOf(parsed)
+        val entity = HrHolidayEntity(
+            id = existingId ?: java.util.UUID.randomUUID().toString(),
+            tenantId = tenantId,
+            year = year,
+            dateKey = cleanKey,
+            name = cleanName,
+            payMultiplier = payMultiplier.coerceIn(1.0, 3.0),
+            appliesToFixedSalary = appliesToFixedSalary,
+            notes = notes.trim(),
+            createdByUserId = actor.id,
+            createdByName = actor.fullName,
+            createdAt = serverNowMillis
+        )
+        dao.upsertHrHoliday(entity)
+        recordAudit(
+            actor = actor,
+            tenantId = tenantId,
+            action = "HR_HOLIDAY_SAVED",
+            entityType = "HR_HOLIDAY",
+            entityId = entity.id,
+            plainDetails = "Feriado $cleanKey ($cleanName, ${payMultiplier}x, Fijo=$appliesToFixedSalary) guardado por ${actor.fullName}."
+        )
+        return Result.success(entity)
+    }
+
+    suspend fun deleteHrHoliday(actor: UserEntity, holiday: HrHolidayEntity): Result<Unit> {
+        if (actor.roleEnum != UserRole.HR && !actor.roleEnum.isExecutive) {
+            return Result.failure(IllegalStateException("Solo RRHH, Gerencia o Dueño pueden eliminar días feriados."))
+        }
+        dao.deleteHrHolidayById(holiday.id)
+        recordAudit(
+            actor = actor,
+            tenantId = holiday.tenantId,
+            action = "HR_HOLIDAY_DELETED",
+            entityType = "HR_HOLIDAY",
+            entityId = holiday.id,
+            plainDetails = "Feriado ${holiday.dateKey} (${holiday.name}) eliminado por ${actor.fullName}."
+        )
+        return Result.success(Unit)
+    }
+
+    suspend fun seedDefaultHrHolidaysForYear(
+        actor: UserEntity,
+        tenantId: String,
+        year: Int,
+        serverNowMillis: Long = System.currentTimeMillis()
+    ): Result<Int> {
+        if (actor.roleEnum != UserRole.HR && !actor.roleEnum.isExecutive) {
+            return Result.failure(IllegalStateException("Solo RRHH, Gerencia o Dueño pueden precargar el calendario de feriados."))
+        }
+        val existingKeys = allHrHolidays.first()
+            .filter { it.tenantId == tenantId && it.year == year }
+            .map { it.dateKey }
+            .toSet()
+        var inserted = 0
+        HrManagementEngine.defaultNicaraguaHolidaysForYear(year).forEach { (dateKey, name) ->
+            if (dateKey !in existingKeys) {
+                dao.upsertHrHoliday(
+                    HrHolidayEntity(
+                        tenantId = tenantId,
+                        year = year,
+                        dateKey = dateKey,
+                        name = name,
+                        payMultiplier = 2.0,
+                        appliesToFixedSalary = true,
+                        notes = "Feriado nacional precargado ($year)",
+                        createdByUserId = actor.id,
+                        createdByName = actor.fullName,
+                        createdAt = serverNowMillis
+                    )
+                )
+                inserted++
+            }
+        }
+        return Result.success(inserted)
+    }
+
+    suspend fun saveHrBenefitOverride(
+        actor: UserEntity,
+        targetUser: UserEntity,
+        year: Int,
+        aguinaldoOverride: Double?,
+        vacacionesOverride: Double?,
+        vacacionesDaysTaken: Double,
+        notes: String,
+        serverNowMillis: Long = System.currentTimeMillis()
+    ): Result<HrBenefitOverrideEntity> {
+        if (actor.roleEnum != UserRole.HR && !actor.roleEnum.isExecutive) {
+            return Result.failure(IllegalStateException("Solo RRHH, Gerencia o Dueño pueden editar aguinaldo y vacaciones."))
+        }
+        val existing = dao.getHrBenefitOverride(targetUser.tenantId, targetUser.id, year)
+        val entity = HrBenefitOverrideEntity(
+            id = existing?.id ?: java.util.UUID.randomUUID().toString(),
+            tenantId = targetUser.tenantId,
+            userId = targetUser.id,
+            year = year,
+            aguinaldoOverrideAmount = aguinaldoOverride?.coerceAtLeast(0.0),
+            vacacionesOverrideAmount = vacacionesOverride?.coerceAtLeast(0.0),
+            vacacionesDaysTaken = vacacionesDaysTaken.coerceAtLeast(0.0),
+            notes = notes.trim(),
+            updatedByUserId = actor.id,
+            updatedByName = actor.fullName,
+            updatedAt = serverNowMillis
+        )
+        dao.upsertHrBenefitOverride(entity)
+        val summary = "Año $year • Aguinaldo: ${aguinaldoOverride?.let { formatNetCurrency("C$", it) } ?: "Auto"} • Vacaciones: ${vacacionesOverride?.let { formatNetCurrency("C$", it) } ?: "Auto"} • Días tomados: ${"%.1f".format(vacacionesDaysTaken)}${if (notes.isNotBlank()) " • Nota: ${notes.trim()}" else ""}"
+        dao.insertHrUserChangeHistory(
+            HrUserChangeHistoryEntity(
+                tenantId = targetUser.tenantId,
+                targetUserId = targetUser.id,
+                targetUsername = targetUser.username,
+                targetFullName = targetUser.fullName,
+                targetRole = targetUser.role,
+                changeType = HrChangeType.BENEFITS_EDITED.name,
+                changesSummary = summary,
+                actorUserId = actor.id,
+                actorName = actor.fullName,
+                actorRole = actor.roleEnum.labelEs,
+                createdAt = serverNowMillis
+            )
+        )
+        recordAudit(
+            actor = actor,
+            tenantId = targetUser.tenantId,
+            action = "HR_BENEFITS_EDITED",
+            entityType = "USER",
+            entityId = targetUser.id,
+            plainDetails = "Edición de prestaciones para ${targetUser.fullName}: $summary"
+        )
+        return Result.success(entity)
+    }
+
+    suspend fun executeContractLiquidation(
+        actor: UserEntity,
+        preview: HrLiquidationPreview,
+        notes: String,
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+    ): Result<HrContractLiquidationEntity> {
+        if (actor.roleEnum != UserRole.HR && !actor.roleEnum.isExecutive) {
+            return Result.failure(IllegalStateException("Solo RRHH, Gerencia o Dueño pueden ejecutar liquidaciones de contrato."))
+        }
+        val target = preview.user
+        if (target.roleEnum == UserRole.OWNER) {
+            return Result.failure(IllegalStateException("No se puede liquidar la cuenta del Dueño."))
+        }
+        if (target.isLiquidated) {
+            return Result.failure(IllegalStateException("${target.fullName} ya se encuentra liquidado y dado de baja."))
+        }
+
+        val datePart = HrManagementEngine.dayKeyOf(serverNowMillis, timeZone).replace("-", "")
+        val suffix = java.util.UUID.randomUUID().toString().take(4).uppercase()
+        val folio = "LIQ-$datePart-$suffix"
+
+        val record = HrContractLiquidationEntity(
+            folioNumber = folio,
+            tenantId = target.tenantId,
+            userId = target.id,
+            username = target.username,
+            userFullName = target.fullName,
+            userIdNumber = target.idNumber,
+            userWhatsapp = target.whatsappContact,
+            userRole = target.role,
+            compensationType = target.compensationType,
+            boothName = preview.boothName,
+            hireDateMillis = preview.hireDateMillis,
+            terminationDateMillis = preview.terminationDateMillis,
+            seniorityDays = preview.seniorityDays,
+            motive = preview.motive.name,
+            pendingSalaryAmount = preview.pendingSalaryAmount,
+            holidayPayAmount = preview.holidayPayAmount,
+            aguinaldoAmount = preview.aguinaldoAmount,
+            vacacionesAmount = preview.vacacionesAmount,
+            indemnizacionAmount = preview.indemnizacionAmount,
+            loanDeductionAmount = preview.loanDeductionAmount,
+            otherDeductionsAmount = preview.otherDeductionsAmount,
+            grossLiquidationTotal = preview.grossLiquidationTotal,
+            netLiquidationTotal = preview.netLiquidationTotal,
+            notes = notes.trim(),
+            processedByUserId = actor.id,
+            processedByName = actor.fullName,
+            processedByRole = actor.roleEnum.labelEs,
+            createdAt = serverNowMillis
+        )
+
+        dao.upsertHrContractLiquidation(record)
+
+        // 1) Deactivate & mark user as liquidated (excludes from future Payroll runs, never deleted!)
+        dao.updateUser(
+            target.copy(
+                isActive = false,
+                isLiquidated = true,
+                liquidatedAt = preview.terminationDateMillis,
+                assignedBoothId = "",
+                assignedBoothName = ""
+            )
+        )
+
+        // Free any booth assigned to this seller
+        val tenantBooths = dao.observeBoothsByTenant(target.tenantId).first()
+        tenantBooths.filter { it.assignedSellerId == target.id }.forEach { b ->
+            dao.updateBooth(b.copy(assignedSellerId = ""))
+        }
+
+        // 2) Modify PRÉSTAMOS: apply exact loan cancellation discount sequentially across active approved loans
+        var remainingLoanCredit = preview.loanDeductionAmount.coerceAtLeast(0.0)
+        var loansTouchedCount = 0
+        var loansFullyCancelledCount = 0
+        if (remainingLoanCredit > 0.01) {
+            val activeLoans = allInternalLoans.first()
+                .filter {
+                    it.tenantId == target.tenantId &&
+                        it.employeeId == target.id &&
+                        it.status == ApprovalStatus.APPROVED.name &&
+                        it.remainingBalance > 0.01
+                }
+                .sortedBy { it.createdAt }
+            for (loan in activeLoans) {
+                if (remainingLoanCredit <= 0.01) break
+                val applied = remainingLoanCredit.coerceAtMost(loan.remainingBalance)
+                val newBalance = HrManagementEngine.roundMoney((loan.remainingBalance - applied).coerceAtLeast(0.0))
+                val isFullyPaid = newBalance <= 0.01
+                dao.updateInternalLoan(
+                    loan.copy(
+                        remainingBalance = if (isFullyPaid) 0.0 else newBalance,
+                        installmentCapital = if (isFullyPaid) 0.0 else loan.installmentCapital.coerceAtMost(newBalance),
+                        installmentInterest = if (isFullyPaid) 0.0 else loan.installmentInterest,
+                        totalCapitalPaid = HrManagementEngine.roundMoney(loan.totalCapitalPaid + applied),
+                        lastPaymentAt = serverNowMillis
+                    )
+                )
+                val balAfterLiqLoan = prefs.adjustLoanFundBalance(applied)
+                dao.insertHrLoanFundMovement(
+                    HrLoanFundMovementEntity(
+                        folioNumber = folio,
+                        tenantId = target.tenantId,
+                        loanId = loan.id,
+                        loanFolio = loan.displayFolio,
+                        userId = target.id,
+                        userFullName = target.fullName,
+                        userRole = target.roleEnum.labelEs,
+                        movementType = HrLoanFundMovementType.LIQUIDATION_RECOVERY.name,
+                        isInflow = true,
+                        amount = applied,
+                        capitalPortion = applied,
+                        interestPortion = 0.0,
+                        balanceAfter = balAfterLiqLoan,
+                        periodLabel = "Liquidación $folio",
+                        notes = "Cancelación de préstamo en liquidación de contrato $folio",
+                        actorUserId = actor.id,
+                        actorName = actor.fullName,
+                        createdAt = serverNowMillis
+                    )
+                )
+                remainingLoanCredit = HrManagementEngine.roundMoney((remainingLoanCredit - applied).coerceAtLeast(0.0))
+                loansTouchedCount++
+                if (isFullyPaid) loansFullyCancelledCount++
+            }
+        }
+
+        // 3) Modify FONDO DE LIQUIDACIÓN & CAJA:
+        // - Statutory benefits (Aguinaldo + Vacaciones + Indemnización) are deducted from Fondo de Liquidaciones.
+        // - Pending unpaid salary/holidays minus deductions reconciles operating Caja (Capital Banca),
+        //   ensuring delta(FondoLiquidacion) + delta(Caja) == -netLiquidationTotal.
+        val paidFromBenefitsFund = HrManagementEngine.roundMoney(
+            preview.aguinaldoAmount + preview.vacacionesAmount + preview.indemnizacionAmount
+        )
+        if (paidFromBenefitsFund > 0.0) {
+            prefs.adjustBenefitsReserve(-paidFromBenefitsFund)
+        }
+        val operatingCajaOutflow = HrManagementEngine.roundMoney(
+            (preview.pendingSalaryAmount + preview.holidayPayAmount) -
+                preview.loanDeductionAmount -
+                preview.otherDeductionsAmount
+        )
+        if (kotlin.math.abs(operatingCajaOutflow) > 0.005) {
+            prefs.adjustCapitalBanca(-operatingCajaOutflow)
+        }
+        // Register official Caja disbursement entry for full financial traceability
+        if (preview.netLiquidationTotal > 0.0) {
+            dao.insertCashierExpense(
+                CashierExpenseEntity(
+                    tenantId = target.tenantId,
+                    cashierId = actor.id,
+                    cashierName = actor.fullName,
+                    category = "LIQUIDATION",
+                    description = "Liquidación contrato $folio • ${target.fullName} (${target.roleEnum.labelEs}) • Fondo Liq.: ${formatNetCurrency("C$", paidFromBenefitsFund)} • Préstamos desc.: ${formatNetCurrency("C$", preview.loanDeductionAmount)}",
+                    invoiceRef = folio,
+                    amount = preview.netLiquidationTotal,
+                    currency = CurrencyCode.NIO.name,
+                    deductedInHandover = true,
+                    createdAt = serverNowMillis
+                )
+            )
+        }
+
+        // 4) Modify NÓMINA DEL SISTEMA:
+        // - Close any pending/approved individual payroll receipts for this employee so they cannot be double-paid.
+        // - Record official closing PayrollReceiptEntity ("Liquidación Final") in Nómina with full breakdown.
+        val openReceipts = dao.observeAllPayrollReceipts().first()
+            .filter {
+                it.tenantId == target.tenantId &&
+                    it.employeeId == target.id &&
+                    it.statusEnum != PayrollStatus.LIQUIDADO
+            }
+        openReceipts.forEach { pendingRec ->
+            dao.updatePayrollReceipt(
+                pendingRec.copy(
+                    status = PayrollStatus.LIQUIDADO.name,
+                    periodLabel = "${pendingRec.periodLabel} (Cerrado por $folio)",
+                    approvedByUserId = actor.id
+                )
+            )
+        }
+        dao.insertPayrollReceipt(
+            PayrollReceiptEntity(
+                tenantId = target.tenantId,
+                employeeId = target.id,
+                employeeName = target.fullName,
+                employeeRole = target.role,
+                paidByRole = actor.role,
+                periodLabel = "Liquidación Final ($folio)",
+                drawScopeKey = "LIQ_${HrManagementEngine.dayKeyOf(preview.terminationDateMillis, timeZone)}",
+                daysWorked = preview.unpaidDaysCount.coerceAtLeast(1),
+                baseSalary = preview.pendingSalaryAmount,
+                commissions = 0.0,
+                shiftDeductions = 0.0,
+                substituteCredits = 0.0,
+                holidayAndBonus = preview.holidayPayAmount,
+                vacationAccrual = preview.vacacionesAmount,
+                aguinaldoAccrual = preview.aguinaldoAmount,
+                severanceAccrual = preview.indemnizacionAmount,
+                loanCapitalDeduction = preview.loanDeductionAmount,
+                loanInterestDeduction = 0.0,
+                netPayable = preview.netLiquidationTotal,
+                status = PayrollStatus.LIQUIDADO.name,
+                approvedByUserId = actor.id,
+                createdAt = serverNowMillis
+            )
+        )
+
+        val loanImpactLabel = if (preview.loanDeductionAmount > 0.01) {
+            "Préstamos descontados: -${formatNetCurrency("C$", preview.loanDeductionAmount)} ($loansFullyCancelledCount/$loansTouchedCount cancelado(s))"
+        } else {
+            "Sin descuento de préstamos"
+        }
+        dao.insertHrUserChangeHistory(
+            HrUserChangeHistoryEntity(
+                tenantId = target.tenantId,
+                targetUserId = target.id,
+                targetUsername = target.username,
+                targetFullName = target.fullName,
+                targetRole = target.role,
+                changeType = HrChangeType.LIQUIDATED.name,
+                changesSummary = "Folio $folio • Motivo: ${preview.motive.labelEs} • Fecha Baja: ${HrManagementEngine.displayDateOf(preview.terminationDateMillis, timeZone)} • Neto Liquidado: ${formatNetCurrency("C$", preview.netLiquidationTotal)} • Fondo Liq.: -${formatNetCurrency("C$", paidFromBenefitsFund)} • $loanImpactLabel • Nómina cerrada (${openReceipts.size} pendiente(s) cerrado(s))",
+                actorUserId = actor.id,
+                actorName = actor.fullName,
+                actorRole = actor.roleEnum.labelEs,
+                createdAt = serverNowMillis
+            )
+        )
+        recordAudit(
+            actor = actor,
+            tenantId = target.tenantId,
+            action = "HR_CONTRACT_LIQUIDATED",
+            entityType = "LIQUIDATION",
+            entityId = record.id,
+            plainDetails = "Liquidación $folio para ${target.fullName} (Cédula: ${target.idNumber.ifBlank { "N/D" }}). Neto: ${formatNetCurrency("C$", preview.netLiquidationTotal)} • Fondo Liq.: -${formatNetCurrency("C$", paidFromBenefitsFund)} • $loanImpactLabel • Nómina actualizada."
+        )
+        return Result.success(record)
+    }
+
+    suspend fun saveHrPayrollRun(
+        actor: UserEntity,
+        tenantId: String,
+        computation: HrPayrollRunComputation,
+        notes: String = "",
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+    ): Result<HrPayrollRunEntity> {
+        if (actor.roleEnum != UserRole.HR && !actor.roleEnum.isExecutive) {
+            return Result.failure(IllegalStateException("Solo RRHH, Gerencia o Dueño pueden generar nóminas."))
+        }
+        val cleanStart = computation.startDateKey.trim()
+        val cleanEnd = computation.endDateKey.trim()
+        val startMs = HrManagementEngine.parseDateKeyToStartMillis(cleanStart, timeZone)
+        val endMs = HrManagementEngine.parseDateKeyToEndMillis(cleanEnd, timeZone)
+        if (startMs == null || endMs == null || startMs > endMs) {
+            return Result.failure(IllegalArgumentException("Intervalo de fechas inválido (use AAAA-MM-DD y verifique que Desde sea menor o igual a Hasta)."))
+        }
+        if (computation.lines.isEmpty()) {
+            return Result.failure(IllegalStateException("No hay usuarios activos de la categoría ${computation.category.labelEs} para generar esta nómina."))
+        }
+
+        // Prohibit regenerating any identical or overlapping date interval for the same payroll category
+        val existingInCategory = dao.getHrPayrollRunsForTenantAndCategory(tenantId, computation.category.name)
+        val overlapping = HrManagementEngine.findOverlappingPayrollRuns(
+            category = computation.category,
+            startDateKey = cleanStart,
+            endDateKey = cleanEnd,
+            existingRuns = existingInCategory,
+            timeZone = timeZone
+        )
+        if (overlapping.isNotEmpty()) {
+            val conflict = overlapping.first()
+            return Result.failure(
+                IllegalStateException(
+                    "Prohibido duplicar fechas: Ya existe una nómina de ${computation.category.labelEs} (${conflict.folioNumber}) que cubre ${conflict.startDateKey} al ${conflict.endDateKey}. Elija un intervalo posterior sin fechas ya pagadas."
+                )
+            )
+        }
+
+        val datePart = HrManagementEngine.dayKeyOf(serverNowMillis, timeZone).replace("-", "")
+        val suffix = java.util.UUID.randomUUID().toString().take(4).uppercase()
+        val catPrefix = if (computation.category == HrPayrollCategory.OPERATIONAL) "NOM-OP" else "NOM-AD"
+        val folio = "$catPrefix-$datePart-$suffix"
+
+        val summary = computation.lines.joinToString("\n") { line ->
+            "${line.user.fullName} (${line.user.roleEnum.labelEs}): Neto ${formatNetCurrency("C$", line.netPayable)} | Apartado Liq.: ${formatNetCurrency("C$", line.totalLiquidationReserve)} (Ag ${formatNetCurrency("C$", line.aguinaldoReserve)}, Vac ${formatNetCurrency("C$", line.vacacionesReserve)}, Ind ${formatNetCurrency("C$", line.indemnizacionReserve)})"
+        }
+
+        val totalCajaDeduct = HrManagementEngine.roundMoney(
+            computation.totalNetPayable + computation.totalLiquidationCajaReserve
+        )
+
+        // Register official Caja disbursement record for full traceability
+        val expenseId = java.util.UUID.randomUUID().toString()
+        val cajaExpense = CashierExpenseEntity(
+            id = expenseId,
+            tenantId = tenantId,
+            cashierId = actor.id,
+            cashierName = actor.fullName,
+            category = "PAYROLL",
+            description = "Nómina ${computation.category.labelEs} (${computation.frequency.labelEs}) $cleanStart al $cleanEnd • Pago: ${formatNetCurrency("C$", computation.totalNetPayable)} + Fondo Liq.: ${formatNetCurrency("C$", computation.totalLiquidationCajaReserve)}",
+            invoiceRef = folio,
+            amount = totalCajaDeduct,
+            currency = CurrencyCode.NIO.name,
+            deductedInHandover = true,
+            createdAt = serverNowMillis
+        )
+        dao.insertCashierExpense(cajaExpense)
+
+        val run = HrPayrollRunEntity(
+            folioNumber = folio,
+            tenantId = tenantId,
+            category = computation.category.name,
+            frequency = computation.frequency.name,
+            periodLabel = computation.periodLabel,
+            startDateKey = cleanStart,
+            endDateKey = cleanEnd,
+            employeeCount = computation.lines.size,
+            totalGrossEarned = computation.totalGrossEarned,
+            totalDeductions = computation.totalDeductions,
+            totalNetPayable = computation.totalNetPayable,
+            totalAguinaldoReserve = computation.totalAguinaldoReserve,
+            totalVacacionesReserve = computation.totalVacacionesReserve,
+            totalIndemnizacionReserve = computation.totalIndemnizacionReserve,
+            totalLiquidationCajaReserve = computation.totalLiquidationCajaReserve,
+            totalCajaDeducted = totalCajaDeduct,
+            linkedCashierExpenseId = expenseId,
+            notes = notes.trim(),
+            breakdownSummary = summary,
+            createdByUserId = actor.id,
+            createdByName = actor.fullName,
+            createdAt = serverNowMillis
+        )
+        dao.upsertHrPayrollRun(run)
+
+        // Deduct total payroll + statutory liquidation reserve from operating Caja (Capital Banca)
+        if (totalCajaDeduct > 0.0) {
+            prefs.adjustCapitalBanca(-totalCajaDeduct)
+        }
+        // Credit segregated statutory reserve into Caja de Prestaciones / Liquidación
+        if (computation.totalLiquidationCajaReserve > 0.0) {
+            prefs.adjustBenefitsReserve(computation.totalLiquidationCajaReserve)
+        }
+
+        // Apply loan deductions from this payroll run to active loans, credit Loan Petty Cash, and log movements
+        val activeLoansByUser = allInternalLoans.first()
+            .filter { it.tenantId == tenantId && it.isActiveOutstanding }
+            .groupBy { it.employeeId }
+        computation.lines.filter { it.loanDeduction > 0.005 }.forEach { line ->
+            val loan = activeLoansByUser[line.user.id]?.firstOrNull() ?: return@forEach
+            val ded = HrManagementEngine.roundMoney(line.loanDeduction)
+            val capDed: Double
+            val intDed: Double
+            val newBal: Double
+            if (loan.repaymentModeEnum == LoanRepaymentMode.INTEREST_ONLY) {
+                capDed = 0.0
+                intDed = ded
+                newBal = loan.remainingBalance
+            } else {
+                intDed = HrManagementEngine.roundMoney(loan.installmentInterest.coerceAtMost(ded))
+                capDed = HrManagementEngine.roundMoney((ded - intDed).coerceAtMost(loan.remainingBalance).coerceAtLeast(0.0))
+                newBal = HrManagementEngine.roundMoney((loan.remainingBalance - capDed - intDed).coerceAtLeast(0.0))
+            }
+            dao.updateInternalLoan(
+                loan.copy(
+                    remainingBalance = if (newBal <= 0.01) 0.0 else newBal,
+                    totalCapitalPaid = HrManagementEngine.roundMoney(loan.totalCapitalPaid + capDed),
+                    totalInterestPaid = HrManagementEngine.roundMoney(loan.totalInterestPaid + intDed),
+                    lastPaymentAt = serverNowMillis
+                )
+            )
+            val pLabel = "${computation.frequency.labelEs}: $cleanStart al $cleanEnd"
+            if (capDed > 0.005) {
+                val balAfterCap = prefs.adjustLoanFundBalance(capDed)
+                dao.insertHrLoanFundMovement(
+                    HrLoanFundMovementEntity(
+                        folioNumber = folio,
+                        tenantId = tenantId,
+                        loanId = loan.id,
+                        loanFolio = loan.displayFolio,
+                        userId = line.user.id,
+                        userFullName = line.user.fullName,
+                        userRole = line.user.roleEnum.labelEs,
+                        movementType = HrLoanFundMovementType.CAPITAL_PAYMENT.name,
+                        isInflow = true,
+                        amount = capDed,
+                        capitalPortion = capDed,
+                        interestPortion = 0.0,
+                        balanceAfter = balAfterCap,
+                        periodLabel = pLabel,
+                        notes = "Deducción Nómina ${computation.frequency.labelEs} ($folio)",
+                        actorUserId = actor.id,
+                        actorName = actor.fullName,
+                        createdAt = serverNowMillis
+                    )
+                )
+            }
+            if (intDed > 0.005) {
+                val balAfterInt = prefs.adjustLoanFundBalance(intDed)
+                dao.insertHrLoanFundMovement(
+                    HrLoanFundMovementEntity(
+                        folioNumber = folio,
+                        tenantId = tenantId,
+                        loanId = loan.id,
+                        loanFolio = loan.displayFolio,
+                        userId = line.user.id,
+                        userFullName = line.user.fullName,
+                        userRole = line.user.roleEnum.labelEs,
+                        movementType = HrLoanFundMovementType.INTEREST_PAYMENT.name,
+                        isInflow = true,
+                        amount = intDed,
+                        capitalPortion = 0.0,
+                        interestPortion = intDed,
+                        balanceAfter = balAfterInt,
+                        periodLabel = pLabel,
+                        notes = "Interés Nómina ${computation.frequency.labelEs} ($folio)",
+                        actorUserId = actor.id,
+                        actorName = actor.fullName,
+                        createdAt = serverNowMillis + 1L
+                    )
+                )
+            }
+        }
+
+        recordAudit(
+            actor = actor,
+            tenantId = tenantId,
+            action = "HR_PAYROLL_RUN_GENERATED",
+            entityType = "PAYROLL_RUN",
+            entityId = run.id,
+            plainDetails = "Nómina ${computation.category.labelEs} ${computation.frequency.labelEs} ($folio, $cleanStart al $cleanEnd): ${computation.lines.size} usuarios • Neto: ${formatNetCurrency("C$", computation.totalNetPayable)} • Apartado Fondo Liq.: ${formatNetCurrency("C$", computation.totalLiquidationCajaReserve)} • Deducido de Caja: ${formatNetCurrency("C$", totalCajaDeduct)}."
+        )
+        return Result.success(run)
+    }
+
+    /**
+     * Strictly restricted to Management (Gerencia) and Owner (Dueño):
+     * Modifies a saved payroll run, validates no date overlap with other runs in the same category,
+     * and reconciles both Caja (Capital Banca) and Fondo de Liquidaciones deltas automatically.
+     */
+    suspend fun updateHrPayrollRunByExecutive(
+        actor: UserEntity,
+        existingRun: HrPayrollRunEntity,
+        newStartDateKey: String,
+        newEndDateKey: String,
+        newTotalNetPayable: Double,
+        newTotalAguinaldoReserve: Double,
+        newTotalVacacionesReserve: Double,
+        newTotalIndemnizacionReserve: Double,
+        newNotes: String,
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+    ): Result<HrPayrollRunEntity> {
+        if (!actor.roleEnum.isExecutive) {
+            return Result.failure(
+                IllegalStateException("Restricción de seguridad: Solo Gerencia y Dueño pueden modificar una nómina generada.")
+            )
+        }
+        val cleanStart = newStartDateKey.trim()
+        val cleanEnd = newEndDateKey.trim()
+        val startMs = HrManagementEngine.parseDateKeyToStartMillis(cleanStart, timeZone)
+        val endMs = HrManagementEngine.parseDateKeyToEndMillis(cleanEnd, timeZone)
+        if (startMs == null || endMs == null || startMs > endMs) {
+            return Result.failure(IllegalArgumentException("Intervalo de fechas inválido (AAAA-MM-DD)."))
+        }
+        if (newTotalNetPayable < 0.0 || newTotalAguinaldoReserve < 0.0 || newTotalVacacionesReserve < 0.0 || newTotalIndemnizacionReserve < 0.0) {
+            return Result.failure(IllegalArgumentException("Los montos no pueden ser negativos."))
+        }
+
+        val existingInCategory = dao.getHrPayrollRunsForTenantAndCategory(existingRun.tenantId, existingRun.category)
+        val overlapping = HrManagementEngine.findOverlappingPayrollRuns(
+            category = existingRun.categoryEnum,
+            startDateKey = cleanStart,
+            endDateKey = cleanEnd,
+            existingRuns = existingInCategory,
+            timeZone = timeZone,
+            excludeRunId = existingRun.id
+        )
+        if (overlapping.isNotEmpty()) {
+            val conflict = overlapping.first()
+            return Result.failure(
+                IllegalStateException(
+                    "Conflicto de fechas: El nuevo rango coincide con la nómina ${conflict.folioNumber} (${conflict.startDateKey} al ${conflict.endDateKey})."
+                )
+            )
+        }
+
+        val roundedNet = HrManagementEngine.roundMoney(newTotalNetPayable)
+        val roundedAg = HrManagementEngine.roundMoney(newTotalAguinaldoReserve)
+        val roundedVac = HrManagementEngine.roundMoney(newTotalVacacionesReserve)
+        val roundedInd = HrManagementEngine.roundMoney(newTotalIndemnizacionReserve)
+        val newReserveTotal = HrManagementEngine.roundMoney(roundedAg + roundedVac + roundedInd)
+        val newCajaDeducted = HrManagementEngine.roundMoney(roundedNet + newReserveTotal)
+
+        val oldCajaDeducted = existingRun.effectiveTotalCajaDeducted
+        val oldReserveTotal = existingRun.totalLiquidationCajaReserve
+        val cajaDelta = HrManagementEngine.roundMoney(newCajaDeducted - oldCajaDeducted)
+        val reserveDelta = HrManagementEngine.roundMoney(newReserveTotal - oldReserveTotal)
+
+        val updated = existingRun.copy(
+            startDateKey = cleanStart,
+            endDateKey = cleanEnd,
+            periodLabel = "Nómina ${existingRun.categoryEnum.labelEs} • ${existingRun.frequencyEnum.labelEs} ($cleanStart al $cleanEnd)",
+            totalNetPayable = roundedNet,
+            totalAguinaldoReserve = roundedAg,
+            totalVacacionesReserve = roundedVac,
+            totalIndemnizacionReserve = roundedInd,
+            totalLiquidationCajaReserve = newReserveTotal,
+            totalCajaDeducted = newCajaDeducted,
+            notes = newNotes.trim(),
+            updatedByUserId = actor.id,
+            updatedByName = actor.fullName,
+            updatedAt = serverNowMillis
+        )
+        dao.upsertHrPayrollRun(updated)
+
+        if (existingRun.linkedCashierExpenseId.isNotBlank()) {
+            val linkedExp = dao.getCashierExpenseById(existingRun.linkedCashierExpenseId)
+            if (linkedExp != null) {
+                dao.insertCashierExpense(
+                    linkedExp.copy(
+                        amount = newCajaDeducted,
+                        description = "Nómina ${updated.categoryEnum.labelEs} (${updated.frequencyEnum.labelEs}) $cleanStart al $cleanEnd [Editada por ${actor.fullName}] • Pago: ${formatNetCurrency("C$", roundedNet)} + Fondo Liq.: ${formatNetCurrency("C$", newReserveTotal)}"
+                    )
+                )
+            }
+        }
+
+        if (kotlin.math.abs(cajaDelta) > 0.001) {
+            prefs.adjustCapitalBanca(-cajaDelta)
+        }
+        if (kotlin.math.abs(reserveDelta) > 0.001) {
+            prefs.adjustBenefitsReserve(reserveDelta)
+        }
+
+        recordAudit(
+            actor = actor,
+            tenantId = existingRun.tenantId,
+            action = "HR_PAYROLL_RUN_MODIFIED",
+            entityType = "PAYROLL_RUN",
+            entityId = updated.id,
+            plainDetails = "Nómina ${updated.folioNumber} modificada por ${actor.fullName} (${actor.roleEnum.labelEs}): Fechas ${existingRun.startDateKey}..${existingRun.endDateKey} -> $cleanStart..$cleanEnd, Neto ${formatNetCurrency("C$", existingRun.totalNetPayable)} -> ${formatNetCurrency("C$", roundedNet)}, Fondo Liq. ${formatNetCurrency("C$", oldReserveTotal)} -> ${formatNetCurrency("C$", newReserveTotal)}."
+        )
+        return Result.success(updated)
+    }
+
+    /**
+     * Strictly restricted to Management (Gerencia) and Owner (Dueño):
+     * Deletes a saved payroll run, restores deducted cash to Caja (Capital Banca),
+     * reverses its Liquidation Fund reserve accrual, deletes the linked Caja expense,
+     * and releases the date interval for regeneration.
+     */
+    suspend fun deleteHrPayrollRunByExecutive(
+        actor: UserEntity,
+        run: HrPayrollRunEntity,
+        reason: String = "",
+        serverNowMillis: Long = System.currentTimeMillis()
+    ): Result<Unit> {
+        if (!actor.roleEnum.isExecutive) {
+            return Result.failure(
+                IllegalStateException("Restricción de seguridad: Solo Gerencia y Dueño pueden eliminar una nómina generada.")
+            )
+        }
+
+        val cajaToRestore = run.effectiveTotalCajaDeducted
+        val reserveToReverse = run.totalLiquidationCajaReserve
+
+        dao.deleteHrPayrollRunById(run.id)
+        if (run.linkedCashierExpenseId.isNotBlank()) {
+            dao.deleteCashierExpenseById(run.linkedCashierExpenseId)
+        }
+
+        if (cajaToRestore > 0.0) {
+            prefs.adjustCapitalBanca(cajaToRestore)
+        }
+        if (reserveToReverse > 0.0) {
+            prefs.adjustBenefitsReserve(-reserveToReverse)
+        }
+
+        recordAudit(
+            actor = actor,
+            tenantId = run.tenantId,
+            action = "HR_PAYROLL_RUN_DELETED",
+            entityType = "PAYROLL_RUN",
+            entityId = run.id,
+            plainDetails = "Nómina ${run.folioNumber} (${run.categoryEnum.labelEs}, ${run.startDateKey} al ${run.endDateKey}) eliminada por ${actor.fullName} (${actor.roleEnum.labelEs}). Reintegro Caja: +${formatNetCurrency("C$", cajaToRestore)}, Reversa Fondo Liq.: -${formatNetCurrency("C$", reserveToReverse)}. Motivo: ${reason.trim().ifBlank { "Corrección gerencial" }}"
+        )
+        return Result.success(Unit)
+    }
+
+    /**
+     * Liquidates Aguinaldo, Vacaciones, or Both up to [cutoffDateKey] and persists the settlement record.
+     * The day immediately after [cutoffDateKey] becomes the new starting date for accruing the settled benefit(s).
+     */
+    suspend fun settleAguinaldoOrVacaciones(
+        actor: UserEntity,
+        targetUser: UserEntity,
+        benefitType: HrBenefitSettlementType,
+        cutoffDateKey: String,
+        averageMonthlyPay: Double,
+        averageDailyPay: Double,
+        aguinaldoAmount: Double,
+        vacacionesAmount: Double,
+        notes: String = "",
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+    ): Result<HrBenefitSettlementEntity> {
+        if (actor.roleEnum != UserRole.HR && !actor.roleEnum.isExecutive) {
+            return Result.failure(
+                IllegalStateException("Solo RRHH, Gerencia o Dueño pueden liquidar aguinaldo y vacaciones.")
+            )
+        }
+        val cleanCutoffKey = cutoffDateKey.trim()
+        val cutoffEndMillis = HrManagementEngine.parseDateKeyToEndMillis(cleanCutoffKey, timeZone)
+            ?: return Result.failure(IllegalArgumentException("Fecha de corte inválida (use formato AAAA-MM-DD)."))
+
+        val hireDateKey = HrManagementEngine.dayKeyOf(targetUser.effectiveStartDateMillis, timeZone)
+        if (cleanCutoffKey < hireDateKey) {
+            return Result.failure(
+                IllegalArgumentException("La fecha de corte ($cleanCutoffKey) no puede ser anterior a la fecha de ingreso ($hireDateKey).")
+            )
+        }
+
+        val existingSettlements = dao.getHrBenefitSettlementsForUser(targetUser.tenantId, targetUser.id)
+        val lastAg = existingSettlements.firstOrNull { it.benefitTypeEnum.includesAguinaldo }
+        val lastVac = existingSettlements.firstOrNull { it.benefitTypeEnum.includesVacaciones }
+
+        val agStartKey = if (lastAg != null) {
+            HrManagementEngine.nextDayKey(lastAg.periodEndDateKey, timeZone)
+        } else {
+            hireDateKey
+        }
+        val vacStartKey = if (lastVac != null) {
+            HrManagementEngine.nextDayKey(lastVac.periodEndDateKey, timeZone)
+        } else {
+            hireDateKey
+        }
+
+        if (benefitType.includesAguinaldo && cleanCutoffKey < agStartKey) {
+            return Result.failure(
+                IllegalStateException(
+                    "El aguinaldo de ${targetUser.fullName} ya fue liquidado hasta ${lastAg?.periodEndDateKey ?: hireDateKey}. " +
+                        "El nuevo período inicia desde $agStartKey."
+                )
+            )
+        }
+        if (benefitType.includesVacaciones && cleanCutoffKey < vacStartKey) {
+            return Result.failure(
+                IllegalStateException(
+                    "Las vacaciones de ${targetUser.fullName} ya fueron liquidadas hasta ${lastVac?.periodEndDateKey ?: hireDateKey}. " +
+                        "El nuevo período inicia desde $vacStartKey."
+                )
+            )
+        }
+
+        val agDays = if (benefitType.includesAguinaldo) {
+            HrManagementEngine.daysBetweenInclusive(agStartKey, cleanCutoffKey, timeZone)
+        } else 0
+        val vacDays = if (benefitType.includesVacaciones) {
+            HrManagementEngine.daysBetweenInclusive(vacStartKey, cleanCutoffKey, timeZone)
+        } else 0
+
+        val periodStartKey = when (benefitType) {
+            HrBenefitSettlementType.AGUINALDO -> agStartKey
+            HrBenefitSettlementType.VACACIONES -> vacStartKey
+            HrBenefitSettlementType.BOTH -> minOf(agStartKey, vacStartKey)
+        }
+        val periodStartMillis = HrManagementEngine.parseDateKeyToStartMillis(periodStartKey, timeZone)
+            ?: targetUser.effectiveStartDateMillis
+        val daysSettled = when (benefitType) {
+            HrBenefitSettlementType.AGUINALDO -> agDays
+            HrBenefitSettlementType.VACACIONES -> vacDays
+            HrBenefitSettlementType.BOTH -> maxOf(agDays, vacDays)
+        }.coerceAtLeast(1)
+
+        val finalAg = if (benefitType.includesAguinaldo) {
+            HrManagementEngine.roundMoney(aguinaldoAmount.coerceAtLeast(0.0))
+        } else 0.0
+        val finalVac = if (benefitType.includesVacaciones) {
+            HrManagementEngine.roundMoney(vacacionesAmount.coerceAtLeast(0.0))
+        } else 0.0
+        val total = HrManagementEngine.roundMoney(finalAg + finalVac)
+
+        val datePart = cleanCutoffKey.replace("-", "")
+        val suffix = java.util.UUID.randomUUID().toString().take(4).uppercase()
+        val folio = "LIQ-AV-$datePart-$suffix"
+
+        val linkedExpenseId = if (total > 0.0) {
+            val expId = java.util.UUID.randomUUID().toString()
+            dao.insertCashierExpense(
+                CashierExpenseEntity(
+                    id = expId,
+                    tenantId = targetUser.tenantId,
+                    cashierId = actor.id,
+                    cashierName = actor.fullName,
+                    category = "BENEFITS_LIQUIDATION",
+                    description = "Liquidación ${benefitType.labelEs} ($folio) • ${targetUser.fullName} ($periodStartKey al $cleanCutoffKey)",
+                    invoiceRef = folio,
+                    amount = total,
+                    deductedInHandover = true,
+                    createdAt = serverNowMillis
+                )
+            )
+            prefs.adjustBenefitsReserve(-total)
+            expId
+        } else {
+            ""
+        }
+
+        val entity = HrBenefitSettlementEntity(
+            folioNumber = folio,
+            tenantId = targetUser.tenantId,
+            userId = targetUser.id,
+            username = targetUser.username,
+            userFullName = targetUser.fullName,
+            userRole = targetUser.role,
+            benefitType = benefitType.name,
+            periodStartDateKey = periodStartKey,
+            periodEndDateKey = cleanCutoffKey,
+            periodStartMillis = periodStartMillis,
+            periodEndMillis = cutoffEndMillis,
+            daysSettled = daysSettled,
+            averageMonthlyPay = HrManagementEngine.roundMoney(averageMonthlyPay.coerceAtLeast(0.0)),
+            averageDailyPay = HrManagementEngine.roundMoney(averageDailyPay.coerceAtLeast(0.0)),
+            aguinaldoAmount = finalAg,
+            vacacionesAmount = finalVac,
+            totalAmount = total,
+            notes = notes.trim(),
+            linkedCashierExpenseId = linkedExpenseId,
+            processedByUserId = actor.id,
+            processedByName = actor.fullName,
+            processedByRole = actor.roleEnum.labelEs,
+            createdAt = serverNowMillis
+        )
+        dao.insertHrBenefitSettlement(entity)
+
+        val nextStart = HrManagementEngine.nextDayKey(cleanCutoffKey, timeZone)
+        val summary = "Folio $folio • ${benefitType.labelEs} ($periodStartKey al $cleanCutoffKey, $daysSettled días) • " +
+            "Aguinaldo: ${formatNetCurrency("C$", finalAg)} • Vacaciones: ${formatNetCurrency("C$", finalVac)} • " +
+            "Total: ${formatNetCurrency("C$", total)} • Próximo conteo desde: $nextStart"
+        dao.insertHrUserChangeHistory(
+            HrUserChangeHistoryEntity(
+                tenantId = targetUser.tenantId,
+                targetUserId = targetUser.id,
+                targetUsername = targetUser.username,
+                targetFullName = targetUser.fullName,
+                targetRole = targetUser.role,
+                changeType = HrChangeType.BENEFITS_EDITED.name,
+                changesSummary = summary,
+                actorUserId = actor.id,
+                actorName = actor.fullName,
+                actorRole = actor.roleEnum.labelEs,
+                createdAt = serverNowMillis
+            )
+        )
+        recordAudit(
+            actor = actor,
+            tenantId = targetUser.tenantId,
+            action = "HR_BENEFIT_SETTLED",
+            entityType = "BENEFIT_SETTLEMENT",
+            entityId = entity.id,
+            plainDetails = "Liquidación ${benefitType.labelEs} ($folio) para ${targetUser.fullName}: $summary"
+        )
+        return Result.success(entity)
+    }
+
+    /**
+     * Records a non-worked absence day for an Administrator or Cashier.
+     * Strictly restricted to Management / Owner (Gerencia / Dueño) so HR Payroll evaluates it automatically.
+     */
+    suspend fun recordStaffAbsenceByManagement(
+        actor: UserEntity,
+        targetUser: UserEntity,
+        absenceDateKey: String,
+        reason: String = "",
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+    ): Result<HrStaffAbsenceEntity> {
+        if (!actor.roleEnum.isExecutive) {
+            return Result.failure(
+                IllegalStateException("Solo Gerencia o Dueño pueden registrar faltas de Administradores y Caja.")
+            )
+        }
+        if (targetUser.roleEnum != UserRole.ADMINISTRATOR && targetUser.roleEnum != UserRole.CASHIER) {
+            return Result.failure(
+                IllegalArgumentException("Este registro aplica únicamente para usuarios de tipo Administrador o Caja.")
+            )
+        }
+        val cleanDateKey = absenceDateKey.trim()
+        val absenceStartMillis = HrManagementEngine.parseDateKeyToStartMillis(cleanDateKey, timeZone)
+            ?: return Result.failure(IllegalArgumentException("Fecha inválida (use formato AAAA-MM-DD)."))
+
+        val existing = dao.getHrStaffAbsenceForDate(targetUser.tenantId, targetUser.id, cleanDateKey)
+        if (existing != null) {
+            return Result.failure(
+                IllegalStateException("Ya existe una falta registrada para ${targetUser.fullName} en la fecha $cleanDateKey.")
+            )
+        }
+
+        val dailyDeduction = HrManagementEngine.roundMoney(HrManagementEngine.resolveDailyWageEquivalent(targetUser))
+        val entity = HrStaffAbsenceEntity(
+            tenantId = targetUser.tenantId,
+            userId = targetUser.id,
+            username = targetUser.username,
+            userFullName = targetUser.fullName,
+            userRole = targetUser.role,
+            absenceDateKey = cleanDateKey,
+            absenceDateMillis = absenceStartMillis,
+            dailySalaryDeduction = dailyDeduction,
+            reason = reason.trim(),
+            recordedByUserId = actor.id,
+            recordedByName = actor.fullName,
+            recordedByRole = actor.roleEnum.labelEs,
+            createdAt = serverNowMillis
+        )
+        dao.insertHrStaffAbsence(entity)
+
+        val summary = "Falta registrada ($cleanDateKey) • ${targetUser.roleEnum.labelEs} • Deducción diaria nómina: ${formatNetCurrency("C$", dailyDeduction)}${if (reason.isNotBlank()) " • Motivo: ${reason.trim()}" else ""}"
+        dao.insertHrUserChangeHistory(
+            HrUserChangeHistoryEntity(
+                tenantId = targetUser.tenantId,
+                targetUserId = targetUser.id,
+                targetUsername = targetUser.username,
+                targetFullName = targetUser.fullName,
+                targetRole = targetUser.role,
+                changeType = HrChangeType.MODIFIED.name,
+                changesSummary = summary,
+                actorUserId = actor.id,
+                actorName = actor.fullName,
+                actorRole = actor.roleEnum.labelEs,
+                createdAt = serverNowMillis
+            )
+        )
+        recordAudit(
+            actor = actor,
+            tenantId = targetUser.tenantId,
+            action = "HR_STAFF_ABSENCE_RECORDED",
+            entityType = "STAFF_ABSENCE",
+            entityId = entity.id,
+            plainDetails = "Falta registrada por ${actor.fullName} para ${targetUser.fullName} (${targetUser.roleEnum.labelEs}) el $cleanDateKey. $summary"
+        )
+        return Result.success(entity)
+    }
+
+    /**
+     * Removes a recorded Administrator/Cashier absence (restricted to Management / Owner).
+     */
+    suspend fun deleteStaffAbsenceByManagement(
+        actor: UserEntity,
+        absence: HrStaffAbsenceEntity,
+        serverNowMillis: Long = System.currentTimeMillis()
+    ): Result<Unit> {
+        if (!actor.roleEnum.isExecutive) {
+            return Result.failure(
+                IllegalStateException("Solo Gerencia o Dueño pueden eliminar faltas registradas.")
+            )
+        }
+        dao.deleteHrStaffAbsenceById(absence.id)
+        recordAudit(
+            actor = actor,
+            tenantId = absence.tenantId,
+            action = "HR_STAFF_ABSENCE_DELETED",
+            entityType = "STAFF_ABSENCE",
+            entityId = absence.id,
+            plainDetails = "Falta del ${absence.absenceDateKey} de ${absence.userFullName} (${absence.roleEnum.labelEs}) eliminada por ${actor.fullName}."
+        )
+        return Result.success(Unit)
+    }
+
+    // --- 11. Administrator Nómina: Payment Verification & Seller/Rotator Confirmation Flow ---
+
+    suspend fun sendAdminPayrollVerificationMessage(
+        actor: UserEntity,
+        employee: UserEntity,
+        boothLabel: String,
+        frequency: HrPayrollFrequency,
+        periodStartDateKey: String,
+        periodEndDateKey: String,
+        periodLabel: String,
+        workedDrawsCount: Int,
+        nonWorkedDrawsCount: Int,
+        grossSalary: Double,
+        holidayBonus: Double,
+        nonWorkedDeductions: Double,
+        loanDeduction: Double,
+        netPayAmount: Double,
+        detailBreakdown: String,
+        adminMessageNote: String,
+        serverNowMillis: Long = System.currentTimeMillis()
+    ): Result<AdminPayrollVerificationEntity> {
+        if (actor.roleEnum != UserRole.ADMINISTRATOR && !actor.roleEnum.isExecutive) {
+            return Result.failure(
+                IllegalStateException("Solo el Administrador puede enviar verificaciones de pago de nómina.")
+            )
+        }
+        if (employee.roleEnum != UserRole.SELLER && employee.roleEnum != UserRole.ROTATOR) {
+            return Result.failure(
+                IllegalArgumentException("Solo se puede enviar verificación de nómina a Vendedores o Rotadores.")
+            )
+        }
+        if (employee.compEnum != CompensationType.FIXED) {
+            return Result.failure(
+                IllegalArgumentException("El usuario seleccionado no tiene modalidad de Pago Fijo.")
+            )
+        }
+        val roundedNet = HrManagementEngine.roundMoney(netPayAmount.coerceAtLeast(0.0))
+        val existing = dao.findAdminPayrollVerificationForPeriod(
+            tenantId = actor.tenantId,
+            administratorId = actor.id,
+            employeeId = employee.id,
+            startDateKey = periodStartDateKey,
+            endDateKey = periodEndDateKey
+        )
+        if (existing != null && existing.isDisbursed) {
+            return Result.failure(
+                IllegalStateException("El pago de ${employee.fullName} para este periodo ya fue confirmado y marcado como Desembolsado.")
+            )
+        }
+
+        val cleanNote = adminMessageNote.trim()
+        val entity = if (existing != null) {
+            existing.copy(
+                employeeName = employee.fullName,
+                employeeUsername = employee.username,
+                employeeRole = employee.role,
+                boothLabel = boothLabel.ifBlank { existing.boothLabel },
+                frequency = frequency.name,
+                periodLabel = periodLabel,
+                workedDrawsCount = workedDrawsCount,
+                nonWorkedDrawsCount = nonWorkedDrawsCount,
+                grossSalary = HrManagementEngine.roundMoney(grossSalary),
+                holidayBonus = HrManagementEngine.roundMoney(holidayBonus),
+                nonWorkedDeductions = HrManagementEngine.roundMoney(nonWorkedDeductions),
+                loanDeduction = HrManagementEngine.roundMoney(loanDeduction),
+                netPayAmount = roundedNet,
+                detailBreakdown = detailBreakdown.trim(),
+                adminMessageNote = cleanNote,
+                status = AdminPayrollVerificationStatus.AWAITING_SELLER_CONFIRMATION.name,
+                sellerConfirmationNote = "",
+                updatedAt = serverNowMillis
+            )
+        } else {
+            val shortRand = UUID.randomUUID().toString().take(4).uppercase()
+            val folio = "VNOM-${periodEndDateKey.replace("-", "")}-$shortRand"
+            AdminPayrollVerificationEntity(
+                folioNumber = folio,
+                tenantId = actor.tenantId,
+                administratorId = actor.id,
+                administratorName = actor.fullName,
+                employeeId = employee.id,
+                employeeName = employee.fullName,
+                employeeUsername = employee.username,
+                employeeRole = employee.role,
+                boothLabel = boothLabel,
+                frequency = frequency.name,
+                periodStartDateKey = periodStartDateKey,
+                periodEndDateKey = periodEndDateKey,
+                periodLabel = periodLabel,
+                workedDrawsCount = workedDrawsCount,
+                nonWorkedDrawsCount = nonWorkedDrawsCount,
+                grossSalary = HrManagementEngine.roundMoney(grossSalary),
+                holidayBonus = HrManagementEngine.roundMoney(holidayBonus),
+                nonWorkedDeductions = HrManagementEngine.roundMoney(nonWorkedDeductions),
+                loanDeduction = HrManagementEngine.roundMoney(loanDeduction),
+                netPayAmount = roundedNet,
+                detailBreakdown = detailBreakdown.trim(),
+                adminMessageNote = cleanNote,
+                status = AdminPayrollVerificationStatus.AWAITING_SELLER_CONFIRMATION.name,
+                createdAt = serverNowMillis,
+                updatedAt = serverNowMillis
+            )
+        }
+
+        dao.insertAdminPayrollVerification(entity)
+        recordAudit(
+            actor = actor,
+            tenantId = actor.tenantId,
+            action = "ADMIN_PAYROLL_VERIFICATION_SENT",
+            entityType = "ADMIN_PAYROLL_VERIFICATION",
+            entityId = entity.id,
+            plainDetails = "Verificación de pago ${entity.folioNumber} enviada a ${employee.fullName} (${employee.roleEnum.labelEs}) • Periodo: $periodLabel • Neto: ${formatNetCurrency("C$", roundedNet)}. Estado: Pendiente por pagar."
+        )
+        return Result.success(entity)
+    }
+
+    suspend fun confirmSellerPayrollVerification(
+        actor: UserEntity,
+        verificationId: String,
+        confirmationNote: String = "",
+        serverNowMillis: Long = System.currentTimeMillis()
+    ): Result<AdminPayrollVerificationEntity> {
+        val current = dao.getAdminPayrollVerificationById(verificationId)
+            ?: return Result.failure(IllegalArgumentException("No se encontró la verificación de pago."))
+        if (current.employeeId != actor.id) {
+            return Result.failure(
+                IllegalStateException("Solo el usuario destinatario puede confirmar su propio pago de nómina.")
+            )
+        }
+        if (current.isDisbursed) {
+            return Result.success(current)
+        }
+        val updated = current.copy(
+            status = AdminPayrollVerificationStatus.DISBURSED.name,
+            sellerConfirmedAt = serverNowMillis,
+            sellerConfirmationNote = confirmationNote.trim(),
+            updatedAt = serverNowMillis
+        )
+        dao.updateAdminPayrollVerification(updated)
+        recordAudit(
+            actor = actor,
+            tenantId = current.tenantId,
+            action = "SELLER_PAYROLL_VERIFICATION_CONFIRMED",
+            entityType = "ADMIN_PAYROLL_VERIFICATION",
+            entityId = updated.id,
+            plainDetails = "${actor.fullName} (${actor.roleEnum.labelEs}) confirmó el detalle de pago ${updated.folioNumber} por ${formatNetCurrency("C$", updated.netPayAmount)} (${updated.periodLabel}). Estado actualizado a DESEMBOLSADO en Administrador (${updated.administratorName})."
+        )
+        return Result.success(updated)
+    }
+
+    suspend fun reportSellerPayrollObservation(
+        actor: UserEntity,
+        verificationId: String,
+        observationNote: String,
+        serverNowMillis: Long = System.currentTimeMillis()
+    ): Result<AdminPayrollVerificationEntity> {
+        val current = dao.getAdminPayrollVerificationById(verificationId)
+            ?: return Result.failure(IllegalArgumentException("No se encontró la verificación de pago."))
+        if (current.employeeId != actor.id) {
+            return Result.failure(
+                IllegalStateException("Solo el usuario destinatario puede reportar observaciones sobre su pago.")
+            )
+        }
+        if (current.isDisbursed) {
+            return Result.failure(IllegalStateException("Este pago ya fue confirmado y desembolsado."))
+        }
+        val cleanObs = observationNote.trim()
+        if (cleanObs.isBlank()) {
+            return Result.failure(IllegalArgumentException("Describe brevemente la diferencia o observación encontrada."))
+        }
+        val updated = current.copy(
+            status = AdminPayrollVerificationStatus.OBSERVATION_REPORTED.name,
+            sellerConfirmationNote = cleanObs,
+            updatedAt = serverNowMillis
+        )
+        dao.updateAdminPayrollVerification(updated)
+        recordAudit(
+            actor = actor,
+            tenantId = current.tenantId,
+            action = "SELLER_PAYROLL_VERIFICATION_OBSERVED",
+            entityType = "ADMIN_PAYROLL_VERIFICATION",
+            entityId = updated.id,
+            plainDetails = "${actor.fullName} reportó observación en verificación de pago ${updated.folioNumber}: \"$cleanObs\". Permanece en estado Pendiente por pagar."
+        )
+        return Result.success(updated)
+    }
+
+    // =========================================================================
+    // CAJA DEPARTMENT -> ADMINISTRATOR BILLING & DUAL VERIFICATION LIFECYCLE
+    // =========================================================================
+
+    suspend fun generateCajaAdminInvoice(
+        actor: UserEntity,
+        tenantId: String,
+        overview: CajaAdminOverview,
+        includeReclaimedPrizes: Boolean,
+        includeAdminLoan: Boolean,
+        sendImmediately: Boolean,
+        cajaAdjustment: Double = 0.0,
+        cajaNotes: String = "",
+        serverNowMillis: Long = System.currentTimeMillis(),
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+    ): Result<CajaAdminInvoiceEntity> {
+        if (actor.roleEnum !in listOf(UserRole.CASHIER, UserRole.MANAGEMENT, UserRole.OWNER)) {
+            return Result.failure(SecurityException("Solo Caja, Gerencia o Dueño pueden generar facturas de cobro a Administradores."))
+        }
+        if (overview.activeOpenCajaInvoice != null) {
+            return Result.failure(
+                IllegalStateException("Ya existe una factura abierta (${overview.activeOpenCajaInvoice.invoiceFolio}) para ${overview.admin.fullName}. Confírmela o elimínela antes de crear otra.")
+            )
+        }
+        if (!overview.hasBillablePendingCash && kotlin.math.abs(cajaAdjustment) <= 0.005) {
+            return Result.failure(
+                IllegalStateException("No hay sorteos cobrados pendientes, premios retenidos ni cuotas vencidas por facturar a ${overview.admin.fullName}.")
+            )
+        }
+
+        val reclaimedIncludedAmt = if (includeReclaimedPrizes) overview.reclaimedPrizesTotalAmount else 0.0
+        val reclaimedIds = if (includeReclaimedPrizes) overview.reclaimedPrizesHeldByAdmin.map { it.id } else emptyList()
+        val dueLoan = overview.dueAdminLoanSummary
+        val loanDeductedAmt = if (includeAdminLoan && dueLoan != null) dueLoan.amount else 0.0
+        val finalTotal = overview.computeFinalTotalRequired(
+            includeReclaimedPrizes = includeReclaimedPrizes,
+            includeAdminLoan = includeAdminLoan,
+            cajaAdjustment = cajaAdjustment
+        )
+        val folio = CajaAdminCollectionEngine.generateFolio(serverNowMillis, timeZone)
+        val initialStatus = if (sendImmediately) {
+            CajaAdminInvoiceStatus.SENT_TO_ADMIN.name
+        } else {
+            CajaAdminInvoiceStatus.GENERATED_PENDING_SEND.name
+        }
+        val sig = SecurityConstants.sha256Hex(
+            "$folio|${overview.admin.id}|${actor.id}|$finalTotal|$serverNowMillis"
+        ).take(16).uppercase()
+
+        val entity = CajaAdminInvoiceEntity(
+            invoiceFolio = folio,
+            tenantId = tenantId,
+            adminId = overview.admin.id,
+            adminName = overview.admin.fullName,
+            adminUsername = overview.admin.username,
+            adminCompensationType = overview.admin.compensationType,
+            adminCommissionPct = overview.adminCommissionPct,
+            adminOperationalExpensePct = overview.operationalExpensePct,
+            boothsCount = overview.boothsCount,
+            commissionSellersCount = overview.commissionSellersCount,
+            fixedSellersCount = overview.fixedSellersCount,
+            includedCollectionInvoiceIdsCsv = overview.pendingCollectionInvoices.joinToString(",") { it.id },
+            includedCollectionInvoiceFoliosCsv = overview.pendingCollectionInvoices.joinToString(", ") { it.invoiceFolio },
+            includedDrawsCount = overview.collectedDrawsCount,
+            collectedSalesTotal = overview.collectedSalesTotal,
+            collectedPrizesTotal = overview.collectedPrizesTotal,
+            adminSalesCommissionAmount = overview.adminCommissionAmount,
+            commissionSellersTotalAmount = overview.commissionSellersTotalAmount,
+            operationalExpenseCommissionAmount = overview.operationalExpenseCommissionAmount,
+            operationalExpenseDiscountsTotal = overview.pendingInvoicesOperationalDiscountsTotal,
+            fixedSalarySellerDiscountsTotal = overview.fixedSalarySellerDiscountsTotal,
+            includeReclaimedPrizes = includeReclaimedPrizes,
+            includedReclaimedPrizeIdsCsv = reclaimedIds.joinToString(","),
+            includedReclaimedPrizesCount = reclaimedIds.size,
+            reclaimedPrizesAvailableAmount = overview.reclaimedPrizesTotalAmount,
+            reclaimedPrizesIncludedAmount = reclaimedIncludedAmt,
+            includeAdminLoanDeduction = includeAdminLoan && dueLoan != null,
+            includedAdminLoanId = if (includeAdminLoan && dueLoan != null) dueLoan.loan.id else "",
+            includedAdminLoanFolio = if (includeAdminLoan && dueLoan != null) dueLoan.loan.displayFolio else "",
+            includedAdminLoanInstallmentNumber = if (includeAdminLoan && dueLoan != null) dueLoan.installmentNumber else 0,
+            adminLoanDueAmount = dueLoan?.amount ?: 0.0,
+            adminLoanDeductedAmount = loanDeductedAmt,
+            adminLoanDeductionDetail = if (includeAdminLoan && dueLoan != null) dueLoan.detailSummary else "",
+            uncollectedFinishedDrawsBalance = overview.uncollectedFinishedBalance,
+            activeDrawsSalesTotal = overview.activeDrawsSalesTotal,
+            baseNetRequiredByCaja = overview.baseNetToCajaWithoutReclaimedOrLoan,
+            cajaAdjustmentAmount = CajaAdminCollectionEngine.roundMoney(cajaAdjustment),
+            finalTotalRequiredByCaja = finalTotal,
+            status = initialStatus,
+            createdByUserId = actor.id,
+            createdByName = actor.fullName,
+            createdByRole = actor.role,
+            cajaNotes = cajaNotes.trim(),
+            sentToAdminAt = if (sendImmediately) serverNowMillis else null,
+            sentToAdminByName = if (sendImmediately) actor.fullName else "",
+            digitalSignatureHash = sig,
+            createdAt = serverNowMillis,
+            updatedAt = serverNowMillis
+        )
+        dao.insertCajaAdminInvoice(entity)
+        recordAudit(
+            actor = actor,
+            tenantId = tenantId,
+            action = if (sendImmediately) "CAJA_ADMIN_INVOICE_CREATED_AND_SENT" else "CAJA_ADMIN_INVOICE_CREATED",
+            entityType = "CAJA_ADMIN_INVOICE",
+            entityId = entity.id,
+            plainDetails = "Factura ${entity.invoiceFolio} generada para Admin ${entity.adminName} (${if (entity.isCommissionAdmin) "Comisión" else "Pago Fijo"}). Total requerido: ${formatNetCurrency("C$", entity.finalTotalRequiredByCaja)}."
+        )
+        return Result.success(entity)
+    }
+
+    suspend fun sendCajaAdminInvoiceToAdmin(
+        actor: UserEntity,
+        invoiceId: String,
+        serverNowMillis: Long = System.currentTimeMillis()
+    ): Result<CajaAdminInvoiceEntity> {
+        if (actor.roleEnum !in listOf(UserRole.CASHIER, UserRole.MANAGEMENT, UserRole.OWNER)) {
+            return Result.failure(SecurityException("Solo Caja, Gerencia o Dueño pueden enviar la factura al Administrador."))
+        }
+        val current = dao.getCajaAdminInvoiceById(invoiceId)
+            ?: return Result.failure(IllegalArgumentException("No se encontró la factura de Caja."))
+        if (current.isConfirmedPaid) {
+            return Result.failure(IllegalStateException("Esta factura ya fue confirmada y cancelada en Caja."))
+        }
+        val updated = current.copy(
+            status = CajaAdminInvoiceStatus.SENT_TO_ADMIN.name,
+            sentToAdminAt = serverNowMillis,
+            sentToAdminByName = actor.fullName,
+            updatedAt = serverNowMillis
+        )
+        dao.updateCajaAdminInvoice(updated)
+        recordAudit(
+            actor = actor,
+            tenantId = current.tenantId,
+            action = "CAJA_ADMIN_INVOICE_SENT",
+            entityType = "CAJA_ADMIN_INVOICE",
+            entityId = updated.id,
+            plainDetails = "Factura ${updated.invoiceFolio} enviada al Administrador ${updated.adminName} para validación de información."
+        )
+        return Result.success(updated)
+    }
+
+    suspend fun deleteCajaAdminInvoice(
+        actor: UserEntity,
+        invoiceId: String,
+        reason: String = "",
+        serverNowMillis: Long = System.currentTimeMillis()
+    ): Result<CajaAdminInvoiceEntity> {
+        if (actor.roleEnum !in listOf(UserRole.CASHIER, UserRole.MANAGEMENT, UserRole.OWNER)) {
+            return Result.failure(SecurityException("Solo Caja, Gerencia o Dueño pueden eliminar una factura generada."))
+        }
+        val current = dao.getCajaAdminInvoiceById(invoiceId)
+            ?: return Result.failure(IllegalArgumentException("No se encontró la factura a eliminar."))
+        if (current.isConfirmedPaid) {
+            return Result.failure(IllegalStateException("No se puede eliminar una factura ya cancelada y confirmada en Caja."))
+        }
+        if (current.isDeleted) {
+            return Result.failure(IllegalStateException("Esta factura ya fue eliminada anteriormente."))
+        }
+        val cleanReason = reason.trim().ifBlank { "Eliminación solicitada por Caja" }
+        val updated = current.copy(
+            status = CajaAdminInvoiceStatus.DELETED.name,
+            cajaConfirmedByUserId = actor.id,
+            cajaConfirmedByName = actor.fullName,
+            cajaConfirmationNote = "Eliminada por ${actor.fullName}. Motivo: $cleanReason",
+            updatedAt = serverNowMillis
+        )
+        dao.updateCajaAdminInvoice(updated)
+        recordAudit(
+            actor = actor,
+            tenantId = current.tenantId,
+            action = "CAJA_ADMIN_INVOICE_DELETED",
+            entityType = "CAJA_ADMIN_INVOICE",
+            entityId = updated.id,
+            plainDetails = "Factura ${updated.invoiceFolio} de Admin ${updated.adminName} eliminada por ${actor.fullName}. Motivo: $cleanReason."
+        )
+        return Result.success(updated)
+    }
+
+    suspend fun adminValidateCajaInvoice(
+        actor: UserEntity,
+        invoiceId: String,
+        validationNote: String = "",
+        serverNowMillis: Long = System.currentTimeMillis()
+    ): Result<CajaAdminInvoiceEntity> {
+        val current = dao.getCajaAdminInvoiceById(invoiceId)
+            ?: return Result.failure(IllegalArgumentException("No se encontró la factura de Caja."))
+        if (actor.roleEnum != UserRole.ADMINISTRATOR || actor.id != current.adminId) {
+            return Result.failure(SecurityException("Solo el Administrador titular de esta factura puede validarla."))
+        }
+        if (current.isConfirmedPaid) {
+            return Result.failure(IllegalStateException("Esta factura ya fue confirmada en Caja."))
+        }
+        val updated = current.copy(
+            status = CajaAdminInvoiceStatus.ADMIN_CONFIRMED_PENDING_CAJA.name,
+            adminValidatedAt = serverNowMillis,
+            adminValidatedByUserId = actor.id,
+            adminValidatedByName = actor.fullName,
+            adminValidationNote = validationNote.trim().ifBlank { "Información validada conforme por el Administrador." },
+            updatedAt = serverNowMillis
+        )
+        dao.updateCajaAdminInvoice(updated)
+        recordAudit(
+            actor = actor,
+            tenantId = current.tenantId,
+            action = "CAJA_ADMIN_INVOICE_ADMIN_VALIDATED",
+            entityType = "CAJA_ADMIN_INVOICE",
+            entityId = updated.id,
+            plainDetails = "Administrador ${actor.fullName} validó la factura ${updated.invoiceFolio} (${formatNetCurrency("C$", updated.finalTotalRequiredByCaja)}) para recepción en Caja."
+        )
+        return Result.success(updated)
+    }
+
+    suspend fun adminMarkCajaInvoiceDiscountChangePending(
+        actor: UserEntity,
+        invoiceId: String,
+        addedDiscountsSummary: String,
+        addedTotal: Double,
+        serverNowMillis: Long = System.currentTimeMillis()
+    ): Result<CajaAdminInvoiceEntity> {
+        val current = dao.getCajaAdminInvoiceById(invoiceId)
+            ?: return Result.failure(IllegalArgumentException("No se encontró la factura de Caja."))
+        if (actor.roleEnum != UserRole.ADMINISTRATOR || actor.id != current.adminId) {
+            return Result.failure(SecurityException("Solo el Administrador titular puede solicitar cambios de descuento en esta factura."))
+        }
+        if (actor.compEnum != CompensationType.FIXED || current.adminCompEnum != CompensationType.FIXED) {
+            return Result.failure(SecurityException("Los Administradores por comisión no pueden agregar descuentos a una factura generada."))
+        }
+        if (current.isConfirmedPaid || current.isDeleted) {
+            return Result.failure(IllegalStateException("Esta factura ya no acepta cambios de descuento."))
+        }
+        val cleanSummary = addedDiscountsSummary.trim().ifBlank { "Descuento(s) por ${formatNetCurrency("C$", addedTotal)}" }
+        val updated = current.copy(
+            status = CajaAdminInvoiceStatus.DISCOUNT_CHANGE_PENDING_CAJA.name,
+            adminValidationNote = "Solicitud de descuento enviada a Caja: $cleanSummary (-${formatNetCurrency("C$", addedTotal)})",
+            updatedAt = serverNowMillis
+        )
+        dao.updateCajaAdminInvoice(updated)
+        dao.insertFraudAlert(
+            FraudAnomalyAlertEntity(
+                tenantId = current.tenantId,
+                boothId = "CAJA",
+                sellerId = current.adminId,
+                severity = "HIGH",
+                category = CajaAdminCollectionEngine.ALERT_CATEGORY_INVOICE_DISCOUNT_CHANGE,
+                message = "PRIORIDAD • CAMBIO DE DESCUENTO EN FACTURA ${updated.invoiceFolio} | Admin: ${actor.fullName} agregó descuento(s) (-${formatNetCurrency("C$", addedTotal)}): $cleanSummary. Verificar y reenviar factura actualizada.",
+                isResolved = false,
+                createdAt = serverNowMillis
+            )
+        )
+        recordAudit(
+            actor = actor,
+            tenantId = current.tenantId,
+            action = "CAJA_ADMIN_INVOICE_DISCOUNT_CHANGE_SENT",
+            entityType = "CAJA_ADMIN_INVOICE",
+            entityId = updated.id,
+            plainDetails = "Administrador ${actor.fullName} agregó descuento(s) (-${formatNetCurrency("C$", addedTotal)}) a la factura ${updated.invoiceFolio} y la envió a Caja para verificación antes de pagar."
+        )
+        return Result.success(updated)
+    }
+
+    suspend fun cajaResendUpdatedInvoiceAfterDiscountReview(
+        actor: UserEntity,
+        invoiceId: String,
+        approvedExtraDiscountsTotal: Double,
+        reviewNote: String = "",
+        serverNowMillis: Long = System.currentTimeMillis()
+    ): Result<CajaAdminInvoiceEntity> {
+        if (actor.roleEnum !in listOf(UserRole.CASHIER, UserRole.MANAGEMENT, UserRole.OWNER)) {
+            return Result.failure(SecurityException("Solo Caja, Gerencia o Dueño pueden verificar cambios y reenviar la factura."))
+        }
+        val current = dao.getCajaAdminInvoiceById(invoiceId)
+            ?: return Result.failure(IllegalArgumentException("No se encontró la factura de Caja."))
+        if (current.isConfirmedPaid || current.isDeleted) {
+            return Result.failure(IllegalStateException("Esta factura ya no se puede reenviar."))
+        }
+        // Recalculate total using approved discounts linked directly to this CajaAdminInvoiceEntity
+        val linkedApproved = dao.getCollectionInvoiceDiscountsByInvoice(current.id)
+            .filter { it.evaluationStatusEnum == InvoiceDiscountEvaluationStatus.APPROVED }
+            .sumOf { it.amount }
+        val finalApprovedExtra = CajaAdminCollectionEngine.roundMoney(
+            if (linkedApproved > 0.005) linkedApproved else approvedExtraDiscountsTotal
+        )
+        val reclaimedPart = if (current.includeReclaimedPrizes) current.reclaimedPrizesIncludedAmount else 0.0
+        val loanPart = if (current.includeAdminLoanDeduction) current.adminLoanDeductedAmount else 0.0
+        val newAdj = CajaAdminCollectionEngine.roundMoney(-finalApprovedExtra)
+        val newFinal = CajaAdminCollectionEngine.roundMoney(
+            (current.baseNetRequiredByCaja + reclaimedPart + loanPart + newAdj).coerceAtLeast(0.0)
+        )
+        val note = reviewNote.trim().ifBlank {
+            if (finalApprovedExtra > 0.005) {
+                "Cambios de descuento verificados (-${formatNetCurrency("C$", finalApprovedExtra)}). Factura reenviada para pago."
+            } else {
+                "Factura verificada sin descuentos adicionales aprobados y reenviada para pago."
+            }
+        }
+        val updated = current.copy(
+            status = CajaAdminInvoiceStatus.SENT_TO_ADMIN.name,
+            cajaAdjustmentAmount = newAdj,
+            finalTotalRequiredByCaja = newFinal,
+            cajaNotes = note,
+            sentToAdminAt = serverNowMillis,
+            sentToAdminByName = actor.fullName,
+            adminValidatedAt = null,
+            updatedAt = serverNowMillis
+        )
+        dao.updateCajaAdminInvoice(updated)
+        recordAudit(
+            actor = actor,
+            tenantId = current.tenantId,
+            action = "CAJA_ADMIN_INVOICE_RESENT_WITH_DISCOUNTS",
+            entityType = "CAJA_ADMIN_INVOICE",
+            entityId = updated.id,
+            plainDetails = "Caja (${actor.fullName}) verificó descuentos (-${formatNetCurrency("C$", finalApprovedExtra)}) en la factura ${updated.invoiceFolio} y la reenvió al Admin ${updated.adminName}. Nuevo total: ${formatNetCurrency("C$", newFinal)}."
+        )
+        return Result.success(updated)
+    }
+
+    suspend fun finalizeCajaAdminInvoiceRecord(
+        actor: UserEntity,
+        invoiceId: String,
+        confirmationNote: String,
+        linkedHandoverId: String,
+        serverNowMillis: Long,
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+    ): Result<CajaAdminInvoiceEntity> {
+        if (actor.roleEnum !in listOf(UserRole.CASHIER, UserRole.MANAGEMENT, UserRole.OWNER)) {
+            return Result.failure(SecurityException("Solo Caja, Gerencia o Dueño pueden confirmar el recibo en Caja."))
+        }
+        val current = dao.getCajaAdminInvoiceById(invoiceId)
+            ?: return Result.failure(IllegalArgumentException("No se encontró la factura de Caja."))
+        if (current.isConfirmedPaid) {
+            return Result.failure(IllegalStateException("Esta factura ya fue confirmada anteriormente."))
+        }
+
+        // Apply active Administrator loan installment deduction if included
+        if (current.includeAdminLoanDeduction && current.includedAdminLoanId.isNotBlank() && current.adminLoanDeductedAmount > 0.005) {
+            val loan = dao.observeAllInternalLoans().first().firstOrNull { it.id == current.includedAdminLoanId }
+            if (loan != null && loan.statusEnum == ApprovalStatus.APPROVED && loan.remainingBalance > 0.01) {
+                recordLoanPayment(
+                    actor = actor,
+                    loan = loan,
+                    paymentKind = LoanPaymentKind.PERIODIC_INSTALLMENT,
+                    periodLabel = "Factura Caja ${current.invoiceFolio}",
+                    notes = "Deducción automática en factura de cobro Caja ${current.invoiceFolio} (${current.adminLoanDeductionDetail})",
+                    serverNowMillis = serverNowMillis,
+                    timeZone = timeZone,
+                    allowAdminCollectionDeduction = true
+                )
+            }
+        }
+
+        val updated = current.copy(
+            status = CajaAdminInvoiceStatus.PAID_CONFIRMED.name,
+            cajaConfirmedAt = serverNowMillis,
+            cajaConfirmedByUserId = actor.id,
+            cajaConfirmedByName = actor.fullName,
+            cajaConfirmationNote = confirmationNote.trim().ifBlank { "Dinero recibido y verificado conforme en Caja." },
+            linkedHandoverId = linkedHandoverId,
+            updatedAt = serverNowMillis
+        )
+        dao.updateCajaAdminInvoice(updated)
+        // Mark approved direct admin discounts included up to this invoice creation as settled in this paid invoice
+        val directDiscounts = dao.getCollectionInvoiceDiscountsByInvoice(
+            CajaAdminCollectionEngine.ADMIN_DIRECT_DISCOUNT_INVOICE_ID
+        ).filter { disc ->
+            disc.adminId == current.adminId &&
+                disc.evaluationStatusEnum == InvoiceDiscountEvaluationStatus.APPROVED &&
+                disc.discountDateMillis <= current.createdAt
+        }
+        if (directDiscounts.isNotEmpty()) {
+            dao.upsertCollectionInvoiceDiscounts(
+                directDiscounts.map { disc ->
+                    disc.copy(
+                        invoiceId = updated.id,
+                        invoiceFolio = updated.invoiceFolio
+                    )
+                }
+            )
+        }
+        recordAudit(
+            actor = actor,
+            tenantId = current.tenantId,
+            action = "CAJA_ADMIN_INVOICE_CONFIRMED_PAID",
+            entityType = "CAJA_ADMIN_INVOICE",
+            entityId = updated.id,
+            plainDetails = "Factura ${updated.invoiceFolio} de Admin ${updated.adminName} confirmada y cancelada en Caja por ${actor.fullName}. Total recibido: ${formatNetCurrency("C$", updated.finalTotalRequiredByCaja)}."
+        )
+        return Result.success(updated)
+    }
+
+    // =========================================================================
+    // CAJA INITIAL FUNDING FROM MANAGEMENT (INVOICE, VALIDATION & RECEIPT)
+    // =========================================================================
+
+    suspend fun createCajaInitialFundingInvoice(
+        actor: UserEntity,
+        tenantId: String,
+        manager: UserEntity,
+        amount: Double,
+        concept: String,
+        deliveryMethod: String,
+        issuerNotes: String,
+        validateImmediately: Boolean = false,
+        serverNowMillis: Long,
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+    ): Result<CajaInitialFundingInvoiceEntity> {
+        if (actor.roleEnum !in listOf(UserRole.CASHIER, UserRole.MANAGEMENT, UserRole.OWNER)) {
+            return Result.failure(SecurityException("Solo Caja, Gerencia o Dueño pueden registrar fondeos de Caja Inicial."))
+        }
+        val cleanAmount = CajaInitialFundingEngine.roundMoney(amount)
+        if (cleanAmount <= 0.0) {
+            return Result.failure(IllegalArgumentException("Ingrese un monto mayor a C$ 0.00 para Caja Inicial."))
+        }
+        val cleanConcept = concept.trim().ifBlank { "Fondeo de Caja Inicial — Operaciones" }
+        val cleanMethod = deliveryMethod.trim().ifBlank { "Efectivo (C$)" }
+        val dateKey = HrManagementEngine.dateKeyOf(serverNowMillis, timeZone)
+        val invoiceFolio = CajaInitialFundingEngine.generateInvoiceFolio(serverNowMillis, timeZone)
+        val sigSeed = "$invoiceFolio|${manager.id}|$cleanAmount|$serverNowMillis"
+        val digitalSig = SecurityConstants.sha256Hex(sigSeed)
+
+        val entity = CajaInitialFundingInvoiceEntity(
+            invoiceFolio = invoiceFolio,
+            receiptFolio = "",
+            tenantId = tenantId,
+            fundingDateKey = dateKey,
+            amount = cleanAmount,
+            concept = cleanConcept,
+            deliveryMethod = cleanMethod,
+            managerUserId = manager.id,
+            managerName = manager.fullName,
+            managerRole = manager.role,
+            createdByUserId = actor.id,
+            createdByName = actor.fullName,
+            createdByRole = actor.role,
+            issuerNotes = issuerNotes.trim(),
+            status = CajaInitialFundingStatus.PENDING_VALIDATION.name,
+            digitalSignatureHash = digitalSig,
+            createdAt = serverNowMillis,
+            updatedAt = serverNowMillis
+        )
+        dao.insertCajaInitialFundingInvoice(entity)
+        recordAudit(
+            actor = actor,
+            tenantId = tenantId,
+            action = "CAJA_INITIAL_FUNDING_INVOICE_CREATED",
+            entityType = "CAJA_INITIAL_FUNDING",
+            entityId = entity.id,
+            plainDetails = "Factura Caja Inicial ${entity.invoiceFolio} emitida por ${actor.fullName} (Gerente: ${manager.fullName}) por ${formatNetCurrency("C$", cleanAmount)} — $cleanConcept."
+        )
+
+        return if (validateImmediately) {
+            validateCajaInitialFundingInvoice(
+                actor = actor,
+                invoiceId = entity.id,
+                validationNote = "Validado y recibido en Caja al emitir la factura.",
+                serverNowMillis = serverNowMillis,
+                timeZone = timeZone
+            )
+        } else {
+            Result.success(entity)
+        }
+    }
+
+    suspend fun validateCajaInitialFundingInvoice(
+        actor: UserEntity,
+        invoiceId: String,
+        validationNote: String,
+        serverNowMillis: Long,
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+    ): Result<CajaInitialFundingInvoiceEntity> {
+        if (actor.roleEnum !in listOf(UserRole.CASHIER, UserRole.MANAGEMENT, UserRole.OWNER)) {
+            return Result.failure(SecurityException("Solo Caja, Gerencia o Dueño pueden validar facturas de Caja Inicial."))
+        }
+        val current = dao.getCajaInitialFundingInvoiceById(invoiceId)
+            ?: return Result.failure(IllegalArgumentException("No se encontró la factura de Caja Inicial."))
+        if (current.isValidatedConfirmed) {
+            return Result.failure(IllegalStateException("Esta factura ya fue validada y acreditada en Caja."))
+        }
+        if (current.isCancelled) {
+            return Result.failure(IllegalStateException("No se puede validar una factura anulada."))
+        }
+
+        val currentPrefs = prefs.preferencesFlow.first()
+        val prevBalance = CajaInitialFundingEngine.roundMoney(currentPrefs.capitalBancaBalance)
+        val newBalance = CajaInitialFundingEngine.roundMoney(prevBalance + current.amount)
+        prefs.adjustCapitalBanca(current.amount)
+
+        val receiptFolio = CajaInitialFundingEngine.generateReceiptFolio(serverNowMillis, timeZone)
+        val updatedSig = SecurityConstants.sha256Hex("${current.invoiceFolio}|$receiptFolio|${actor.id}|$newBalance|$serverNowMillis")
+        val updated = current.copy(
+            receiptFolio = receiptFolio,
+            status = CajaInitialFundingStatus.VALIDATED_CONFIRMED.name,
+            validatedAt = serverNowMillis,
+            validatedByUserId = actor.id,
+            validatedByName = actor.fullName,
+            validatedByRole = actor.role,
+            validationNote = validationNote.trim().ifBlank { "Efectivo contado y recibido conforme para Caja Inicial." },
+            previousCajaBalance = prevBalance,
+            newCajaBalance = newBalance,
+            digitalSignatureHash = updatedSig,
+            updatedAt = serverNowMillis
+        )
+        dao.updateCajaInitialFundingInvoice(updated)
+        recordAudit(
+            actor = actor,
+            tenantId = current.tenantId,
+            action = "CAJA_INITIAL_FUNDING_VALIDATED_RECEIVED",
+            entityType = "CAJA_INITIAL_FUNDING",
+            entityId = updated.id,
+            plainDetails = "Factura ${updated.invoiceFolio} validada (Recibo ${updated.receiptFolio}) por ${actor.fullName}. Ingreso a Caja Inicial: +${formatNetCurrency("C$", updated.amount)} (Gerente: ${updated.managerName}). Saldo Caja: ${formatNetCurrency("C$", prevBalance)} → ${formatNetCurrency("C$", newBalance)}."
+        )
+        return Result.success(updated)
+    }
+
+    suspend fun cancelCajaInitialFundingInvoice(
+        actor: UserEntity,
+        invoiceId: String,
+        reason: String,
+        serverNowMillis: Long
+    ): Result<CajaInitialFundingInvoiceEntity> {
+        if (actor.roleEnum !in listOf(UserRole.CASHIER, UserRole.MANAGEMENT, UserRole.OWNER)) {
+            return Result.failure(SecurityException("Solo Caja, Gerencia o Dueño pueden anular facturas pendientes de Caja Inicial."))
+        }
+        val current = dao.getCajaInitialFundingInvoiceById(invoiceId)
+            ?: return Result.failure(IllegalArgumentException("No se encontró la factura de Caja Inicial."))
+        if (!current.isPendingValidation) {
+            return Result.failure(IllegalStateException("Solo se pueden anular facturas que aún están pendientes de validación."))
+        }
+        val updated = current.copy(
+            status = CajaInitialFundingStatus.CANCELLED.name,
+            cancelledAt = serverNowMillis,
+            cancelledByName = actor.fullName,
+            cancellationReason = reason.trim().ifBlank { "Anulada antes de validación en Caja." },
+            updatedAt = serverNowMillis
+        )
+        dao.updateCajaInitialFundingInvoice(updated)
+        recordAudit(
+            actor = actor,
+            tenantId = current.tenantId,
+            action = "CAJA_INITIAL_FUNDING_CANCELLED",
+            entityType = "CAJA_INITIAL_FUNDING",
+            entityId = updated.id,
+            plainDetails = "Factura Caja Inicial ${updated.invoiceFolio} anulada por ${actor.fullName}. Motivo: ${updated.cancellationReason}"
+        )
+        return Result.success(updated)
+    }
 }
+
+
+
 

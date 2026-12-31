@@ -14,12 +14,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.data.local.*
 import com.example.ui.components.*
 import com.example.ui.theme.*
+import kotlin.math.roundToLong
 
 enum class EarningsTimeBlock(val labelEs: String, val durationMs: Long?) {
     TODAY("Hoy (24h)", 24L * 60L * 60L * 1000L),
@@ -134,32 +137,15 @@ fun TimeBlockedEarningsCard(
         .sumOf { it.estimatedEarnings }
     val totalNet = totalGross - totalPrizes - sellerCommissions
 
-    ElevatedCard(
-        modifier = Modifier.fillMaxWidth().testTag("central_time_blocked_earnings_card"),
-        shape = MaterialTheme.shapes.large
+    SystemTitledPanel(
+        title = "Ganancias por Bloque de Tiempo",
+        subtitle = "Consulta ejecutiva en Córdobas (C$) sobre los ${filteredUsers.size} usuarios filtrados",
+        icon = Icons.Default.QueryStats,
+        headerColor = MaterialTheme.colorScheme.primary,
+        shape = MaterialTheme.shapes.large,
+        bodySpacing = 10.dp,
+        modifier = Modifier.testTag("central_time_blocked_earnings_card")
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(Icons.Default.QueryStats, contentDescription = null, tint = ImperialTeal)
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Ganancias por Bloque de Tiempo",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "Consulta ejecutiva en Córdobas (C$) sobre los ${filteredUsers.size} usuarios filtrados",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
 
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(EarningsTimeBlock.entries) { block ->
@@ -263,7 +249,6 @@ fun TimeBlockedEarningsCard(
                 )
             }
         }
-    }
 }
 
 /**
@@ -324,6 +309,7 @@ fun UserProfileDetailDialog(
                         Text("Información Personal y de Cuenta", style = MaterialTheme.typography.labelLarge, color = ImperialTeal)
                         ProfileInfoRow("Nombre Completo", user.fullName)
                         ProfileInfoRow("Cédula / Identificación", user.idNumber.ifBlank { "No registrada" })
+                        ProfileInfoRow("Contacto WhatsApp", user.whatsappContact.ifBlank { "No registrado" })
                         ProfileInfoRow("Usuario", "@${user.username}")
                         ProfileInfoRow("Fecha de Creación", formatTimestampEs(user.createdAt))
                         ProfileInfoRow("Estado", if (user.isActive) "Activo" else "SUSPENDIDO")
@@ -365,21 +351,41 @@ fun UserProfileDetailDialog(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text("Esquema de Pago y Operación", style = MaterialTheme.typography.labelLarge, color = BurnishedGold)
-                        ProfileInfoRow("Tipo de Pago", user.compEnum.labelEs)
+                        ProfileInfoRow("Tipo de Pago", user.compensationDisplayLabel)
                         if (user.compEnum == CompensationType.PERCENTAGE) {
                             ProfileInfoRow("Comisión Activa", "${user.commissionPct}%")
-                            ProfileInfoRow("Salario Fijo / Sorteos", "Deshabilitado (Exclusivo Comisión %)")
+                            ProfileInfoRow(
+                                if (user.roleEnum.isStandardSeller) "Salario Fijo / Sorteos" else "Salario Mensual Fijo",
+                                "Deshabilitado (Exclusivo Comisión %)"
+                            )
+                        } else if (user.isBiweeklyFixedSalary) {
+                            ProfileInfoRow("Comisión", "Deshabilitada (Exclusivo Salario Fijo)")
+                            ProfileInfoRow("Salario Fijo Quincenal", formatMoney(user.biweeklyFixedSalary))
+                            if (user.roleEnum.isStandardSeller) {
+                                ProfileInfoRow(
+                                    "Equiv. Diario / Sorteos",
+                                    "${formatMoney(user.dailyWage)} (S1:${formatSalaryFieldValue(user.shift1Wage)} / S2:${formatSalaryFieldValue(user.shift2Wage)} / S3:${formatSalaryFieldValue(user.shift3Wage)})"
+                                )
+                            }
+                            ProfileInfoRow("Bono por Meta", formatMoney(user.goalBonusAmount))
                         } else {
                             ProfileInfoRow("Comisión", "Deshabilitada (Exclusivo Salario Fijo)")
-                            ProfileInfoRow(
-                                "Salario Diario / Sorteos",
-                                "${formatMoney(user.dailyWage)} (S1:${user.shift1Wage.toInt()} / S2:${user.shift2Wage.toInt()} / S3:${user.shift3Wage.toInt()})"
-                            )
+                            if (user.roleEnum.isStandardSeller) {
+                                ProfileInfoRow(
+                                    "Salario Diario / Sorteos",
+                                    "${formatMoney(user.dailyWage)} (S1:${user.shift1Wage.toInt()} / S2:${user.shift2Wage.toInt()} / S3:${user.shift3Wage.toInt()})"
+                                )
+                            } else {
+                                val monthlyVal = if (user.monthlyFixedSalary > 0.0) user.monthlyFixedSalary else (user.dailyWage * 30.0)
+                                ProfileInfoRow("Salario Mensual Fijo", formatMoney(monthlyVal))
+                            }
                             ProfileInfoRow("Bono por Meta", formatMoney(user.goalBonusAmount))
                         }
                         if (user.roleEnum == UserRole.ADMINISTRATOR) {
                             val usedBooths = allBooths.count { it.adminId == user.id }
-                            ProfileInfoRow("Cuota de Puestos", "$usedBooths / ${user.maxBoothQuota}")
+                            val usedRotators = allUsers.count { (it.administratorId == user.id || it.createdByUserId == user.id) && it.roleEnum == UserRole.ROTATOR }
+                            ProfileInfoRow("Cuota de Puestos / Vendedores", "$usedBooths / ${user.maxBoothQuota}")
+                            ProfileInfoRow("Cuota de Rotadores", "$usedRotators / ${user.maxRotatorsQuota}")
                             ProfileInfoRow("Gastos Operativos", "${user.operationalExpensePct}%")
                         }
                         if (user.isOfflineMode) {
@@ -491,9 +497,13 @@ fun OwnerEditUserDialog(
     onSave: (
         fullName: String,
         idNumber: String,
+        whatsappContact: String,
         role: UserRole,
         compType: CompensationType,
+        fixedSalaryPeriod: FixedSalaryPeriod,
         commPct: Double,
+        monthlyFixedSalary: Double,
+        biweeklyFixedSalary: Double,
         s1: Double,
         s2: Double,
         s3: Double,
@@ -501,27 +511,54 @@ fun OwnerEditUserDialog(
         newPassword: String,
         facialBio: Boolean,
         assignedRaffleId: String,
+        maxRotatorsQuota: Int,
         twoFactorCode: String
     ) -> Unit
 ) {
     var fullName by remember(target) { mutableStateOf(target.fullName) }
     var idNumber by remember(target) { mutableStateOf(target.idNumber) }
+    var whatsappContact by remember(target) { mutableStateOf(sanitizeWhatsappContactInput(target.whatsappContact)) }
     var selectedRole by remember(target) { mutableStateOf(target.roleEnum) }
     var compType by remember(target) { mutableStateOf(target.compEnum) }
+    var fixedSalaryPeriod by remember(target) { mutableStateOf(target.fixedSalaryPeriodEnum) }
     var commPctTxt by remember(target) {
         mutableStateOf(if (target.compEnum == CompensationType.PERCENTAGE) target.commissionPct.toString() else "")
     }
+    var monthlySalaryTxt by remember(target) {
+        val initialMonthly = when {
+            target.compEnum != CompensationType.FIXED || target.isBiweeklyFixedSalary || target.roleEnum.isStandardSeller -> ""
+            target.monthlyFixedSalary > 0.0 -> target.monthlyFixedSalary.toString()
+            target.dailyWage > 0.0 -> (target.dailyWage * 30.0).toInt().toString()
+            else -> ""
+        }
+        mutableStateOf(initialMonthly)
+    }
+    var biweeklySalaryTxt by remember(target) {
+        val initialBiweekly = if (target.isBiweeklyFixedSalary && target.biweeklyFixedSalary > 0.0) {
+            formatSalaryFieldValue(target.biweeklyFixedSalary)
+        } else ""
+        mutableStateOf(initialBiweekly)
+    }
+    var sellerFixedSalaryTxt by remember(target) {
+        val initialTotal = if (target.compEnum == CompensationType.FIXED && !target.isBiweeklyFixedSalary && target.roleEnum.isStandardSeller) {
+            target.shift1Wage + target.shift2Wage + target.shift3Wage
+        } else 0.0
+        mutableStateOf(if (initialTotal > 0.0) formatSalaryFieldValue(initialTotal) else "")
+    }
     var s1Txt by remember(target) {
-        mutableStateOf(if (target.compEnum == CompensationType.FIXED) target.shift1Wage.toString() else "")
+        mutableStateOf(if (target.compEnum == CompensationType.FIXED && target.roleEnum.isStandardSeller) formatSalaryFieldValue(target.shift1Wage) else "")
     }
     var s2Txt by remember(target) {
-        mutableStateOf(if (target.compEnum == CompensationType.FIXED) target.shift2Wage.toString() else "")
+        mutableStateOf(if (target.compEnum == CompensationType.FIXED && target.roleEnum.isStandardSeller) formatSalaryFieldValue(target.shift2Wage) else "")
     }
     var s3Txt by remember(target) {
-        mutableStateOf(if (target.compEnum == CompensationType.FIXED) target.shift3Wage.toString() else "")
+        mutableStateOf(if (target.compEnum == CompensationType.FIXED && target.roleEnum.isStandardSeller) formatSalaryFieldValue(target.shift3Wage) else "")
     }
     var bonusTxt by remember(target) {
         mutableStateOf(if (target.compEnum == CompensationType.FIXED) target.goalBonusAmount.toString() else "")
+    }
+    var rotatorsQuotaTxt by remember(target) {
+        mutableStateOf(target.maxRotatorsQuota.toString())
     }
     var assignedRaffleId by remember(target, raffleNames) {
         mutableStateOf(
@@ -533,24 +570,107 @@ fun OwnerEditUserDialog(
     var twoFactorCode by remember(target) { mutableStateOf("") }
     var localError by remember { mutableStateOf<String?>(null) }
 
-    val editableRoles = if (target.roleEnum == UserRole.OWNER) {
-        listOf(UserRole.OWNER)
-    } else {
-        listOf(UserRole.MANAGEMENT, UserRole.ADMINISTRATOR, UserRole.CASHIER, UserRole.HR, UserRole.SELLER, UserRole.ROTATOR)
+    val editableRoles = when (target.roleEnum) {
+        UserRole.OWNER -> listOf(UserRole.OWNER)
+        UserRole.MANAGEMENT -> listOf(UserRole.MANAGEMENT, UserRole.ADMINISTRATOR, UserRole.CASHIER, UserRole.HR, UserRole.SELLER, UserRole.ROTATOR)
+        else -> listOf(UserRole.ADMINISTRATOR, UserRole.CASHIER, UserRole.HR, UserRole.SELLER, UserRole.ROTATOR)
+    }
+    val usesPerDrawShifts = selectedRole.isStandardSeller
+
+    fun applySellerFixedSalary(rawInput: String) {
+        val sanitized = sanitizeDecimalInput(rawInput)
+        sellerFixedSalaryTxt = sanitized
+        localError = null
+        val total = sanitized.toDoubleOrNull() ?: 0.0
+        if (total > 0.0) {
+            val dist = distributeSellerFixedSalaryByDraw(total)
+            s1Txt = formatSalaryFieldValue(dist.shift1)
+            s2Txt = formatSalaryFieldValue(dist.shift2)
+            s3Txt = formatSalaryFieldValue(dist.shift3)
+        } else {
+            s1Txt = ""
+            s2Txt = ""
+            s3Txt = ""
+        }
     }
 
-    fun switchCompType(next: CompensationType) {
+    fun applyBiweeklyFixedSalary(rawInput: String, roleForComp: UserRole = selectedRole) {
+        val sanitized = sanitizeDecimalInput(rawInput)
+        biweeklySalaryTxt = sanitized
+        localError = null
+        val total = sanitized.toDoubleOrNull() ?: 0.0
+        if (roleForComp.isStandardSeller) {
+            if (total > 0.0) {
+                val dailyEquiv = ((total / 15.0) * 100.0).roundToLong() / 100.0
+                val dist = distributeSellerFixedSalaryByDraw(dailyEquiv)
+                s1Txt = formatSalaryFieldValue(dist.shift1)
+                s2Txt = formatSalaryFieldValue(dist.shift2)
+                s3Txt = formatSalaryFieldValue(dist.shift3)
+            } else {
+                s1Txt = ""
+                s2Txt = ""
+                s3Txt = ""
+            }
+        }
+    }
+
+    fun syncSellerFixedSalaryFromShifts(s1: String, s2: String, s3: String) {
+        val sum = (s1.toDoubleOrNull() ?: 0.0) + (s2.toDoubleOrNull() ?: 0.0) + (s3.toDoubleOrNull() ?: 0.0)
+        if (fixedSalaryPeriod == FixedSalaryPeriod.BIWEEKLY) {
+            biweeklySalaryTxt = if (sum > 0.0) formatSalaryFieldValue(sum * 15.0) else ""
+        } else {
+            sellerFixedSalaryTxt = if (sum > 0.0) formatSalaryFieldValue(sum) else ""
+        }
+    }
+
+    fun switchCompType(
+        next: CompensationType,
+        nextPeriod: FixedSalaryPeriod = fixedSalaryPeriod,
+        roleForComp: UserRole = selectedRole
+    ) {
         compType = next
         localError = null
         if (next == CompensationType.FIXED) {
+            fixedSalaryPeriod = nextPeriod
             commPctTxt = ""
-            if (s1Txt.isBlank() && s2Txt.isBlank() && s3Txt.isBlank()) {
-                s1Txt = "12"
-                s2Txt = "12"
-                s3Txt = "16"
-                bonusTxt = "25"
+            if (nextPeriod == FixedSalaryPeriod.BIWEEKLY) {
+                monthlySalaryTxt = ""
+                sellerFixedSalaryTxt = ""
+                val defaultBiweekly = if (roleForComp.isStandardSeller) "3000" else "7500"
+                applyBiweeklyFixedSalary(biweeklySalaryTxt.ifBlank { defaultBiweekly }, roleForComp)
+                if (!roleForComp.isStandardSeller) {
+                    s1Txt = ""
+                    s2Txt = ""
+                    s3Txt = ""
+                } else if (bonusTxt.isBlank()) {
+                    bonusTxt = "25"
+                }
+            } else if (roleForComp.isStandardSeller) {
+                monthlySalaryTxt = ""
+                biweeklySalaryTxt = ""
+                if (sellerFixedSalaryTxt.isBlank() && s1Txt.isBlank() && s2Txt.isBlank() && s3Txt.isBlank()) {
+                    applySellerFixedSalary("40")
+                    bonusTxt = "25"
+                } else if (sellerFixedSalaryTxt.isNotBlank()) {
+                    applySellerFixedSalary(sellerFixedSalaryTxt)
+                } else {
+                    syncSellerFixedSalaryFromShifts(s1Txt, s2Txt, s3Txt)
+                }
+            } else {
+                sellerFixedSalaryTxt = ""
+                biweeklySalaryTxt = ""
+                s1Txt = ""
+                s2Txt = ""
+                s3Txt = ""
+                if (monthlySalaryTxt.isBlank()) {
+                    monthlySalaryTxt = "15000"
+                }
             }
         } else {
+            fixedSalaryPeriod = FixedSalaryPeriod.STANDARD
+            monthlySalaryTxt = ""
+            biweeklySalaryTxt = ""
+            sellerFixedSalaryTxt = ""
             s1Txt = ""
             s2Txt = ""
             s3Txt = ""
@@ -561,17 +681,25 @@ fun OwnerEditUserDialog(
 
     fun trySubmit() {
         val commVal = commPctTxt.toDoubleOrNull() ?: 0.0
+        val monthlyVal = monthlySalaryTxt.toDoubleOrNull() ?: 0.0
+        val biweeklyVal = biweeklySalaryTxt.toDoubleOrNull() ?: 0.0
         val s1Val = s1Txt.toDoubleOrNull() ?: 0.0
         val s2Val = s2Txt.toDoubleOrNull() ?: 0.0
         val s3Val = s3Txt.toDoubleOrNull() ?: 0.0
         val bonusVal = bonusTxt.toDoubleOrNull() ?: 0.0
+        val rotatorsVal = rotatorsQuotaTxt.toIntOrNull() ?: target.maxRotatorsQuota
+        val isBiweeklyMode = compType == CompensationType.FIXED && fixedSalaryPeriod == FixedSalaryPeriod.BIWEEKLY
         when {
             fullName.trim().length < 2 -> localError = "El nombre completo es obligatorio."
             idNumber.trim().length < 4 -> localError = "El número de cédula/identificación es obligatorio (mín. 4 caracteres)."
             compType == CompensationType.PERCENTAGE && (commVal <= 0.0 || commVal > 50.0) ->
                 localError = "Comisión % activa: ingrese un porcentaje mayor a 0% y hasta 50%."
-            compType == CompensationType.FIXED && (s1Val + s2Val + s3Val <= 0.0) ->
+            isBiweeklyMode && biweeklyVal <= 0.0 ->
+                localError = "Salario Fijo Quincenal activo: ingrese un monto quincenal mayor a C$ 0."
+            compType == CompensationType.FIXED && !isBiweeklyMode && usesPerDrawShifts && (s1Val + s2Val + s3Val <= 0.0) ->
                 localError = "Salario Fijo activo: ingrese al menos un monto de sorteo mayor a C$ 0."
+            compType == CompensationType.FIXED && !isBiweeklyMode && !usesPerDrawShifts && monthlyVal <= 0.0 ->
+                localError = "Salario Mensual Fijo activo: ingrese un monto mensual mayor a C$ 0."
             selectedRole == UserRole.ADMINISTRATOR && assignedRaffleId.isBlank() ->
                 localError = "Debe asignar un Nombre de Rifa oficial al Administrador."
             newPassword.isNotBlank() && newPassword.length < 6 -> localError = "La nueva contraseña debe tener al menos 6 caracteres."
@@ -580,16 +708,21 @@ fun OwnerEditUserDialog(
                 onSave(
                     fullName,
                     idNumber,
+                    sanitizeWhatsappContactInput(whatsappContact),
                     selectedRole,
                     compType,
+                    if (compType == CompensationType.FIXED) fixedSalaryPeriod else FixedSalaryPeriod.STANDARD,
                     if (compType == CompensationType.PERCENTAGE) commVal else 0.0,
-                    if (compType == CompensationType.FIXED) s1Val else 0.0,
-                    if (compType == CompensationType.FIXED) s2Val else 0.0,
-                    if (compType == CompensationType.FIXED) s3Val else 0.0,
+                    if (compType == CompensationType.FIXED && !isBiweeklyMode && !usesPerDrawShifts) monthlyVal else 0.0,
+                    if (isBiweeklyMode) biweeklyVal else 0.0,
+                    if (compType == CompensationType.FIXED && usesPerDrawShifts) s1Val else 0.0,
+                    if (compType == CompensationType.FIXED && usesPerDrawShifts) s2Val else 0.0,
+                    if (compType == CompensationType.FIXED && usesPerDrawShifts) s3Val else 0.0,
                     if (compType == CompensationType.FIXED) bonusVal else 0.0,
                     newPassword,
                     facialBio,
                     assignedRaffleId,
+                    rotatorsVal,
                     twoFactorCode.trim()
                 )
             }
@@ -630,8 +763,19 @@ fun OwnerEditUserDialog(
                     value = idNumber,
                     onValueChange = { idNumber = it; localError = null },
                     label = { Text("Número de Cédula / Identificación *") },
+                    leadingIcon = { Icon(Icons.Default.Badge, contentDescription = null) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("owner_edit_id_number_input")
+                )
+                OutlinedTextField(
+                    value = whatsappContact,
+                    onValueChange = { whatsappContact = sanitizeWhatsappContactInput(it); localError = null },
+                    label = { Text("Contacto WhatsApp (solo números)") },
+                    placeholder = { Text("Ej: 50588881234") },
+                    leadingIcon = { Icon(Icons.Default.Phone, contentDescription = null) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("owner_edit_whatsapp_input")
                 )
 
                 if (target.roleEnum != UserRole.OWNER) {
@@ -640,7 +784,12 @@ fun OwnerEditUserDialog(
                         items(editableRoles) { r ->
                             FilterChip(
                                 selected = selectedRole == r,
-                                onClick = { selectedRole = r },
+                                onClick = {
+                                    selectedRole = r
+                                    if (compType == CompensationType.FIXED) {
+                                        switchCompType(CompensationType.FIXED, fixedSalaryPeriod, r)
+                                    }
+                                },
                                 label = { Text(r.labelEs) }
                             )
                         }
@@ -663,22 +812,51 @@ fun OwnerEditUserDialog(
                             }
                         }
                     }
-                }
-
-                Text("Tipo de Pago (Mutuamente Excluyente) *:", style = MaterialTheme.typography.labelLarge)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    CompensationType.entries.forEach { ct ->
-                        FilterChip(
-                            selected = compType == ct,
-                            onClick = { switchCompType(ct) },
-                            label = { Text(ct.labelEs) },
-                            modifier = Modifier.testTag("owner_edit_comp_${ct.name.lowercase()}")
-                        )
-                    }
+                    OutlinedTextField(
+                        value = rotatorsQuotaTxt,
+                        onValueChange = { rotatorsQuotaTxt = it.filter { c -> c.isDigit() }; localError = null },
+                        label = { Text("Cantidad Máxima de Usuarios Rotadores") },
+                        supportingText = { Text("Separado de la cuota de puestos/vendedores") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("owner_edit_admin_rotators_input")
+                    )
                 }
 
                 val isPctActive = compType == CompensationType.PERCENTAGE
                 val isFixedActive = compType == CompensationType.FIXED
+                val isBiweeklyActive = isFixedActive && fixedSalaryPeriod == FixedSalaryPeriod.BIWEEKLY
+
+                Text("Tipo de Pago (Mutuamente Excluyente) *:", style = MaterialTheme.typography.labelLarge)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    item {
+                        FilterChip(
+                            selected = isPctActive,
+                            onClick = { switchCompType(CompensationType.PERCENTAGE, FixedSalaryPeriod.STANDARD) },
+                            label = { Text(CompensationType.PERCENTAGE.labelEs) },
+                            modifier = Modifier.testTag("owner_edit_comp_percentage")
+                        )
+                    }
+                    item {
+                        FilterChip(
+                            selected = isFixedActive && !isBiweeklyActive,
+                            onClick = { switchCompType(CompensationType.FIXED, FixedSalaryPeriod.STANDARD) },
+                            label = {
+                                Text(
+                                    if (!usesPerDrawShifts) "Salario Fijo Mensual" else CompensationType.FIXED.labelEs
+                                )
+                            },
+                            modifier = Modifier.testTag("owner_edit_comp_fixed")
+                        )
+                    }
+                    item {
+                        FilterChip(
+                            selected = isBiweeklyActive,
+                            onClick = { switchCompType(CompensationType.FIXED, FixedSalaryPeriod.BIWEEKLY) },
+                            label = { Text(FixedSalaryPeriod.BIWEEKLY.labelEs) },
+                            modifier = Modifier.testTag("owner_edit_comp_biweekly")
+                        )
+                    }
+                }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -701,15 +879,163 @@ fun OwnerEditUserDialog(
                     )
                 }
 
-                Text(
-                    text = if (isFixedActive) "Salario Fijo por Sorteo (C$) *:" else "Salario Fijo por Sorteo (Bloqueado por Comisión %):",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (isFixedActive) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(value = s1Txt, onValueChange = { s1Txt = it.filter { c -> c.isDigit() || c == '.' }; localError = null }, enabled = isFixedActive, label = { Text("S1") }, modifier = Modifier.weight(1f).testTag("owner_edit_s1_input"), singleLine = true)
-                    OutlinedTextField(value = s2Txt, onValueChange = { s2Txt = it.filter { c -> c.isDigit() || c == '.' }; localError = null }, enabled = isFixedActive, label = { Text("S2") }, modifier = Modifier.weight(1f).testTag("owner_edit_s2_input"), singleLine = true)
-                    OutlinedTextField(value = s3Txt, onValueChange = { s3Txt = it.filter { c -> c.isDigit() || c == '.' }; localError = null }, enabled = isFixedActive, label = { Text("S3") }, modifier = Modifier.weight(1f).testTag("owner_edit_s3_input"), singleLine = true)
+                if (isBiweeklyActive) {
+                    val parsedBiweekly = biweeklySalaryTxt.toDoubleOrNull() ?: 0.0
+                    val dailyEquivPreview = if (parsedBiweekly > 0.0) {
+                        ((parsedBiweekly / 15.0) * 100.0).roundToLong() / 100.0
+                    } else 0.0
+                    OutlinedTextField(
+                        value = biweeklySalaryTxt,
+                        onValueChange = { applyBiweeklyFixedSalary(it) },
+                        enabled = true,
+                        label = { Text("Salario Fijo Quincenal (C$) *") },
+                        leadingIcon = { Icon(Icons.Default.Payments, contentDescription = null) },
+                        supportingText = {
+                            Text(
+                                if (usesPerDrawShifts) {
+                                    "Quincenal (15 días) • Equiv. diario: ${formatMoney(dailyEquivPreview)} • S1 30% / S2 30% / S3 40%"
+                                } else {
+                                    "Obligatorio (> C$ 0) • Monto quincenal (15 días) asignado al ${selectedRole.labelEs}"
+                                }
+                            )
+                        },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("owner_edit_biweekly_salary_input")
+                    )
+                    if (usesPerDrawShifts) {
+                        Text(
+                            text = "Jornada por Sorteo Equivalente (C$) — 30% / 30% / 40%:",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedTextField(
+                                value = s1Txt,
+                                onValueChange = {
+                                    val next = sanitizeDecimalInput(it)
+                                    s1Txt = next
+                                    syncSellerFixedSalaryFromShifts(next, s2Txt, s3Txt)
+                                    localError = null
+                                },
+                                label = { Text("S1 (30%)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(1f).testTag("owner_edit_s1_input"),
+                                singleLine = true
+                            )
+                            OutlinedTextField(
+                                value = s2Txt,
+                                onValueChange = {
+                                    val next = sanitizeDecimalInput(it)
+                                    s2Txt = next
+                                    syncSellerFixedSalaryFromShifts(s1Txt, next, s3Txt)
+                                    localError = null
+                                },
+                                label = { Text("S2 (30%)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(1f).testTag("owner_edit_s2_input"),
+                                singleLine = true
+                            )
+                            OutlinedTextField(
+                                value = s3Txt,
+                                onValueChange = {
+                                    val next = sanitizeDecimalInput(it)
+                                    s3Txt = next
+                                    syncSellerFixedSalaryFromShifts(s1Txt, s2Txt, next)
+                                    localError = null
+                                },
+                                label = { Text("S3 (40%)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(1f).testTag("owner_edit_s3_input"),
+                                singleLine = true
+                            )
+                        }
+                    }
+                } else if (usesPerDrawShifts) {
+                    OutlinedTextField(
+                        value = sellerFixedSalaryTxt,
+                        onValueChange = { applySellerFixedSalary(it) },
+                        enabled = isFixedActive,
+                        label = { Text("Salario Fijo (C$) *") },
+                        leadingIcon = { Icon(Icons.Default.Payments, contentDescription = null) },
+                        supportingText = {
+                            Text(
+                                if (isFixedActive) {
+                                    "Distribución automática: S1 30% • S2 30% • S3 40%"
+                                } else {
+                                    "Bloqueado por Comisión %"
+                                }
+                            )
+                        },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("owner_edit_seller_fixed_salary_input")
+                    )
+                    Text(
+                        text = if (isFixedActive) "Jornada por Sorteo (C$) — 30% / 30% / 40% *:" else "Salario Fijo por Sorteo (Bloqueado por Comisión %):",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (isFixedActive) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(
+                            value = s1Txt,
+                            onValueChange = {
+                                val next = sanitizeDecimalInput(it)
+                                s1Txt = next
+                                syncSellerFixedSalaryFromShifts(next, s2Txt, s3Txt)
+                                localError = null
+                            },
+                            enabled = isFixedActive,
+                            label = { Text("S1 (30%)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.weight(1f).testTag("owner_edit_s1_input"),
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = s2Txt,
+                            onValueChange = {
+                                val next = sanitizeDecimalInput(it)
+                                s2Txt = next
+                                syncSellerFixedSalaryFromShifts(s1Txt, next, s3Txt)
+                                localError = null
+                            },
+                            enabled = isFixedActive,
+                            label = { Text("S2 (30%)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.weight(1f).testTag("owner_edit_s2_input"),
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = s3Txt,
+                            onValueChange = {
+                                val next = sanitizeDecimalInput(it)
+                                s3Txt = next
+                                syncSellerFixedSalaryFromShifts(s1Txt, s2Txt, next)
+                                localError = null
+                            },
+                            enabled = isFixedActive,
+                            label = { Text("S3 (40%)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.weight(1f).testTag("owner_edit_s3_input"),
+                            singleLine = true
+                        )
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = monthlySalaryTxt,
+                        onValueChange = { monthlySalaryTxt = it.filter { c -> c.isDigit() || c == '.' }; localError = null },
+                        enabled = isFixedActive,
+                        label = { Text("Salario Mensual Fijo (C$) *") },
+                        supportingText = {
+                            Text(if (isFixedActive) "Obligatorio (> C$ 0) • Monto mensual" else "Bloqueado por Comisión %")
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("owner_edit_monthly_salary_input")
+                    )
                 }
 
                 OutlinedTextField(

@@ -63,8 +63,9 @@ object QrCodeUtility {
 
     /**
      * Generates a system-locked, pixel-exact pure black-on-white QR Bitmap for physical ticket
-     * printing. Each QR module is drawn with an identical integer pixel thickness (zero anti-aliasing,
-     * zero gray bleed, zero fractional scaling) centered inside [targetSizePx] x [targetSizePx].
+     * printing. Regardless of QR version or payload length (1 number vs 10+ numbers), the printed
+     * QR outer square is ALWAYS strictly [targetSizePx] x [targetSizePx] with crisp pure B&W
+     * nearest-neighbor module rendering (zero anti-aliasing, zero gray bleed, 100% uniform physical size).
      */
     fun generateImmutablePrintQrBitmap(
         content: String,
@@ -78,25 +79,15 @@ object QrCodeUtility {
         return runCatching {
             val mW = matrix.width.coerceAtLeast(1)
             val mH = matrix.height.coerceAtLeast(1)
-            val modulePx = (targetSizePx / maxOf(mW, mH)).coerceAtLeast(1)
-            val renderedW = mW * modulePx
-            val renderedH = mH * modulePx
-            val outSize = maxOf(targetSizePx, renderedW, renderedH)
-            val offsetX = (outSize - renderedW) / 2
-            val offsetY = (outSize - renderedH) / 2
-
+            val outSize = targetSizePx.coerceAtLeast(maxOf(mW, mH))
             val pixels = IntArray(outSize * outSize) { AndroidColor.WHITE }
-            for (my in 0 until mH) {
-                val baseY = offsetY + my * modulePx
-                for (mx in 0 until mW) {
+            for (y in 0 until outSize) {
+                val my = ((y.toLong() * mH.toLong()) / outSize.toLong()).toInt().coerceIn(0, mH - 1)
+                val rowOffset = y * outSize
+                for (x in 0 until outSize) {
+                    val mx = ((x.toLong() * mW.toLong()) / outSize.toLong()).toInt().coerceIn(0, mW - 1)
                     if (matrix.get(mx, my)) {
-                        val baseX = offsetX + mx * modulePx
-                        for (dy in 0 until modulePx) {
-                            val rowOffset = (baseY + dy) * outSize + baseX
-                            for (dx in 0 until modulePx) {
-                                pixels[rowOffset + dx] = AndroidColor.BLACK
-                            }
-                        }
+                        pixels[rowOffset + x] = AndroidColor.BLACK
                     }
                 }
             }
@@ -108,7 +99,7 @@ object QrCodeUtility {
 
     /**
      * Draws a razor-sharp pure-vector QR code directly onto a Canvas (ideal for Android PdfDocument
-     * System Print) with immutable pure black modules on pure white background.
+     * System Print) with immutable pure black modules on pure white background filling exact [destRect].
      */
     fun drawVectorQrOnCanvas(
         canvas: Canvas,
@@ -187,16 +178,69 @@ object QrCodeUtility {
 
     /**
      * Decodes a QR code from the grayscale Y-plane bytes of a CameraX YUV_420_888 frame.
+     * Properly handles padded [rowStride] > [width] and [pixelStride] > 1 so Android camera HAL
+     * stride padding never skews scanlines, and executes a fast multi-pass decode (center ROI first,
+     * then full frame, Hybrid + GlobalHistogram + inverted fallback) for instant consecutive scans.
      */
     fun decodeQrFromYPlane(
         yBytes: ByteArray,
         width: Int,
-        height: Int
+        height: Int,
+        rowStride: Int = width,
+        pixelStride: Int = 1,
+        reusableReader: MultiFormatReader? = null
     ): String? {
-        if (width <= 0 || height <= 0 || yBytes.size < width * height) return null
-        val reader = MultiFormatReader().apply { setHints(decodeHints) }
-        val source = PlanarYUVLuminanceSource(
-            yBytes,
+        if (width <= 0 || height <= 0 || yBytes.isEmpty()) return null
+        val packedY: ByteArray = if (rowStride == width && pixelStride == 1 && yBytes.size >= width * height) {
+            yBytes
+        } else {
+            val out = ByteArray(width * height)
+            val safeRowStride = rowStride.coerceAtLeast(width)
+            val safePixelStride = pixelStride.coerceAtLeast(1)
+            for (row in 0 until height) {
+                val srcRowOffset = row * safeRowStride
+                val dstRowOffset = row * width
+                if (srcRowOffset >= yBytes.size) break
+                if (safePixelStride == 1) {
+                    val copyLen = minOf(width, yBytes.size - srcRowOffset)
+                    if (copyLen > 0) {
+                        System.arraycopy(yBytes, srcRowOffset, out, dstRowOffset, copyLen)
+                    }
+                } else {
+                    for (col in 0 until width) {
+                        val srcIdx = srcRowOffset + col * safePixelStride
+                        if (srcIdx >= yBytes.size) break
+                        out[dstRowOffset + col] = yBytes[srcIdx]
+                    }
+                }
+            }
+            out
+        }
+
+        val reader = reusableReader ?: MultiFormatReader().apply { setHints(decodeHints) }
+
+        // Pass 1: Center ROI crop (~76% matching viewfinder guide) — fast & avoids surrounding ticket text clutter
+        val cropSize = (minOf(width, height) * 0.78f).toInt().coerceIn(64, minOf(width, height))
+        val cropLeft = ((width - cropSize) / 2).coerceAtLeast(0)
+        val cropTop = ((height - cropSize) / 2).coerceAtLeast(0)
+        val centerSource = PlanarYUVLuminanceSource(
+            packedY,
+            width,
+            height,
+            cropLeft,
+            cropTop,
+            cropSize,
+            cropSize,
+            false
+        )
+        reader.reset()
+        runCatching {
+            return reader.decodeWithState(BinaryBitmap(HybridBinarizer(centerSource))).text
+        }
+
+        // Pass 2: Full frame with HybridBinarizer — catches off-center or very close QR tickets
+        val fullSource = PlanarYUVLuminanceSource(
+            packedY,
             width,
             height,
             0,
@@ -205,13 +249,29 @@ object QrCodeUtility {
             height,
             false
         )
-        runCatching {
-            return reader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text
-        }
         reader.reset()
         runCatching {
-            return reader.decodeWithState(BinaryBitmap(GlobalHistogramBinarizer(source))).text
+            return reader.decodeWithState(BinaryBitmap(HybridBinarizer(fullSource))).text
         }
+
+        // Pass 3: Center ROI with GlobalHistogramBinarizer — handles thermal paper glare / uneven light
+        reader.reset()
+        runCatching {
+            return reader.decodeWithState(BinaryBitmap(GlobalHistogramBinarizer(centerSource))).text
+        }
+
+        // Pass 4: Full frame with GlobalHistogramBinarizer
+        reader.reset()
+        runCatching {
+            return reader.decodeWithState(BinaryBitmap(GlobalHistogramBinarizer(fullSource))).text
+        }
+
+        // Pass 5: Inverted center ROI (handles white-on-dark QR codes displayed on phone screens)
+        reader.reset()
+        runCatching {
+            return reader.decodeWithState(BinaryBitmap(HybridBinarizer(centerSource.invert()))).text
+        }
+
         return null
     }
 

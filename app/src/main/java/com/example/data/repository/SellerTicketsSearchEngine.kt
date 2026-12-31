@@ -88,18 +88,25 @@ data class SellerTicketsSearchResult(
 
 object SellerTicketsSearchEngine {
 
+    private val dayKeyFormatter = ThreadLocal.withInitial { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
+    private val displayDateFormatter = ThreadLocal.withInitial { SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()) }
+    private val displayTimeFormatter = ThreadLocal.withInitial { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+
     fun dayKeyOf(epochMillis: Long, timeZone: TimeZone = TimeZone.getDefault()): String {
-        val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { this.timeZone = timeZone }
+        val fmt = dayKeyFormatter.get()!!
+        if (fmt.timeZone.id != timeZone.id) fmt.timeZone = timeZone
         return fmt.format(Date(epochMillis))
     }
 
     fun displayDateOf(epochMillis: Long, timeZone: TimeZone = TimeZone.getDefault()): String {
-        val fmt = SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()).apply { this.timeZone = timeZone }
+        val fmt = displayDateFormatter.get()!!
+        if (fmt.timeZone.id != timeZone.id) fmt.timeZone = timeZone
         return fmt.format(Date(epochMillis))
     }
 
     fun displayTimeOf(epochMillis: Long, timeZone: TimeZone = TimeZone.getDefault()): String {
-        val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).apply { this.timeZone = timeZone }
+        val fmt = displayTimeFormatter.get()!!
+        if (fmt.timeZone.id != timeZone.id) fmt.timeZone = timeZone
         return fmt.format(Date(epochMillis))
     }
 
@@ -183,7 +190,8 @@ object SellerTicketsSearchEngine {
         val matchingLines = allTenantTickets.filter { t ->
             val matchesBooth = t.boothId == booth.id ||
                 (targetBoothCode.isNotBlank() && t.boothCode.equals(targetBoothCode, ignoreCase = true))
-            matchesBooth &&
+            !t.isPosDraft &&
+                matchesBooth &&
                 t.drawId == draw.id &&
                 dayKeyOf(t.createdAt, timeZone) == targetDateKey
         }

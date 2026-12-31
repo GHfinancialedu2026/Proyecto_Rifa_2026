@@ -27,6 +27,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.data.local.*
@@ -34,6 +35,8 @@ import com.example.data.repository.DailyDrawRegistryBuilder
 import com.example.data.repository.DrawLiveStatus
 import com.example.data.repository.DynamicBoothCapCalculator
 import com.example.data.repository.RestrictedNumberValidator
+import com.example.data.repository.RotatorAssignmentEngine
+import com.example.security.SecurityConstants
 import com.example.ui.components.*
 import com.example.ui.theme.*
 import com.example.viewmodel.MainUiState
@@ -41,7 +44,10 @@ import com.example.viewmodel.MainViewModel
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import kotlinx.coroutines.delay
+import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.abs
+import kotlin.math.roundToLong
 
 @Composable
 fun OperationsAndUsersScreen(
@@ -52,18 +58,29 @@ fun OperationsAndUsersScreen(
     val isOwner = actor.roleEnum == UserRole.OWNER
     val isExecutive = actor.roleEnum.isExecutive
     val isAdmin = actor.roleEnum == UserRole.ADMINISTRATOR
+    val isCommissionAdmin = isAdmin && actor.compEnum == CompensationType.PERCENTAGE
     val canManageDraws = isExecutive || (isAdmin && actor.isExternalRental)
 
     // Dynamic tabs: Management/Owner get Winning Numbers ("Ganadores") left of "Usuarios";
-    // Administrators get the Notifications panel ("Avisos") for Owner draw modifications & seller connectivity alerts.
+    // Administrators & Executives get "Rollos" (paper roll inventory & consumption),
+    // Commission Administrators get "Utilería" (operating supplies & expense vs commission comparison),
+    // and Admins get "Avisos".
     val unreadAdminNotifs = if (isAdmin) uiState.totalAdminUnreadNotificationsCount else 0
-    val visibleTabs = remember(isExecutive, isAdmin, canManageDraws, unreadAdminNotifs) {
+    val paperRollEmergencyCount = uiState.activePaperRollEmergencyAlerts.size
+    val visibleTabs = remember(isExecutive, isAdmin, isCommissionAdmin, canManageDraws, unreadAdminNotifs, paperRollEmergencyCount) {
         buildList {
             if (isExecutive) add(5 to "Ganadores")
             if (isExecutive) add(7 to "Ventas Int.")
             add(0 to "Usuarios")
+            if (isExecutive) add(11 to "Alta Vend./Rot.")
+            if (isExecutive) add(12 to "Faltas Admin/Caja")
             if (isExecutive) add(4 to "Admins")
             add(1 to "Puestos")
+            if (isAdmin) add(10 to "Rotadores")
+            if (isAdmin || isExecutive) {
+                add(8 to if (paperRollEmergencyCount > 0) "Rollos ($paperRollEmergencyCount!)" else "Rollos")
+            }
+            if (isCommissionAdmin) add(9 to "Utilería")
             if (canManageDraws) add(2 to "Sorteos")
             if (isExecutive) add(3 to "Rifas")
             if (isAdmin) add(6 to if (unreadAdminNotifs > 0) "Avisos ($unreadAdminNotifs)" else "Avisos")
@@ -97,6 +114,11 @@ fun OperationsAndUsersScreen(
             viewModel.syncDailyDrawRegistry(clockTick)
         }
     }
+    LaunchedEffect(subTab, uiState.activeTenantId, clockTick / 60_000L) {
+        if (subTab == 1 || subTab == 10) {
+            viewModel.syncRotatorAssignmentsLifecycle(clockTick)
+        }
+    }
 
     // Dialog triggers
     var showCreateUserDialog by remember { mutableStateOf(false) }
@@ -117,11 +139,21 @@ fun OperationsAndUsersScreen(
     var pendingOwner2FaDeleteUser by remember { mutableStateOf<UserEntity?>(null) }
     var pendingOwner2FaOfflineToggle by remember { mutableStateOf<Pair<UserEntity, Boolean>?>(null) }
     var expandingLimitBooth by remember { mutableStateOf<BoothEntity?>(null) }
+    var assigningRotatorBooth by remember { mutableStateOf<BoothEntity?>(null) }
+    var assigningBoothToRotator by remember { mutableStateOf<UserEntity?>(null) }
+    var inspectingRotatorReportBooth by remember { mutableStateOf<BoothEntity?>(null) }
     var inspectingBoothHistory by remember { mutableStateOf<BoothEntity?>(null) }
     var declaringWinnerDraw by remember { mutableStateOf<DrawEntity?>(null) }
 
     val baseUsers = remember(isExecutive, uiState.users, uiState.scopedUsers) {
         if (isExecutive) uiState.users else uiState.scopedUsers
+    }
+    val duplicateCedulaGroups = remember(isExecutive, uiState.users) {
+        if (!isExecutive) emptyMap()
+        else uiState.users
+            .filter { it.idNumber.isNotBlank() }
+            .groupBy { u -> u.idNumber.filter { it.isLetterOrDigit() }.uppercase(Locale.US) }
+            .filter { (key, group) -> key.isNotEmpty() && group.size > 1 }
     }
     val visibleUsers = remember(baseUsers, userSearch, roleFilter, classificationFilter) {
         baseUsers.filter { u ->
@@ -131,6 +163,7 @@ fun OperationsAndUsersScreen(
                     u.fullName.contains(userSearch, ignoreCase = true) ||
                     u.username.contains(userSearch, ignoreCase = true) ||
                     u.idNumber.contains(userSearch, ignoreCase = true) ||
+                    u.whatsappContact.contains(userSearch, ignoreCase = true) ||
                     u.assignedRaffleName.contains(userSearch, ignoreCase = true) ||
                     u.assignedBoothName.contains(userSearch, ignoreCase = true))
         }
@@ -140,103 +173,111 @@ fun OperationsAndUsersScreen(
         src.filter { b -> classificationFilter == null || b.isExternalRental == classificationFilter }
     }
 
+    val opsSubmenuItems = remember(visibleTabs, unreadAdminNotifs, paperRollEmergencyCount) {
+        visibleTabs.map { (tabId, label) ->
+            val tag = when (tabId) {
+                5 -> "ops_tab_winners"
+                7 -> "ops_tab_internal_sales"
+                0 -> "ops_tab_users"
+                1 -> "ops_tab_booths"
+                2 -> "ops_tab_draws"
+                4 -> "ops_tab_admins"
+                6 -> "ops_tab_admin_notifications"
+                8 -> "ops_tab_paper_rolls"
+                9 -> "ops_tab_utileria"
+                10 -> "ops_tab_rotators"
+                11 -> "ops_tab_mgmt_assign_seller"
+                12 -> "ops_tab_mgmt_staff_absences"
+                else -> "ops_tab_raffles"
+            }
+            val tabIcon = when (tabId) {
+                5 -> Icons.Default.EmojiEvents
+                7 -> Icons.Default.ReceiptLong
+                0 -> Icons.Default.People
+                1 -> Icons.Default.Storefront
+                2 -> Icons.Default.ConfirmationNumber
+                4 -> Icons.Default.AdminPanelSettings
+                6 -> if (unreadAdminNotifs > 0) Icons.Default.NotificationsActive else Icons.Default.Notifications
+                8 -> if (paperRollEmergencyCount > 0) Icons.Default.WarningAmber else Icons.Default.Inventory2
+                9 -> Icons.Default.Build
+                10 -> Icons.Default.SwapHoriz
+                11 -> Icons.Default.PersonAddAlt1
+                12 -> Icons.Default.EventBusy
+                else -> Icons.Default.WorkspacePremium
+            }
+            SubmenuNavItem(
+                key = tabId.toString(),
+                label = label,
+                icon = tabIcon,
+                testTag = tag
+            )
+        }
+    }
+
+    DockableSubmenuLayout(
+        screenKey = "operations",
+        screenTitle = "Gestión",
+        items = opsSubmenuItems,
+        selectedKey = subTab.toString(),
+        onSelect = { key -> subTab = key.toIntOrNull() ?: defaultTab }
+    ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        item {
-            if (visibleTabs.size <= 4) {
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    visibleTabs.forEachIndexed { idx, (tabId, label) ->
-                        val tag = when (tabId) {
-                            5 -> "ops_tab_winners"
-                            7 -> "ops_tab_internal_sales"
-                            0 -> "ops_tab_users"
-                            1 -> "ops_tab_booths"
-                            2 -> "ops_tab_draws"
-                            4 -> "ops_tab_admins"
-                            6 -> "ops_tab_admin_notifications"
-                            else -> "ops_tab_raffles"
-                        }
-                        SegmentedButton(
-                            selected = subTab == tabId,
-                            onClick = { subTab = tabId },
-                            shape = SegmentedButtonDefaults.itemShape(idx, visibleTabs.size),
-                            modifier = Modifier.testTag(tag)
-                        ) { Text(label, maxLines = 1) }
-                    }
-                }
-            } else {
-                LazyRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(visibleTabs, key = { it.first }) { (tabId, label) ->
-                        val tag = when (tabId) {
-                            5 -> "ops_tab_winners"
-                            7 -> "ops_tab_internal_sales"
-                            0 -> "ops_tab_users"
-                            1 -> "ops_tab_booths"
-                            2 -> "ops_tab_draws"
-                            4 -> "ops_tab_admins"
-                            6 -> "ops_tab_admin_notifications"
-                            else -> "ops_tab_raffles"
-                        }
-                        val tabIcon = when (tabId) {
-                            5 -> Icons.Default.EmojiEvents
-                            7 -> Icons.Default.ReceiptLong
-                            0 -> Icons.Default.People
-                            1 -> Icons.Default.Storefront
-                            2 -> Icons.Default.ConfirmationNumber
-                            4 -> Icons.Default.AdminPanelSettings
-                            6 -> if (unreadAdminNotifs > 0) Icons.Default.NotificationsActive else Icons.Default.Notifications
-                            else -> Icons.Default.WorkspacePremium
-                        }
-                        FilterChip(
-                            selected = subTab == tabId,
-                            onClick = { subTab = tabId },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = tabIcon,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            },
-                            label = { Text(label, maxLines = 1) },
-                            modifier = Modifier.heightIn(min = 48.dp).testTag(tag)
-                        )
-                    }
-                }
-            }
-        }
 
-        // Actionable Unread Draw-Modification Notification Banner for Administrators
+        // Actionable Unread Draw-Modification Notification Banner for Administrators (non-critical change notice)
         if (isAdmin && unreadAdminNotifs > 0 && subTab != 6) {
             item(key = "admin_unread_draw_mod_banner") {
-                ElevatedCard(
+                val noticeHeader = notificationHeaderColor(SystemNotificationKind.CHANGE_MODIFICATION)
+                val onNoticeHeader = panelHeaderContentColor(noticeHeader)
+                Card(
                     onClick = { subTab = 6 },
-                    colors = CardDefaults.elevatedCardColors(
-                        containerColor = RiskAmberContainer.copy(alpha = 0.85f)
+                    colors = CardDefaults.cardColors(
+                        containerColor = notificationBodyTintColor(SystemNotificationKind.CHANGE_MODIFICATION)
                     ),
+                    border = BorderStroke(1.8.dp, noticeHeader),
                     shape = MaterialTheme.shapes.medium,
+                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("admin_unread_notifications_banner")
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.NotificationsActive,
-                            contentDescription = "Notificaciones sin leer",
-                            tint = RiskAmber
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(noticeHeader)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.NotificationsActive,
+                                contentDescription = "Notificaciones sin leer",
+                                tint = onNoticeHeader,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "AVISO DE SORTEO MODIFICADO ($unreadAdminNotifs)",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = onNoticeHeader,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(
+                                imageVector = Icons.Default.ChevronRight,
+                                contentDescription = "Abrir avisos",
+                                tint = onNoticeHeader
+                            )
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
                             Text(
                                 text = "Tiene $unreadAdminNotifs aviso(s) de sorteo modificado por el Dueño",
                                 style = MaterialTheme.typography.titleSmall,
@@ -249,17 +290,95 @@ fun OperationsAndUsersScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Icon(
-                            imageVector = Icons.Default.ChevronRight,
-                            contentDescription = "Abrir avisos",
-                            tint = RiskAmber
+                    }
+                }
+            }
+        }
+
+        // Immediate Emergency Banner for Paper Roll Restock (Alert -> Rosa suave header + matching border)
+        if ((isAdmin || isExecutive) && paperRollEmergencyCount > 0 && subTab != 8) {
+            item(key = "admin_paper_roll_emergency_banner") {
+                val alertHeader = notificationHeaderColor(SystemNotificationKind.ALERT)
+                val onAlertHeader = panelHeaderContentColor(alertHeader)
+                Card(
+                    onClick = { subTab = 8 },
+                    colors = CardDefaults.cardColors(
+                        containerColor = notificationBodyTintColor(SystemNotificationKind.ALERT)
+                    ),
+                    border = BorderStroke(1.9.dp, alertHeader),
+                    shape = MaterialTheme.shapes.medium,
+                    elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("admin_paper_roll_emergency_banner")
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(alertHeader)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.WarningAmber,
+                                contentDescription = "Emergencia de rollos de papel",
+                                tint = onAlertHeader,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "ALERTA: ¡EMERGENCIA DE PAPEL! ($paperRollEmergencyCount puesto${if (paperRollEmergencyCount == 1) "" else "s"})",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = onAlertHeader,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(
+                                imageVector = Icons.Default.ChevronRight,
+                                contentDescription = "Abrir control de rollos",
+                                tint = onAlertHeader
+                            )
+                        }
+                        Text(
+                            text = "Toque para ver consumo en cm y abastecer nuevos rollos sin detener ventas.",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
                         )
                     }
                 }
             }
         }
 
-        if (subTab == 6 && isAdmin) {
+        if (subTab == 10 && isAdmin) {
+            val effectiveTz = TimeZone.getTimeZone(uiState.authoritativeTimeZoneId)
+            adminRotatorsManagementItems(
+                uiState = uiState,
+                admin = actor,
+                adminBooths = visibleBooths,
+                serverNowMillis = clockTick,
+                timeZone = effectiveTz,
+                onSelectRotatorToAssign = { assigningBoothToRotator = it },
+                onCancelAssignment = { viewModel.cancelRotatorBoothAssignment(it) },
+                onInspectBoothRotatorReport = { inspectingRotatorReportBooth = it }
+            )
+        } else if (subTab == 8 && (isAdmin || isExecutive)) {
+            adminPaperRollsItems(
+                uiState = uiState,
+                viewModel = viewModel,
+                booths = visibleBooths
+            )
+        } else if (subTab == 9 && isCommissionAdmin) {
+            adminUtileriaItems(
+                uiState = uiState,
+                viewModel = viewModel,
+                actor = actor,
+                booths = visibleBooths,
+                serverNowMillis = clockTick
+            )
+        } else if (subTab == 6 && isAdmin) {
             adminDrawNotificationsItems(
                 uiState = uiState,
                 viewModel = viewModel,
@@ -278,6 +397,16 @@ fun OperationsAndUsersScreen(
                 actor = actor,
                 serverNowMillis = clockTick
             )
+        } else if (subTab == 11 && isExecutive) {
+            managementCreateAssignSellerRotatorItems(
+                uiState = uiState,
+                viewModel = viewModel
+            )
+        } else if (subTab == 12 && isExecutive) {
+            managementStaffAbsencesItems(
+                uiState = uiState,
+                viewModel = viewModel
+            )
         } else if (subTab == 0) {
             // Centralized Administration Panel (Management & Owner) / Admin Seller Directory
             item {
@@ -285,8 +414,9 @@ fun OperationsAndUsersScreen(
                     title = if (isExecutive) "Panel Centralizado de Administración" else "Mis Vendedores y Rotadores",
                     subtitle = when {
                         isAdmin -> {
-                            val used = uiState.scopedUsers.count { (it.administratorId == actor.id || it.createdByUserId == actor.id) && it.roleEnum.isStandardSeller }
-                            "Sus usuarios heredan su clasificación • ID Admin: ${actor.id.take(8).uppercase()} • Cuota 1:1: $used/${actor.maxBoothQuota}"
+                            val usedSellers = uiState.scopedUsers.count { (it.administratorId == actor.id || it.createdByUserId == actor.id) && it.roleEnum == UserRole.SELLER }
+                            val usedRotators = uiState.scopedUsers.count { (it.administratorId == actor.id || it.createdByUserId == actor.id) && it.roleEnum == UserRole.ROTATOR }
+                            "Sus usuarios heredan su clasificación • ID Admin: ${actor.id.take(8).uppercase()} • Vendedores: $usedSellers/${actor.maxBoothQuota} • Rotadores: $usedRotators/${actor.maxRotatorsQuota}"
                         }
                         isOwner -> "Control global Dueño • Consulta de perfiles, ganancias por bloque y edición/eliminación 2FA"
                         else -> "Gerencia: creación y consulta de perfiles y ganancias • Edición exclusiva del Dueño (2FA)"
@@ -294,9 +424,10 @@ fun OperationsAndUsersScreen(
                     action = {
                         Button(
                             onClick = { showCreateUserDialog = true },
+                            colors = createActionButtonColors(),
                             modifier = Modifier.testTag("open_create_user_btn")
                         ) {
-                            Icon(Icons.Default.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Nuevo")
                         }
@@ -357,6 +488,49 @@ fun OperationsAndUsersScreen(
                         onSelectBlock = { earningsBlock = it },
                         onInspectUser = { inspectingUser = it }
                     )
+                }
+            }
+
+            if (isExecutive && duplicateCedulaGroups.isNotEmpty()) {
+                item(key = "duplicate_cedula_alert") {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("duplicate_cedula_alert_banner"),
+                        shape = RoundedCornerShape(12.dp),
+                        color = RiskRedContainer,
+                        border = BorderStroke(1.5.dp, RiskRed)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = "Alerta de cédulas duplicadas",
+                                tint = RiskRed,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "Alerta: se detectaron ${duplicateCedulaGroups.size} número(s) de cédula duplicados",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = RiskRed
+                                )
+                                duplicateCedulaGroups.values.forEach { group ->
+                                    val sampleId = group.first().idNumber.trim()
+                                    val usersTxt = group.joinToString(", ") { "@${it.username} (${it.fullName})" }
+                                    Text(
+                                        text = "Cédula $sampleId: $usersTxt",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = RiskRed
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -429,43 +603,88 @@ fun OperationsAndUsersScreen(
             }
 
             items(visibleUsers, key = { it.id }) { target ->
-                ElevatedCard(
+                val normTargetCedula = target.idNumber.filter { it.isLetterOrDigit() }.uppercase(Locale.US)
+                val isDuplicateCedula = isExecutive && normTargetCedula.isNotEmpty() && duplicateCedulaGroups.containsKey(normTargetCedula)
+                val userHeaderColor = if (!target.isActive || isDuplicateCedula) RiskRed else MaterialTheme.colorScheme.primary
+                val userOnHeader = panelHeaderContentColor(userHeaderColor)
+                Card(
                     onClick = { inspectingUser = target },
+                    shape = MaterialTheme.shapes.medium,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.7.dp, userHeaderColor),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
                     modifier = Modifier.fillMaxWidth().testTag("user_card_${target.username}")
                 ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(userHeaderColor)
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.Top
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Text(target.fullName, style = MaterialTheme.typography.titleMedium)
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    "@${target.username} • Cédula: ${target.idNumber.ifBlank { "N/A" }} • ${if (target.isActive) "Activo" else "SUSPENDIDO"}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (target.isActive) RiskGreen else RiskRed
+                                    text = target.fullName,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = userOnHeader,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    "Creado: ${formatTimestampEs(target.createdAt)} • Pago: ${target.compEnum.labelEs}",
+                                    "@${target.username} • Cédula: ${target.idNumber.ifBlank { "N/A" }}${if (isDuplicateCedula) " (DUPLICADA)" else ""} • ${if (target.isActive) "Activo" else "SUSPENDIDO"}",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = userOnHeader.copy(alpha = 0.88f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (target.whatsappContact.isNotBlank()) {
+                                    Text(
+                                        "WhatsApp: ${target.whatsappContact}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = userOnHeader.copy(alpha = 0.9f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Surface(
+                                color = userOnHeader.copy(alpha = 0.18f),
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, userOnHeader.copy(alpha = 0.35f))
+                            ) {
+                                Text(
+                                    text = target.roleEnum.labelEs,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = userOnHeader,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                                 )
                             }
-                            Column(
-                                horizontalAlignment = Alignment.End,
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                        }
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                RoleChip(role = target.roleEnum, isExternal = target.isExternalRental)
+                                Text(
+                                    "Creado: ${formatTimestampEs(target.createdAt)} • Pago: ${target.compensationDisplayLabel}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f)
+                                )
                                 ClassificationBadge(
                                     isExternal = target.isExternalRental,
                                     companyName = target.externalCompanyName
                                 )
                             }
-                        }
 
                         // Metadata details (Mutually Exclusive Compensation + Inherited Official Raffle)
                         val meta = buildList {
@@ -474,13 +693,24 @@ fun OperationsAndUsersScreen(
                             }
                             if (target.roleEnum == UserRole.ADMINISTRATOR) {
                                 val boothCnt = uiState.booths.count { it.adminId == target.id }
-                                add("Puestos: $boothCnt/${target.maxBoothQuota}")
+                                val rotatorCnt = uiState.users.count { (it.administratorId == target.id || it.createdByUserId == target.id) && it.roleEnum == UserRole.ROTATOR }
+                                add("Puestos/Vendedores: $boothCnt/${target.maxBoothQuota}")
+                                add("Rotadores: $rotatorCnt/${target.maxRotatorsQuota}")
                                 add("Gastos Op: ${target.operationalExpensePct}%")
                             }
                             if (target.compEnum == CompensationType.PERCENTAGE) {
                                 add("Comisión: ${target.commissionPct}%")
-                            } else {
+                            } else if (target.isBiweeklyFixedSalary) {
+                                if (target.roleEnum.isStandardSeller) {
+                                    add("Fijo Quincenal: ${formatMoney(target.biweeklyFixedSalary)} (Diario: ${formatMoney(target.dailyWage)} • S1:${formatSalaryFieldValue(target.shift1Wage)}/S2:${formatSalaryFieldValue(target.shift2Wage)}/S3:${formatSalaryFieldValue(target.shift3Wage)})")
+                                } else {
+                                    add("Salario Fijo Quincenal: ${formatMoney(target.biweeklyFixedSalary)}")
+                                }
+                            } else if (target.roleEnum.isStandardSeller) {
                                 add("Fijo: C$ ${target.dailyWage.toInt()} (T1:${target.shift1Wage.toInt()}/T2:${target.shift2Wage.toInt()}/T3:${target.shift3Wage.toInt()})")
+                            } else {
+                                val monthlyDisp = if (target.monthlyFixedSalary > 0.0) target.monthlyFixedSalary else (target.dailyWage * 30.0)
+                                add("Salario Mensual Fijo: ${formatMoney(monthlyDisp)}")
                             }
                             if (target.roleEnum.isStandardSeller && target.administratorId.isNotBlank()) {
                                 add("Admin ID: ${target.administratorId.take(8).uppercase()}")
@@ -558,9 +788,14 @@ fun OperationsAndUsersScreen(
                             if (target.roleEnum != UserRole.OWNER && (isExecutive || isAdmin)) {
                                 OutlinedButton(
                                     onClick = { viewModel.toggleUserAccess(target, !target.isActive) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                                     modifier = Modifier.weight(1f).testTag("toggle_access_${target.username}")
                                 ) {
-                                    Text(if (target.isActive) "Revocar" else "Activar")
+                                    Text(
+                                        text = if (target.isActive) "Suspender" else "Activar",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
 
@@ -596,37 +831,12 @@ fun OperationsAndUsersScreen(
                                 }
                             }
                         }
+                        }
                     }
                 }
             }
         } else if (subTab == 1) {
             // Booths (Puestos de Venta): Administrator-Exclusive Creation & Configuration; Management/Owner Supervise & Delete
-            item {
-                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Impresión Física Global de Boletos", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                if (uiState.systemPrefs.globalPhysicalPrintEnabled)
-                                    "Activa en terminales habilitados"
-                                else "Papel Cero: Solo recibo digital, QR y WhatsApp",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = uiState.systemPrefs.globalPhysicalPrintEnabled,
-                            onCheckedChange = { viewModel.toggleGlobalPhysicalPrint(it) },
-                            modifier = Modifier.testTag("global_print_toggle_switch")
-                        )
-                    }
-                }
-            }
-
             item {
                 SectionHeader(
                     title = "Puestos de Venta (${visibleBooths.size})",
@@ -658,9 +868,10 @@ fun OperationsAndUsersScreen(
                                         editingBooth = null
                                         showCreateBoothDialog = true
                                     },
+                                    colors = createActionButtonColors(),
                                     modifier = Modifier.testTag("open_create_booth_btn")
                                 ) {
-                                    Icon(Icons.Default.AddBusiness, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
                                     Text("Puesto")
                                 }
@@ -727,13 +938,9 @@ fun OperationsAndUsersScreen(
                 val sellerName = lookupUsers.firstOrNull { it.id == booth.assignedSellerId }?.fullName ?: "Sin asignar"
                 val adminOwner = lookupUsers.firstOrNull { it.id == booth.adminId }
                 val boothSales = lookupTickets.filter { !it.isVoided && it.boothId == booth.id }.sumOf { it.amount }
-                val associatedDrawNames = lookupDraws
-                    .filter { it.id in booth.permittedDrawIds }
-                    .joinToString(", ") { d ->
-                        val localCap = booth.localSalesCapForDraw(d.id)
-                        "${d.name} (${formatMoney(localCap)})"
-                    }
-                    .ifBlank { "${booth.permittedDrawIds.size} sorteos" }
+                val permittedDraws = remember(lookupDraws, booth.permittedDrawIds) {
+                    lookupDraws.filter { it.id in booth.permittedDrawIds }
+                }
 
                 ElevatedCard(modifier = Modifier.fillMaxWidth().testTag("booth_card_${booth.id}")) {
                     Column(
@@ -863,126 +1070,445 @@ fun OperationsAndUsersScreen(
                             }
                         }
                         Text(
-                            text = "Topes de Premio Local por Sorteo: $associatedDrawNames",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = "Régimen: ${booth.salesRegimeEnum.labelEs} • Impresión Física: ${if (booth.physicalPrintEnabled) "ON" else "OFF"}",
+                            text = "Régimen: ${booth.salesRegimeEnum.labelEs} • Impresión Física: ${if (booth.physicalPrintEnabled) "Activa" else "Inactiva"} • Impresión QR: ${if (booth.qrPrintEnabled) "Activa (3×3 cm fijo)" else "Desactivada"} • Nombre Rifa: ${if (booth.raffleNamePrintEnabled) "Impreso" else "Oculto"}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
 
-                        if (booth.capModeEnum == CapMode.DYNAMIC) {
-                            val dynamicEvaluations = remember(booth, lookupDraws, uiState.finishedDrawRecords) {
+                        val dynamicEvaluations = remember(booth, lookupDraws, uiState.finishedDrawRecords) {
+                            if (booth.capModeEnum == CapMode.DYNAMIC) {
                                 DynamicBoothCapCalculator.computeDynamicLimitsForBooth(
                                     booth = booth,
                                     tenantDraws = lookupDraws,
                                     finishedRecords = uiState.finishedDrawRecords
                                 )
+                            } else {
+                                emptyMap()
                             }
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
-                                border = BorderStroke(1.dp, ImperialTeal.copy(alpha = 0.35f)),
-                                modifier = Modifier.fillMaxWidth()
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f),
+                            border = BorderStroke(1.dp, ImperialTeal.copy(alpha = 0.30f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("booth_draws_caps_summary_${booth.id}")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Column(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
+                                Text(
+                                    text = "Sorteos y Tope Máximo de Premio",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = ImperialTeal
+                                )
+                                if (permittedDraws.isEmpty()) {
                                     Text(
-                                        text = "Tope Dinámico Automático (Validación diaria • Promedio últimos 3 sorteos del mismo nombre • Mín. C$ 5,000)",
+                                        text = "Sin sorteos asignados",
                                         style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = ImperialTeal
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
-                                    if (dynamicEvaluations.isEmpty()) {
-                                        Text(
-                                            text = "Sin sorteos locales asociados para calcular.",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    } else {
-                                        dynamicEvaluations.values.forEach { eval ->
-                                            val activeLocalCap = booth.localSalesCapForDraw(eval.drawId)
-                                            val hasTempOverride = booth.isLimitTemporary &&
-                                                abs(activeLocalCap - eval.adjustedDynamicCap) > 0.01
-                                            val sampleLabel = if (eval.sampleCount > 0) {
-                                                "Últ. ${eval.sampleCount}: suma ${formatMoney(eval.sumOfLastDraws)} • prom. ${formatMoney(eval.averageAmount)}"
-                                            } else {
-                                                "Sin historial previo (mínimo aplicado)"
-                                            }
+                                } else {
+                                    permittedDraws.forEach { d ->
+                                        val eval = dynamicEvaluations[d.id]
+                                        val activeLocalCap = booth.localSalesCapForDraw(d.id)
+                                        val hasTempOverride = eval != null &&
+                                            booth.isLimitTemporary &&
+                                            abs(activeLocalCap - eval.adjustedDynamicCap) > 0.01
+                                        val effectiveCap = when {
+                                            eval == null -> activeLocalCap
+                                            hasTempOverride -> activeLocalCap
+                                            else -> eval.adjustedDynamicCap
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
                                             Text(
-                                                text = if (hasTempOverride) {
-                                                    "• ${eval.drawName}: Tope Temporal ${formatMoney(activeLocalCap)} (Dinámico base: ${formatMoney(eval.adjustedDynamicCap)})"
-                                                } else {
-                                                    "• ${eval.drawName}: $sampleLabel → Tope ${formatMoney(eval.adjustedDynamicCap)}"
-                                                },
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = if (hasTempOverride) FontWeight.Bold else FontWeight.Normal,
-                                                color = if (hasTempOverride) RiskAmber else MaterialTheme.colorScheme.onSurface
+                                                text = d.name,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = formatMoney(effectiveCap),
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    fontWeight = FontWeight.Bold
+                                                ),
+                                                color = if (hasTempOverride || booth.isLimitTemporary) RiskAmber else ImperialTeal
                                             )
                                         }
-                                    }
-                                    val lastDailyKey = uiState.systemPrefs.lastDynamicCapValidationDayKey
-                                    if (lastDailyKey.isNotBlank()) {
-                                        Text(
-                                            text = "Actualización automática diaria aplicada ($lastDailyKey)",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
                                     }
                                 }
                             }
                         }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        val boothEffectiveTz = remember(uiState.authoritativeTimeZoneId) {
+                            TimeZone.getTimeZone(uiState.authoritativeTimeZoneId)
+                        }
+                        val boothDrawsMap = remember(lookupDraws) { lookupDraws.associateBy { it.id } }
+                        val liveRotatorAssignments = remember(
+                            uiState.scopedRotatorBoothAssignments,
+                            booth.id,
+                            booth.permittedDrawIds,
+                            boothDrawsMap,
+                            clockTick,
+                            boothEffectiveTz.id
                         ) {
-                            // Strictly Administrator-only booth configuration controls
-                            if (isAdmin && booth.adminId == actor.id) {
-                                FilledTonalButton(
-                                    onClick = {
-                                        editingBooth = booth
-                                        showCreateBoothDialog = true
-                                    },
-                                    modifier = Modifier.weight(1f).testTag("admin_edit_booth_${booth.id}")
-                                ) { Text("Editar") }
+                            uiState.scopedRotatorBoothAssignments.filter { a ->
+                                a.boothId == booth.id &&
+                                    a.isActiveStatus &&
+                                    !RotatorAssignmentEngine.isAssignmentExpired(
+                                        assignment = a,
+                                        drawsById = boothDrawsMap,
+                                        boothPermittedDrawIds = booth.permittedDrawIds,
+                                        serverNowMillis = clockTick,
+                                        timeZone = boothEffectiveTz
+                                    )
+                            }
+                        }
 
-                                OutlinedButton(
-                                    onClick = { expandingLimitBooth = booth },
-                                    modifier = Modifier.weight(1f).testTag("admin_booth_temp_cap_${booth.id}")
-                                ) { Text("Tope +") }
-
-                                OutlinedButton(
-                                    onClick = {
-                                        viewModel.updateBoothConfig(
-                                            booth = booth,
-                                            salesRegime = booth.salesRegimeEnum,
-                                            capMode = booth.capModeEnum,
-                                            physicalPrintEnabled = booth.physicalPrintEnabled,
-                                            isSuspended = !booth.isSuspended
-                                        )
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) { Text(if (booth.isSuspended) "Activar" else "Susp.") }
-
-                                IconButton(
-                                    onClick = { inspectingBoothHistory = booth },
-                                    modifier = Modifier.testTag("booth_history_${booth.id}")
+                        if (liveRotatorAssignments.isNotEmpty()) {
+                            Surface(
+                                color = RiskAmberContainer,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, RiskAmber),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("booth_active_rotator_banner_${booth.id}")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Icon(Icons.Default.History, contentDescription = "Bitácora de movimientos del puesto", tint = ImperialTeal)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.SwapHoriz,
+                                            contentDescription = null,
+                                            tint = DeepInkText,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = "Cobertura Temporal de Rotador (${liveRotatorAssignments.size})",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = DeepInkText
+                                        )
+                                    }
+                                    liveRotatorAssignments.forEach { assignment ->
+                                        val vig = RotatorAssignmentEngine.formatVigenciaRange(
+                                            assignment.startDateKey,
+                                            assignment.endDateKey
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "${assignment.rotatorName} • ${assignment.targetDrawNames}",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = DeepInkText
+                                                )
+                                                Text(
+                                                    text = "Vigencia: $vig • Al vencer regresa a ${assignment.previousSellerName}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = DeepInkText.copy(alpha = 0.85f)
+                                                )
+                                            }
+                                            if (isAdmin && booth.adminId == actor.id) {
+                                                TextButton(
+                                                    onClick = { viewModel.cancelRotatorBoothAssignment(assignment) },
+                                                    modifier = Modifier.testTag("booth_revert_rotator_${assignment.id}")
+                                                ) {
+                                                    Text("Revertir", color = RiskRed, fontWeight = FontWeight.Bold)
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
-                            } else if (isExecutive) {
+                            }
+                        }
+
+                        // Strictly Administrator-only booth configuration controls
+                        if (isAdmin && booth.adminId == actor.id) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                // Administrator-exclusive QR printing toggle (keeps locked 2.5x2.5 cm QR size in ticket)
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (booth.qrPrintEnabled) {
+                                        ImperialTeal.copy(alpha = 0.10f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                    },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (booth.qrPrintEnabled) ImperialTeal.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.QrCode2,
+                                                contentDescription = "Impresión de QR del puesto",
+                                                tint = if (booth.qrPrintEnabled) ImperialTeal else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                            Column {
+                                                Text(
+                                                    text = "Impresión de QR en Boletos",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                                Text(
+                                                    text = if (booth.qrPrintEnabled) {
+                                                        "Habilitada • Tamaño fijo 3×3 cm (no modificable)"
+                                                    } else {
+                                                        "Deshabilitada • Boletos sin QR (tamaño fijo 3×3 cm conservado)"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (booth.qrPrintEnabled) ImperialTeal else MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                        Switch(
+                                            checked = booth.qrPrintEnabled,
+                                            onCheckedChange = { enableQr ->
+                                                viewModel.updateBoothConfig(
+                                                    booth = booth,
+                                                    salesRegime = booth.salesRegimeEnum,
+                                                    capMode = booth.capModeEnum,
+                                                    physicalPrintEnabled = booth.physicalPrintEnabled,
+                                                    isSuspended = booth.isSuspended,
+                                                    qrPrintEnabled = enableQr
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("admin_toggle_booth_qr_${booth.id}")
+                                        )
+                                    }
+                                }
+                                // Administrator-exclusive raffle name printing toggle
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (booth.raffleNamePrintEnabled) {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.09f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                    },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (booth.raffleNamePrintEnabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.40f) else MaterialTheme.colorScheme.outlineVariant
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.ConfirmationNumber,
+                                                contentDescription = "Impresión del nombre de la rifa del puesto",
+                                                tint = if (booth.raffleNamePrintEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                            Column {
+                                                Text(
+                                                    text = "Imprimir Nombre de la Rifa",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                                Text(
+                                                    text = if (booth.raffleNamePrintEnabled) {
+                                                        "Habilitado • Imprime el nombre de la rifa en boletos"
+                                                    } else {
+                                                        "Deshabilitado • Omite el nombre de la rifa al imprimir"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (booth.raffleNamePrintEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                        Switch(
+                                            checked = booth.raffleNamePrintEnabled,
+                                            onCheckedChange = { enableRaffleName ->
+                                                viewModel.updateBoothConfig(
+                                                    booth = booth,
+                                                    salesRegime = booth.salesRegimeEnum,
+                                                    capMode = booth.capModeEnum,
+                                                    physicalPrintEnabled = booth.physicalPrintEnabled,
+                                                    isSuspended = booth.isSuspended,
+                                                    qrPrintEnabled = booth.qrPrintEnabled,
+                                                    raffleNamePrintEnabled = enableRaffleName
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("admin_toggle_booth_raffle_name_${booth.id}")
+                                        )
+                                    }
+                                }
+                                if (booth.monthlyRentAmount > 0.005 || booth.monthlyElectricityAmount > 0.005) {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                                        border = BorderStroke(1.dp, ImperialTeal.copy(alpha = 0.35f)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "Alquiler: ${formatMoney(booth.monthlyRentAmount)}/mes",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                            )
+                                            Text(
+                                                text = "Energía: ${formatMoney(booth.monthlyElectricityAmount)}/mes",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                            )
+                                        }
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            editingBooth = booth
+                                            showCreateBoothDialog = true
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = BoothEditOrange,
+                                            contentColor = CrispWhiteSurface
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                        modifier = Modifier.weight(1f).testTag("admin_edit_booth_${booth.id}")
+                                    ) { Text("Editar", fontWeight = FontWeight.Bold, maxLines = 1) }
+
+                                    Button(
+                                        onClick = { assigningRotatorBooth = booth },
+                                        colors = ButtonDefaults.buttonColors(containerColor = ImperialTeal),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                        modifier = Modifier.weight(1.15f).testTag("admin_assign_rotator_${booth.id}")
+                                    ) {
+                                        Icon(Icons.Default.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Rotador", maxLines = 1)
+                                    }
+
+                                    Button(
+                                        onClick = { expandingLimitBooth = booth },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = RiskRed,
+                                            contentColor = CrispWhiteSurface
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                        modifier = Modifier.weight(1f).testTag("admin_booth_temp_cap_${booth.id}")
+                                    ) { Text("Tope +", fontWeight = FontWeight.Bold, maxLines = 1) }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            viewModel.updateBoothConfig(
+                                                booth = booth,
+                                                salesRegime = booth.salesRegimeEnum,
+                                                capMode = booth.capModeEnum,
+                                                physicalPrintEnabled = booth.physicalPrintEnabled,
+                                                isSuspended = !booth.isSuspended
+                                            )
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = if (booth.isSuspended) RiskGreen else BoothSuspendYellow,
+                                            contentColor = if (booth.isSuspended) CrispWhiteSurface else DeepInkText
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                        modifier = Modifier.weight(1f).testTag("admin_suspend_booth_${booth.id}")
+                                    ) {
+                                        Text(
+                                            text = if (booth.isSuspended) "Activar Puesto" else "Suspender",
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1
+                                        )
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = { inspectingRotatorReportBooth = booth },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                        modifier = Modifier.weight(1f).testTag("admin_rotator_report_${booth.id}")
+                                    ) {
+                                        Icon(Icons.Default.ReceiptLong, contentDescription = null, tint = ImperialTeal, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Rep. Rot.", maxLines = 1)
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = { inspectingBoothHistory = booth },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                        modifier = Modifier.weight(1f).testTag("booth_history_${booth.id}")
+                                    ) {
+                                        Icon(Icons.Default.History, contentDescription = null, tint = ImperialTeal, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Bitácora", maxLines = 1)
+                                    }
+                                }
+                            }
+                        } else if (isExecutive) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Text(
-                                    text = "Supervisión ejecutiva • Bitácora y eliminación",
+                                    text = "Supervisión ejecutiva • Reporte Rotador y bitácora",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.weight(1f)
                                 )
+                                IconButton(
+                                    onClick = { inspectingRotatorReportBooth = booth },
+                                    modifier = Modifier.testTag("exec_rotator_report_${booth.id}")
+                                ) {
+                                    Icon(Icons.Default.ReceiptLong, contentDescription = "Reporte diario de rotador del puesto", tint = ImperialTeal)
+                                }
                                 IconButton(
                                     onClick = { inspectingBoothHistory = booth },
                                     modifier = Modifier.testTag("booth_history_${booth.id}")
@@ -1008,11 +1534,16 @@ fun OperationsAndUsersScreen(
                     title = "Promociones Segmentadas por Puesto",
                     subtitle = "Al revocar una promoción desaparece automáticamente del terminal del vendedor",
                     action = {
-                        FilledTonalButton(
+                        Button(
                             onClick = { showCreatePromoDialog = true },
                             enabled = uiState.scopedBooths.isNotEmpty(),
+                            colors = createActionButtonColors(),
                             modifier = Modifier.testTag("open_create_promo_btn")
-                        ) { Text("+ Promo") }
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Promo")
+                        }
                     }
                 )
             }
@@ -1070,9 +1601,10 @@ fun OperationsAndUsersScreen(
                                         editingDraw = null
                                         showCreateDrawDialog = true
                                     },
+                                    colors = createActionButtonColors(),
                                     modifier = Modifier.testTag("open_create_draw_btn")
                                 ) {
-                                    Icon(Icons.Default.AddCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
                                     Text("Sorteo")
                                 }
@@ -1093,9 +1625,13 @@ fun OperationsAndUsersScreen(
                             selected = drawsSubView == 0,
                             onClick = { drawsSubView = 0 },
                             shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                            icon = {},
                             modifier = Modifier.testTag("executive_draws_config_tab")
                         ) {
-                            Text("Sorteos (${uiState.scopedDraws.size})")
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(Icons.Default.ConfirmationNumber, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Text("Sorteos (${uiState.scopedDraws.size})", maxLines = 1)
+                            }
                         }
                         SegmentedButton(
                             selected = drawsSubView == 1,
@@ -1104,9 +1640,13 @@ fun OperationsAndUsersScreen(
                                 viewModel.syncDailyDrawRegistry(clockTick)
                             },
                             shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                            icon = {},
                             modifier = Modifier.testTag("executive_draws_daily_registry_tab")
                         ) {
-                            Text("Registro Diario (${uiState.scopedDailyDrawRegistry.size})")
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(Icons.Default.EventNote, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Text("Registro Diario (${uiState.scopedDailyDrawRegistry.size})", maxLines = 1)
+                            }
                         }
                     }
                 }
@@ -1235,6 +1775,38 @@ fun OperationsAndUsersScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = statusFg,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+
+                        if (draw.isInternalCorporate) {
+                            val drawPendingCajaShifts = remember(draw.id, uiState.finishedDrawRecords) {
+                                uiState.finishedDrawRecords.count {
+                                    it.isInternalCorporate && it.drawId == draw.id && it.totalSold > 0.0 && it.isPendingCajaPayment
+                                }
+                            }
+                            val drawHasRecordedSales = remember(draw.id, uiState.tickets, uiState.finishedDrawRecords) {
+                                uiState.finishedDrawRecords.any { it.isInternalCorporate && it.drawId == draw.id && it.totalSold > 0.0 } ||
+                                    uiState.tickets.any { !it.isVoided && !it.isPosDraft && it.tenantId == SecurityConstants.TENANT_INTERNAL && it.drawId == draw.id && it.amount > 0.0 }
+                            }
+                            val effectiveCajaStatus = when {
+                                drawPendingCajaShifts > 0 -> CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT
+                                draw.cajaPaymentStatusEnum != null -> draw.cajaPaymentStatusEnum
+                                todayDailyEntry?.cajaPaymentStatusEnum != null -> todayDailyEntry.cajaPaymentStatusEnum
+                                drawHasRecordedSales -> CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT
+                                else -> null
+                            }
+                            if (effectiveCajaStatus != null) {
+                                EstadoCajaCorporativaBanner(
+                                    status = effectiveCajaStatus,
+                                    subtitleNote = when {
+                                        effectiveCajaStatus == CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT && drawPendingCajaShifts > 0 ->
+                                            "$drawPendingCajaShifts cierre(s) de puesto con ventas pendientes de entrega del Administrador a Caja"
+                                        effectiveCajaStatus == CajaDrawPaymentStatus.PENDING_CAJA_PAYMENT ->
+                                            "Permanece pendiente hasta que el Administrador entregue el dinero al departamento de Caja"
+                                        else ->
+                                            "Todos los cierres con venta de este sorteo fueron entregados a Caja"
+                                    }
                                 )
                             }
                         }
@@ -1368,9 +1940,10 @@ fun OperationsAndUsersScreen(
                     action = {
                         Button(
                             onClick = { showCreateRaffleDialog = true },
+                            colors = createActionButtonColors(),
                             modifier = Modifier.testTag("open_create_raffle_btn")
                         ) {
-                            Icon(Icons.Default.ConfirmationNumber, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Rifa")
                         }
@@ -1481,6 +2054,7 @@ fun OperationsAndUsersScreen(
             )
         }
     }
+    }
 
     // --- Dialog: Add Official Raffle Name (Management & Owner ONLY) ---
     if (showCreateRaffleDialog && isExecutive) {
@@ -1511,8 +2085,13 @@ fun OperationsAndUsersScreen(
                         viewModel.createRaffleName(newRaffleName.trim())
                         showCreateRaffleDialog = false
                     },
+                    colors = createActionButtonColors(),
                     modifier = Modifier.testTag("create_raffle_confirm_btn")
-                ) { Text("Agregar Rifa") }
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Agregar Rifa")
+                }
             },
             dismissButton = { TextButton(onClick = { showCreateRaffleDialog = false }) { Text("Cancelar") } }
         )
@@ -1568,15 +2147,43 @@ fun OperationsAndUsersScreen(
     if (showCreateUserDialog) {
         CreateUserDialog(
             actor = actor,
+            allUsers = uiState.users,
+            allBooths = uiState.booths,
             availableAdmins = if (isExecutive) {
-                uiState.users.filter { it.roleEnum == UserRole.ADMINISTRATOR && it.isActive }
+                uiState.users.filter { it.roleEnum == UserRole.ADMINISTRATOR && it.isActive && !it.isLiquidated }
             } else {
                 listOf(actor)
             },
             raffleNames = uiState.raffleNames,
             onDismiss = { showCreateUserDialog = false },
-            onSubmit = { u, fn, idNum, pw, role, ext, extName, quota, expPct, offline, comp, commPct, dw, s1, s2, s3, bonus, bio, adminId, raffleId ->
-                viewModel.createUser(u, fn, idNum, pw, role, ext, extName, quota, expPct, offline, comp, commPct, dw, s1, s2, s3, bonus, bio, adminId, raffleId)
+            onSubmit = { form ->
+                viewModel.createUser(
+                    username = form.username,
+                    fullName = form.fullName,
+                    idNumber = form.idNumber,
+                    whatsappContact = form.whatsappContact,
+                    password = form.password,
+                    role = form.role,
+                    isExternalRental = form.isExternal,
+                    externalTenantName = form.extName,
+                    maxBoothQuota = form.quota,
+                    maxRotatorsQuota = form.rotatorsQuota,
+                    operationalExpensePct = form.expPct,
+                    isOfflineMode = form.isOffline,
+                    compensationType = form.comp,
+                    fixedSalaryPeriod = form.fixedSalaryPeriod,
+                    commissionPct = form.commPct,
+                    monthlyFixedSalary = form.monthlyFixedSalary,
+                    biweeklyFixedSalary = form.biweeklyFixedSalary,
+                    dailyWage = form.dailyWage,
+                    shift1Wage = form.s1,
+                    shift2Wage = form.s2,
+                    shift3Wage = form.s3,
+                    goalBonusAmount = form.bonus,
+                    facialBiometricEnabled = form.bio,
+                    assignedAdministratorId = form.assignedAdminId,
+                    assignedRaffleId = form.assignedRaffleId
+                )
                 showCreateUserDialog = false
             }
         )
@@ -1609,14 +2216,18 @@ fun OperationsAndUsersScreen(
             target = editUserTarget,
             raffleNames = uiState.raffleNames,
             onDismiss = { ownerEditingUser = null },
-            onSave = { fn, idNum, role, comp, commPct, s1, s2, s3, bonus, newPw, bio, assignedRaffleId, code2fa ->
+            onSave = { fn, idNum, whatsapp, role, comp, fixedPeriod, commPct, monthlySalary, biweeklySalary, s1, s2, s3, bonus, newPw, bio, assignedRaffleId, rotatorsQuota, code2fa ->
                 viewModel.updateUserByOwner(
                     target = editUserTarget,
                     fullName = fn,
                     idNumber = idNum,
+                    whatsappContact = whatsapp,
                     role = role,
                     compensationType = comp,
+                    fixedSalaryPeriod = fixedPeriod,
                     commissionPct = commPct,
+                    monthlyFixedSalary = monthlySalary,
+                    biweeklyFixedSalary = biweeklySalary,
                     shift1Wage = s1,
                     shift2Wage = s2,
                     shift3Wage = s3,
@@ -1624,6 +2235,7 @@ fun OperationsAndUsersScreen(
                     newPassword = newPw,
                     facialBiometricEnabled = bio,
                     assignedRaffleId = assignedRaffleId,
+                    maxRotatorsQuota = rotatorsQuota,
                     twoFactorCode = code2fa
                 )
                 ownerEditingUser = null
@@ -1645,8 +2257,8 @@ fun OperationsAndUsersScreen(
                 (u.assignedBoothId.isNotBlank() &&
                     u.assignedBoothId != currentBoothEdit?.id &&
                     uiState.booths.any { it.id == u.assignedBoothId })
-            u.roleEnum.isStandardSeller &&
-                (isCurrentBoothSeller || (u.isActive && belongsToAdmin && !isOccupiedElsewhere))
+            (u.roleEnum == UserRole.SELLER && u.isActive && belongsToAdmin && !isOccupiedElsewhere) ||
+                isCurrentBoothSeller
         }
         CreateBoothDialog(
             actor = actor,
@@ -1659,15 +2271,124 @@ fun OperationsAndUsersScreen(
                 showCreateBoothDialog = false
                 editingBooth = null
             },
-            onSubmit = { raffleId, name, loc, iconKey, logoUri, sellerId, limit, drawIds, drawCaps, capMode, regime, printOn ->
+            onSubmit = { raffleId, name, loc, iconKey, logoUri, sellerId, limit, drawIds, drawCaps, capMode, regime, printOn, qrPrintOn, raffleNamePrintOn, monthlyRent, monthlyElec ->
                 if (currentBoothEdit == null) {
-                    viewModel.createBooth(raffleId, name, loc, iconKey, logoUri, sellerId, limit, drawIds, drawCaps, capMode, regime, printOn)
+                    viewModel.createBooth(raffleId, name, loc, iconKey, logoUri, sellerId, limit, drawIds, drawCaps, capMode, regime, printOn, qrPrintOn, raffleNamePrintOn, monthlyRent, monthlyElec)
                 } else {
-                    viewModel.updateBoothByAdmin(currentBoothEdit, raffleId, name, loc, iconKey, logoUri, sellerId, limit, drawIds, drawCaps, capMode, regime, printOn)
+                    viewModel.updateBoothByAdmin(currentBoothEdit, raffleId, name, loc, iconKey, logoUri, sellerId, limit, drawIds, drawCaps, capMode, regime, printOn, qrPrintOn, raffleNamePrintOn, monthlyRent, monthlyElec)
                 }
                 showCreateBoothDialog = false
                 editingBooth = null
             }
+        )
+    }
+
+    // --- Dialog: Manual Temporary Rotator Assignment to Booth (Single Draw or All Draws, Specific Dates) ---
+    val rotatorTargetBooth = assigningRotatorBooth
+    if (rotatorTargetBooth != null && isAdmin) {
+        val liveBooth = uiState.scopedBooths.firstOrNull { it.id == rotatorTargetBooth.id } ?: rotatorTargetBooth
+        val titularSeller = uiState.users.firstOrNull { it.id == liveBooth.assignedSellerId }
+        val availableRotators = uiState.scopedUsers.filter { u ->
+            u.roleEnum == UserRole.ROTATOR &&
+                u.isActive &&
+                (u.administratorId == actor.id || u.createdByUserId == actor.id)
+        }
+        val boothDraws = remember(liveBooth, uiState.scopedDraws) {
+            if (liveBooth.permittedDrawIds.isNotEmpty()) {
+                uiState.scopedDraws.filter { it.id in liveBooth.permittedDrawIds }
+            } else {
+                uiState.scopedDraws
+            }
+        }
+        val existingAssignmentsForBooth = uiState.scopedRotatorBoothAssignments.filter { it.boothId == liveBooth.id }
+        val effectiveTz = remember(uiState.authoritativeTimeZoneId) {
+            TimeZone.getTimeZone(uiState.authoritativeTimeZoneId)
+        }
+        AssignRotatorToBoothDialog(
+            booth = liveBooth,
+            titularSeller = titularSeller,
+            availableRotators = availableRotators,
+            boothDraws = boothDraws,
+            existingBoothAssignments = existingAssignmentsForBooth,
+            serverNowMillis = clockTick,
+            timeZone = effectiveTz,
+            onAssign = { rotator, allDraws, selectedDrawId, startDateKey, endDateKey, ratePerDraw, notes ->
+                viewModel.assignRotatorToBooth(
+                    booth = liveBooth,
+                    rotator = rotator,
+                    allDraws = allDraws,
+                    selectedDrawId = selectedDrawId,
+                    startDateKey = startDateKey,
+                    endDateKey = endDateKey,
+                    ratePerDraw = ratePerDraw,
+                    notes = notes,
+                    onSuccess = { assigningRotatorBooth = null }
+                )
+            },
+            onCancelAssignment = { assignment ->
+                viewModel.cancelRotatorBoothAssignment(assignment)
+            },
+            onDismiss = { assigningRotatorBooth = null }
+        )
+    }
+
+    // --- Dialog: Assign Booth, Dates & Draws to Selected Rotator (from Gestión -> Rotadores) ---
+    val targetRotatorForBooth = assigningBoothToRotator
+    if (targetRotatorForBooth != null && isAdmin) {
+        val effectiveTz = remember(uiState.authoritativeTimeZoneId) {
+            TimeZone.getTimeZone(uiState.authoritativeTimeZoneId)
+        }
+        AssignBoothToRotatorDialog(
+            rotator = targetRotatorForBooth,
+            availableBooths = visibleBooths,
+            allDraws = uiState.scopedDraws,
+            allUsers = uiState.users,
+            existingTenantAssignments = uiState.rotatorBoothAssignments.filter { it.tenantId == uiState.activeTenantId },
+            serverNowMillis = clockTick,
+            timeZone = effectiveTz,
+            onConfirmAssign = { booth, allDrawsFlag, selectedDrawIds, startDateKey, endDateKey, ratePerDraw, notes ->
+                viewModel.assignRotatorToBooth(
+                    booth = booth,
+                    rotator = targetRotatorForBooth,
+                    allDraws = allDrawsFlag,
+                    selectedDrawIds = selectedDrawIds,
+                    startDateKey = startDateKey,
+                    endDateKey = endDateKey,
+                    ratePerDraw = ratePerDraw,
+                    notes = notes,
+                    onSuccess = { assigningBoothToRotator = null }
+                )
+            },
+            onDismiss = { assigningBoothToRotator = null }
+        )
+    }
+
+    // --- Dialog: Daily Rotator Handover Report (Administrator & Executive access) ---
+    val rotatorReportBooth = inspectingRotatorReportBooth
+    if (rotatorReportBooth != null) {
+        val reportPrintContext = LocalContext.current
+        val liveBooth = uiState.scopedBooths.firstOrNull { it.id == rotatorReportBooth.id }
+            ?: uiState.booths.firstOrNull { it.id == rotatorReportBooth.id }
+            ?: rotatorReportBooth
+        val effectiveTz = remember(uiState.authoritativeTimeZoneId) {
+            TimeZone.getTimeZone(uiState.authoritativeTimeZoneId)
+        }
+        AdminRotatorDailyReportDialog(
+            booth = liveBooth,
+            uiState = uiState,
+            actor = actor,
+            serverNowMillis = clockTick,
+            timeZone = effectiveTz,
+            onPrintDocument = { doc ->
+                viewModel.printGeneralReport(
+                    printContext = reportPrintContext,
+                    title = doc.title,
+                    subtitle = doc.subtitle,
+                    lines = doc.lines,
+                    footer = doc.footer
+                )
+            },
+            onDismiss = { inspectingRotatorReportBooth = null }
         )
     }
 
@@ -1952,7 +2673,7 @@ fun OperationsAndUsersScreen(
                                     AssistChip(
                                         onClick = {
                                             val next = (addedAmountTxt.toDoubleOrNull() ?: 0.0) + quickAmt
-                                            addedAmountTxt = if (next % 1.0 == 0.0) next.toInt().toString() else "%.2f".format(next)
+                                            addedAmountTxt = kotlin.math.round(next).toLong().toString()
                                         },
                                         label = { Text("+C$ $quickAmt", fontWeight = FontWeight.SemiBold) },
                                         modifier = Modifier.testTag("expand_limit_quick_add_$quickAmt")
@@ -2126,8 +2847,13 @@ fun OperationsAndUsersScreen(
                             expandingLimitBooth = null
                         }
                     },
+                    colors = if (isAddMode) createActionButtonColors() else ButtonDefaults.buttonColors(),
                     modifier = Modifier.testTag("confirm_expand_limit_btn")
                 ) {
+                    if (isAddMode) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                    }
                     Text(if (isAddMode) "Agregar y Aplicar" else "Aplicar Tope")
                 }
             },
@@ -2419,8 +3145,15 @@ fun OperationsAndUsersScreen(
                         showCreateDrawDialog = false
                         editingDraw = null
                     },
+                    colors = if (currentEdit == null) createActionButtonColors() else ButtonDefaults.buttonColors(),
                     modifier = Modifier.testTag("save_draw_confirm_btn")
-                ) { Text(if (currentEdit == null) "Crear Sorteo" else "Guardar Cambios") }
+                ) {
+                    if (currentEdit == null) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    Text(if (currentEdit == null) "Crear Sorteo" else "Guardar Cambios")
+                }
             },
             dismissButton = {
                 TextButton(onClick = {
@@ -2580,19 +3313,45 @@ fun OperationsAndUsersScreen(
     val editAdm = editingAdminQuota
     if (editAdm != null) {
         var qTxt by remember(editAdm) { mutableStateOf(editAdm.maxBoothQuota.toString()) }
+        var rotTxt by remember(editAdm) { mutableStateOf(editAdm.maxRotatorsQuota.toString()) }
         var pctTxt by remember(editAdm) { mutableStateOf(editAdm.operationalExpensePct.toString()) }
         AlertDialog(
             onDismissRequest = { editingAdminQuota = null },
             title = { Text("Cuota y Gastos • ${editAdm.fullName}") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(value = qTxt, onValueChange = { qTxt = it.filter { c -> c.isDigit() } }, label = { Text("Máx. Puestos y Vendedores (1:1)") }, singleLine = true)
-                    OutlinedTextField(value = pctTxt, onValueChange = { pctTxt = it.filter { c -> c.isDigit() || c == '.' } }, label = { Text("% Deducible Gastos Operativos") }, singleLine = true)
+                    OutlinedTextField(
+                        value = qTxt,
+                        onValueChange = { qTxt = it.filter { c -> c.isDigit() } },
+                        label = { Text("Máx. Puestos y Vendedores (1:1)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("edit_admin_booth_quota_input")
+                    )
+                    OutlinedTextField(
+                        value = rotTxt,
+                        onValueChange = { rotTxt = it.filter { c -> c.isDigit() } },
+                        label = { Text("Cantidad Máxima de Usuarios Rotadores") },
+                        supportingText = { Text("Ej. 5 vendedores y 1 rotador") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("edit_admin_rotators_quota_input")
+                    )
+                    OutlinedTextField(
+                        value = pctTxt,
+                        onValueChange = { pctTxt = it.filter { c -> c.isDigit() || c == '.' } },
+                        label = { Text("% Deducible Gastos Operativos") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("edit_admin_expense_pct_input")
+                    )
                 }
             },
             confirmButton = {
                 Button(onClick = {
-                    viewModel.updateAdminQuota(editAdm, qTxt.toIntOrNull() ?: editAdm.maxBoothQuota, pctTxt.toDoubleOrNull() ?: editAdm.operationalExpensePct)
+                    viewModel.updateAdminQuota(
+                        admin = editAdm,
+                        newQuota = qTxt.toIntOrNull() ?: editAdm.maxBoothQuota,
+                        newExpensePct = pctTxt.toDoubleOrNull() ?: editAdm.operationalExpensePct,
+                        newRotatorsQuota = rotTxt.toIntOrNull() ?: editAdm.maxRotatorsQuota
+                    )
                     editingAdminQuota = null
                 }) { Text("Guardar") }
             },
@@ -2640,39 +3399,114 @@ fun OperationsAndUsersScreen(
     }
 }
 
+data class SellerFixedShiftDistribution(
+    val shift1: Double,
+    val shift2: Double,
+    val shift3: Double
+)
+
+/**
+ * Distributes a Seller/Rotator fixed salary across the 3 daily draws:
+ * - First draw (S1): 30%
+ * - Second draw (S2): 30%
+ * - Third draw (S3): 40% (remainder ensures S1 + S2 + S3 == totalSalary with 2-decimal precision)
+ */
+fun distributeSellerFixedSalaryByDraw(totalSalary: Double): SellerFixedShiftDistribution {
+    val safeTotal = totalSalary.coerceAtLeast(0.0)
+    if (safeTotal <= 0.0) return SellerFixedShiftDistribution(0.0, 0.0, 0.0)
+    val s1 = ((safeTotal * 0.30) * 100.0).roundToLong() / 100.0
+    val s2 = ((safeTotal * 0.30) * 100.0).roundToLong() / 100.0
+    val s3 = (((safeTotal - s1 - s2).coerceAtLeast(0.0)) * 100.0).roundToLong() / 100.0
+    return SellerFixedShiftDistribution(shift1 = s1, shift2 = s2, shift3 = s3)
+}
+
+internal fun sanitizeDecimalInput(raw: String): String {
+    var dotSeen = false
+    return buildString {
+        for (c in raw) {
+            if (c.isDigit()) {
+                append(c)
+            } else if (c == '.' && !dotSeen) {
+                dotSeen = true
+                append(c)
+            }
+        }
+    }
+}
+
+internal fun formatSalaryFieldValue(value: Double): String {
+    if (value <= 0.0) return ""
+    return value.roundToLong().toString()
+}
+
+internal fun sanitizeWhatsappContactInput(raw: String): String {
+    return raw.filter { it.isDigit() }.take(15)
+}
+
+private data class CreateUserFormSubmission(
+    val username: String,
+    val fullName: String,
+    val idNumber: String,
+    val whatsappContact: String,
+    val password: String,
+    val role: UserRole,
+    val isExternal: Boolean,
+    val extName: String,
+    val quota: Int,
+    val rotatorsQuota: Int,
+    val expPct: Double,
+    val isOffline: Boolean,
+    val comp: CompensationType,
+    val fixedSalaryPeriod: FixedSalaryPeriod,
+    val commPct: Double,
+    val monthlyFixedSalary: Double,
+    val biweeklyFixedSalary: Double,
+    val dailyWage: Double,
+    val s1: Double,
+    val s2: Double,
+    val s3: Double,
+    val bonus: Double,
+    val bio: Boolean,
+    val assignedAdminId: String,
+    val assignedRaffleId: String
+)
+
 @Composable
 private fun CreateUserDialog(
     actor: UserEntity,
+    allUsers: List<UserEntity>,
+    allBooths: List<BoothEntity>,
     availableAdmins: List<UserEntity>,
     raffleNames: List<RaffleNameEntity>,
     onDismiss: () -> Unit,
-    onSubmit: (
-        username: String, fullName: String, idNumber: String, password: String, role: UserRole,
-        isExternal: Boolean, extName: String, quota: Int, expPct: Double,
-        isOffline: Boolean, comp: CompensationType, commPct: Double,
-        dailyWage: Double, s1: Double, s2: Double, s3: Double, bonus: Double, bio: Boolean,
-        assignedAdminId: String, assignedRaffleId: String
-    ) -> Unit
+    onSubmit: (CreateUserFormSubmission) -> Unit
 ) {
-    val allowedRoles = if (actor.roleEnum == UserRole.ADMINISTRATOR) {
+    val isAdminActor = actor.roleEnum == UserRole.ADMINISTRATOR
+    val allowedRoles = if (isAdminActor) {
         listOf(UserRole.SELLER, UserRole.ROTATOR)
     } else {
-        listOf(UserRole.MANAGEMENT, UserRole.ADMINISTRATOR, UserRole.CASHIER, UserRole.HR, UserRole.SELLER, UserRole.ROTATOR)
+        listOf(UserRole.ADMINISTRATOR, UserRole.CASHIER, UserRole.HR, UserRole.SELLER, UserRole.ROTATOR)
     }
     var selectedRole by remember { mutableStateOf(allowedRoles.first()) }
     var username by remember { mutableStateOf("") }
     var fullName by remember { mutableStateOf("") }
     var idNumber by remember { mutableStateOf("") }
+    var whatsappContact by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var isExternal by remember { mutableStateOf(false) }
     var extName by remember { mutableStateOf("") }
     var quotaTxt by remember { mutableStateOf("5") }
+    var rotatorsQuotaTxt by remember { mutableStateOf("1") }
     var expPctTxt by remember { mutableStateOf("3.5") }
     var isOffline by remember { mutableStateOf(false) }
 
     // Mutually Exclusive Compensation Fields
     var compType by remember { mutableStateOf(CompensationType.PERCENTAGE) }
+    var fixedSalaryPeriod by remember { mutableStateOf(FixedSalaryPeriod.STANDARD) }
     var commPctTxt by remember { mutableStateOf("10") }
+    var monthlySalaryTxt by remember { mutableStateOf("") }
+    var biweeklySalaryTxt by remember { mutableStateOf("") }
+    var sellerFixedSalaryTxt by remember { mutableStateOf("") }
     var s1Txt by remember { mutableStateOf("") }
     var s2Txt by remember { mutableStateOf("") }
     var s3Txt by remember { mutableStateOf("") }
@@ -2689,17 +3523,98 @@ private fun CreateUserDialog(
         mutableStateOf(raffleNames.firstOrNull()?.id ?: "")
     }
 
-    fun selectCompensationType(next: CompensationType) {
+    fun applySellerFixedSalary(rawInput: String) {
+        val sanitized = sanitizeDecimalInput(rawInput)
+        sellerFixedSalaryTxt = sanitized
+        val total = sanitized.toDoubleOrNull() ?: 0.0
+        if (total > 0.0) {
+            val dist = distributeSellerFixedSalaryByDraw(total)
+            s1Txt = formatSalaryFieldValue(dist.shift1)
+            s2Txt = formatSalaryFieldValue(dist.shift2)
+            s3Txt = formatSalaryFieldValue(dist.shift3)
+        } else {
+            s1Txt = ""
+            s2Txt = ""
+            s3Txt = ""
+        }
+    }
+
+    fun applyBiweeklyFixedSalary(rawInput: String, targetRole: UserRole = selectedRole) {
+        val sanitized = sanitizeDecimalInput(rawInput)
+        biweeklySalaryTxt = sanitized
+        val total = sanitized.toDoubleOrNull() ?: 0.0
+        if (targetRole.isStandardSeller) {
+            if (total > 0.0) {
+                val dailyEquiv = ((total / 15.0) * 100.0).roundToLong() / 100.0
+                val dist = distributeSellerFixedSalaryByDraw(dailyEquiv)
+                s1Txt = formatSalaryFieldValue(dist.shift1)
+                s2Txt = formatSalaryFieldValue(dist.shift2)
+                s3Txt = formatSalaryFieldValue(dist.shift3)
+            } else {
+                s1Txt = ""
+                s2Txt = ""
+                s3Txt = ""
+            }
+        }
+    }
+
+    fun syncSellerFixedSalaryFromShifts(s1: String, s2: String, s3: String) {
+        val sum = (s1.toDoubleOrNull() ?: 0.0) + (s2.toDoubleOrNull() ?: 0.0) + (s3.toDoubleOrNull() ?: 0.0)
+        if (fixedSalaryPeriod == FixedSalaryPeriod.BIWEEKLY) {
+            biweeklySalaryTxt = if (sum > 0.0) formatSalaryFieldValue(sum * 15.0) else ""
+        } else {
+            sellerFixedSalaryTxt = if (sum > 0.0) formatSalaryFieldValue(sum) else ""
+        }
+    }
+
+    fun selectCompensationType(
+        next: CompensationType,
+        nextPeriod: FixedSalaryPeriod = fixedSalaryPeriod,
+        targetRole: UserRole = selectedRole
+    ) {
         compType = next
         if (next == CompensationType.FIXED) {
+            fixedSalaryPeriod = nextPeriod
             commPctTxt = ""
-            if (s1Txt.isBlank() && s2Txt.isBlank() && s3Txt.isBlank()) {
-                s1Txt = "12"
-                s2Txt = "12"
-                s3Txt = "16"
-                bonusTxt = "25"
+            if (nextPeriod == FixedSalaryPeriod.BIWEEKLY) {
+                monthlySalaryTxt = ""
+                sellerFixedSalaryTxt = ""
+                val defaultBiweekly = if (targetRole.isStandardSeller) "3000" else "7500"
+                val activeBiweekly = biweeklySalaryTxt.ifBlank { defaultBiweekly }
+                applyBiweeklyFixedSalary(activeBiweekly, targetRole)
+                if (!targetRole.isStandardSeller) {
+                    s1Txt = ""
+                    s2Txt = ""
+                    s3Txt = ""
+                } else if (bonusTxt.isBlank()) {
+                    bonusTxt = "25"
+                }
+            } else if (targetRole.isStandardSeller) {
+                monthlySalaryTxt = ""
+                biweeklySalaryTxt = ""
+                if (sellerFixedSalaryTxt.isBlank() && s1Txt.isBlank() && s2Txt.isBlank() && s3Txt.isBlank()) {
+                    applySellerFixedSalary("40")
+                    bonusTxt = "25"
+                } else if (sellerFixedSalaryTxt.isNotBlank()) {
+                    applySellerFixedSalary(sellerFixedSalaryTxt)
+                } else {
+                    syncSellerFixedSalaryFromShifts(s1Txt, s2Txt, s3Txt)
+                }
+            } else {
+                sellerFixedSalaryTxt = ""
+                biweeklySalaryTxt = ""
+                s1Txt = ""
+                s2Txt = ""
+                s3Txt = ""
+                if (monthlySalaryTxt.isBlank()) {
+                    monthlySalaryTxt = "15000"
+                }
             }
         } else {
+            fixedSalaryPeriod = FixedSalaryPeriod.STANDARD
+            monthlySalaryTxt = ""
+            biweeklySalaryTxt = ""
+            sellerFixedSalaryTxt = ""
             s1Txt = ""
             s2Txt = ""
             s3Txt = ""
@@ -2730,19 +3645,101 @@ private fun CreateUserDialog(
         else -> ""
     }
 
-    val isPctActive = compType == CompensationType.PERCENTAGE
-    val isFixedActive = compType == CompensationType.FIXED
+    val isPctActive = if (isAdminActor) true else compType == CompensationType.PERCENTAGE
+    val isFixedActive = if (isAdminActor) false else compType == CompensationType.FIXED
+    val isBiweeklyActive = isFixedActive && fixedSalaryPeriod == FixedSalaryPeriod.BIWEEKLY
+    val usesPerDrawShifts = selectedRole.isStandardSeller
     val parsedComm = commPctTxt.toDoubleOrNull() ?: 0.0
+    val parsedMonthlySalary = monthlySalaryTxt.toDoubleOrNull() ?: 0.0
+    val parsedBiweeklySalary = biweeklySalaryTxt.toDoubleOrNull() ?: 0.0
     val parsedFixedSum = (s1Txt.toDoubleOrNull() ?: 0.0) + (s2Txt.toDoubleOrNull() ?: 0.0) + (s3Txt.toDoubleOrNull() ?: 0.0)
-    val isCompValid = if (isPctActive) (parsedComm > 0.0 && parsedComm <= 50.0) else (parsedFixedSum > 0.0)
+    val isCompValid = when {
+        isPctActive -> parsedComm > 0.0 && parsedComm <= 50.0
+        isBiweeklyActive -> parsedBiweeklySalary > 0.0
+        usesPerDrawShifts -> parsedFixedSum > 0.0
+        else -> parsedMonthlySalary > 0.0
+    }
     val isRaffleValid = selectedRole != UserRole.ADMINISTRATOR || selectedRaffleId.isNotBlank()
 
+    fun usedSlotsForAdmin(adm: UserEntity, role: UserRole): Int {
+        return when (role) {
+            UserRole.SELLER -> {
+                val boothSellerIds = allBooths
+                    .filter { it.adminId == adm.id && it.assignedSellerId.isNotBlank() }
+                    .map { it.assignedSellerId }
+                    .toSet()
+                val linkedSellers = allUsers.count {
+                    !it.isLiquidated && it.roleEnum == UserRole.SELLER &&
+                        (it.administratorId == adm.id || it.createdByUserId == adm.id || it.id in boothSellerIds)
+                }
+                maxOf(linkedSellers, boothSellerIds.size)
+            }
+            UserRole.ROTATOR -> allUsers.count {
+                !it.isLiquidated && it.roleEnum == UserRole.ROTATOR &&
+                    (it.administratorId == adm.id || it.createdByUserId == adm.id)
+            }
+            else -> 0
+        }
+    }
+
+    fun maxSlotsForAdmin(adm: UserEntity, role: UserRole): Int {
+        return when (role) {
+            UserRole.SELLER -> adm.maxBoothQuota
+            UserRole.ROTATOR -> adm.maxRotatorsQuota
+            else -> 0
+        }
+    }
+
+    fun isAdminAtMax(adm: UserEntity, role: UserRole): Boolean {
+        val cap = maxSlotsForAdmin(adm, role)
+        return cap <= 0 || usedSlotsForAdmin(adm, role) >= cap
+    }
+
+    // Automatically select an available administrator with free space whenever switching to Seller/Rotator
+    LaunchedEffect(selectedRole, availableAdmins, allUsers, allBooths) {
+        if (!isAdminActor && selectedRole.isStandardSeller) {
+            val current = availableAdmins.firstOrNull { it.id == assignedAdminId }
+            if (current == null || isAdminAtMax(current, selectedRole)) {
+                val firstWithSpace = availableAdmins.firstOrNull { !isAdminAtMax(it, selectedRole) }
+                assignedAdminId = firstWithSpace?.id ?: availableAdmins.firstOrNull()?.id.orEmpty()
+            }
+        }
+    }
+
+    val selectedAdminAtMaxQuota = remember(actor, selectedRole, selectedAdminEntity, allUsers, allBooths) {
+        if (!selectedRole.isStandardSeller || actor.roleEnum == UserRole.ADMINISTRATOR) {
+            false
+        } else {
+            val adm = selectedAdminEntity ?: return@remember true
+            isAdminAtMax(adm, selectedRole)
+        }
+    }
+    val hasAnyAdminWithSpace = remember(actor, selectedRole, availableAdmins, allUsers, allBooths) {
+        if (!selectedRole.isStandardSeller || actor.roleEnum == UserRole.ADMINISTRATOR) {
+            true
+        } else {
+            availableAdmins.any { !isAdminAtMax(it, selectedRole) }
+        }
+    }
+    val isAdminAssignmentValid = !selectedRole.isStandardSeller ||
+        isAdminActor ||
+        (selectedAdminEntity != null && !selectedAdminAtMaxQuota)
+
+    val duplicateCedulaUser = remember(idNumber, allUsers) {
+        val norm = idNumber.filter { it.isLetterOrDigit() }.uppercase(Locale.US)
+        if (norm.length < 4) null
+        else allUsers.firstOrNull { u ->
+            u.idNumber.filter { it.isLetterOrDigit() }.uppercase(Locale.US) == norm
+        }
+    }
     val isFormValid = fullName.trim().length >= 2 &&
         idNumber.trim().length >= 4 &&
+        duplicateCedulaUser == null &&
         username.trim().length >= 3 &&
         password.length >= 6 &&
         isCompValid &&
-        isRaffleValid
+        isRaffleValid &&
+        isAdminAssignmentValid
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2772,9 +3769,67 @@ private fun CreateUserDialog(
                             onClick = {
                                 selectedRole = r
                                 if (!r.isStandardSeller) isOffline = false
+                                if (compType == CompensationType.FIXED) {
+                                    selectCompensationType(CompensationType.FIXED, fixedSalaryPeriod, r)
+                                }
                             },
-                            label = { Text(r.labelEs) }
+                            label = { Text(r.labelEs) },
+                            modifier = Modifier.testTag("create_user_role_${r.name.lowercase()}")
                         )
+                    }
+                }
+                if (actor.roleEnum.isExecutive && selectedRole.isStandardSeller) {
+                    if (!hasAnyAdminWithSpace || selectedAdminAtMaxQuota) {
+                        Surface(
+                            color = RiskRedContainer,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.5.dp, RiskRed),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("create_user_admin_capacity_denied_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Default.Block, contentDescription = null, tint = RiskRed, modifier = Modifier.size(18.dp))
+                                Text(
+                                    text = if (selectedRole == UserRole.SELLER) {
+                                        "Registro denegado: No hay espacio disponible en el administrador para asignar un vendedor. Se bloquea el alta (especialmente pago fijo) para evitar incluir vendedores en nómina sin espacio activo."
+                                    } else {
+                                        "Registro denegado: No hay espacio disponible en el administrador para asignar un rotador."
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = RiskRed
+                                )
+                            }
+                        }
+                    } else if (selectedAdminEntity != null) {
+                        val used = usedSlotsForAdmin(selectedAdminEntity, selectedRole)
+                        val cap = maxSlotsForAdmin(selectedAdminEntity, selectedRole)
+                        val free = (cap - used).coerceAtLeast(0)
+                        Surface(
+                            color = RiskGreen.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, RiskGreen.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = RiskGreen, modifier = Modifier.size(16.dp))
+                                Text(
+                                    text = "Espacio verificado en ${selectedAdminEntity.fullName}: $free disponible(s) ($used/$cap)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = RiskGreen
+                                )
+                            }
+                        }
                     }
                 }
                 OutlinedTextField(
@@ -2789,69 +3844,303 @@ private fun CreateUserDialog(
                     onValueChange = { idNumber = it },
                     label = { Text("3. Número de Cédula / Identificación *") },
                     leadingIcon = { Icon(Icons.Default.Badge, contentDescription = null) },
+                    isError = duplicateCedulaUser != null,
+                    supportingText = if (duplicateCedulaUser != null) {
+                        {
+                            Text(
+                                text = "Ya existe un usuario con esta cédula: @${duplicateCedulaUser.username} (${duplicateCedulaUser.fullName})",
+                                color = RiskRed,
+                                modifier = Modifier.testTag("create_user_duplicate_cedula_error")
+                            )
+                        }
+                    } else null,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("create_user_id_number_input")
                 )
                 OutlinedTextField(
+                    value = whatsappContact,
+                    onValueChange = { whatsappContact = sanitizeWhatsappContactInput(it) },
+                    label = { Text("4. Contacto WhatsApp (solo números)") },
+                    placeholder = { Text("Ej: 50588881234") },
+                    leadingIcon = { Icon(Icons.Default.Phone, contentDescription = null) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("create_user_whatsapp_input")
+                )
+                OutlinedTextField(
                     value = username,
                     onValueChange = { username = it },
-                    label = { Text("4. Usuario (mín. 3) *") },
+                    label = { Text("5. Usuario (mín. 3) *") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("create_user_username_input")
                 )
                 OutlinedTextField(
                     value = password,
                     onValueChange = { password = it },
-                    label = { Text("5. Contraseña (mín. 6, Hash+Salt) *") },
+                    label = { Text("6. Contraseña (mín. 6, Hash+Salt) *") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("create_user_password_input")
                 )
 
-                Text("6. Tipo de Pago Obligatorio (Mutuamente Excluyente) *:", style = MaterialTheme.typography.labelLarge)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    CompensationType.entries.forEach { ct ->
-                        FilterChip(
-                            selected = compType == ct,
-                            onClick = { selectCompensationType(ct) },
-                            label = { Text(ct.labelEs) },
-                            modifier = Modifier.testTag("create_user_comp_${ct.name.lowercase()}")
-                        )
+                Text("7. Tipo de Pago Obligatorio *:", style = MaterialTheme.typography.labelLarge)
+                if (isAdminActor) {
+                    Surface(
+                        color = InfoBlue.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, InfoBlue.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Default.Percent, contentDescription = null, tint = InfoBlue, modifier = Modifier.size(16.dp))
+                                Text(
+                                    text = "Solo Comisión % habilitado para Administradores",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = InfoBlue
+                                )
+                            }
+                            Text(
+                                text = "Los usuarios de Salario Fijo únicamente pueden ser creados desde el departamento de Gerencia.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = commPctTxt,
                         onValueChange = { commPctTxt = it.filter { c -> c.isDigit() || c == '.' } },
-                        enabled = isPctActive,
-                        label = { Text("Comisión %") },
-                        supportingText = { Text(if (isPctActive) "Obligatorio (> 0%)" else "Deshabilitado (Fijo)") },
-                        modifier = Modifier.weight(1f).testTag("create_user_commission_input"),
+                        enabled = true,
+                        label = { Text("Comisión % *") },
+                        supportingText = { Text("Obligatorio (> 0% y hasta 50%)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier.fillMaxWidth().testTag("create_user_commission_input"),
                         singleLine = true
                     )
-                    OutlinedTextField(
-                        value = bonusTxt,
-                        onValueChange = { bonusTxt = it.filter { c -> c.isDigit() || c == '.' } },
-                        enabled = isFixedActive,
-                        label = { Text("Bono Meta (C$)") },
-                        supportingText = { Text(if (isFixedActive) "Opcional C$" else "Deshabilitado (%)") },
-                        modifier = Modifier.weight(1f).testTag("create_user_bonus_input"),
-                        singleLine = true
-                    )
+                } else {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            FilterChip(
+                                selected = isPctActive,
+                                onClick = { selectCompensationType(CompensationType.PERCENTAGE, FixedSalaryPeriod.STANDARD) },
+                                label = { Text(CompensationType.PERCENTAGE.labelEs) },
+                                modifier = Modifier.testTag("create_user_comp_percentage")
+                            )
+                        }
+                        item {
+                            FilterChip(
+                                selected = isFixedActive && !isBiweeklyActive,
+                                onClick = { selectCompensationType(CompensationType.FIXED, FixedSalaryPeriod.STANDARD) },
+                                label = {
+                                    Text(
+                                        if (!usesPerDrawShifts) "Salario Fijo Mensual" else CompensationType.FIXED.labelEs
+                                    )
+                                },
+                                modifier = Modifier.testTag("create_user_comp_fixed")
+                            )
+                        }
+                        item {
+                            FilterChip(
+                                selected = isBiweeklyActive,
+                                onClick = { selectCompensationType(CompensationType.FIXED, FixedSalaryPeriod.BIWEEKLY) },
+                                label = { Text(FixedSalaryPeriod.BIWEEKLY.labelEs) },
+                                modifier = Modifier.testTag("create_user_comp_biweekly")
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = commPctTxt,
+                            onValueChange = { commPctTxt = it.filter { c -> c.isDigit() || c == '.' } },
+                            enabled = isPctActive,
+                            label = { Text("Comisión %") },
+                            supportingText = { Text(if (isPctActive) "Obligatorio (> 0%)" else "Deshabilitado (Fijo)") },
+                            modifier = Modifier.weight(1f).testTag("create_user_commission_input"),
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = bonusTxt,
+                            onValueChange = { bonusTxt = it.filter { c -> c.isDigit() || c == '.' } },
+                            enabled = isFixedActive,
+                            label = { Text("Bono Meta (C$)") },
+                            supportingText = { Text(if (isFixedActive) "Opcional C$" else "Deshabilitado (%)") },
+                            modifier = Modifier.weight(1f).testTag("create_user_bonus_input"),
+                            singleLine = true
+                        )
+                    }
                 }
-                Text(
-                    text = if (isFixedActive) "Salario Fijo / Jornada por Sorteo (C$) *:" else "Salario Fijo por Sorteo (Bloqueado por Comisión %):",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (isFixedActive) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(value = s1Txt, onValueChange = { s1Txt = it.filter { c -> c.isDigit() || c == '.' } }, enabled = isFixedActive, label = { Text("S1") }, modifier = Modifier.weight(1f).testTag("create_user_s1_input"), singleLine = true)
-                    OutlinedTextField(value = s2Txt, onValueChange = { s2Txt = it.filter { c -> c.isDigit() || c == '.' } }, enabled = isFixedActive, label = { Text("S2") }, modifier = Modifier.weight(1f).testTag("create_user_s2_input"), singleLine = true)
-                    OutlinedTextField(value = s3Txt, onValueChange = { s3Txt = it.filter { c -> c.isDigit() || c == '.' } }, enabled = isFixedActive, label = { Text("S3") }, modifier = Modifier.weight(1f).testTag("create_user_s3_input"), singleLine = true)
+
+                if (!isAdminActor && isBiweeklyActive) {
+                    val dailyEquivPreview = if (parsedBiweeklySalary > 0.0) {
+                        ((parsedBiweeklySalary / 15.0) * 100.0).roundToLong() / 100.0
+                    } else 0.0
+                    OutlinedTextField(
+                        value = biweeklySalaryTxt,
+                        onValueChange = { applyBiweeklyFixedSalary(it) },
+                        enabled = true,
+                        label = { Text("Salario Fijo Quincenal (C$) *") },
+                        leadingIcon = { Icon(Icons.Default.Payments, contentDescription = null) },
+                        supportingText = {
+                            Text(
+                                if (usesPerDrawShifts) {
+                                    "Quincenal (15 días) • Equiv. diario: ${formatMoney(dailyEquivPreview)} • S1 30% / S2 30% / S3 40%"
+                                } else {
+                                    "Obligatorio (> C$ 0) • Monto quincenal (15 días) asignado al ${selectedRole.labelEs}"
+                                }
+                            )
+                        },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("create_user_biweekly_salary_input")
+                    )
+                    if (usesPerDrawShifts) {
+                        Text(
+                            text = "Jornada por Sorteo Equivalente (C$) — 30% / 30% / 40%:",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedTextField(
+                                value = s1Txt,
+                                onValueChange = {
+                                    val next = sanitizeDecimalInput(it)
+                                    s1Txt = next
+                                    syncSellerFixedSalaryFromShifts(next, s2Txt, s3Txt)
+                                },
+                                label = { Text("S1 (30%)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(1f).testTag("create_user_s1_input"),
+                                singleLine = true
+                            )
+                            OutlinedTextField(
+                                value = s2Txt,
+                                onValueChange = {
+                                    val next = sanitizeDecimalInput(it)
+                                    s2Txt = next
+                                    syncSellerFixedSalaryFromShifts(s1Txt, next, s3Txt)
+                                },
+                                label = { Text("S2 (30%)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(1f).testTag("create_user_s2_input"),
+                                singleLine = true
+                            )
+                            OutlinedTextField(
+                                value = s3Txt,
+                                onValueChange = {
+                                    val next = sanitizeDecimalInput(it)
+                                    s3Txt = next
+                                    syncSellerFixedSalaryFromShifts(s1Txt, s2Txt, next)
+                                },
+                                label = { Text("S3 (40%)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(1f).testTag("create_user_s3_input"),
+                                singleLine = true
+                            )
+                        }
+                    }
+                } else if (!isAdminActor && usesPerDrawShifts) {
+                    // Salario Fijo total + distribución automática en Jornada por Sorteo (30% S1, 30% S2, 40% S3)
+                    OutlinedTextField(
+                        value = sellerFixedSalaryTxt,
+                        onValueChange = { applySellerFixedSalary(it) },
+                        enabled = isFixedActive,
+                        label = { Text("Salario Fijo (C$) *") },
+                        leadingIcon = { Icon(Icons.Default.Payments, contentDescription = null) },
+                        supportingText = {
+                            Text(
+                                if (isFixedActive) {
+                                    "Distribución automática: S1 30% • S2 30% • S3 40%"
+                                } else {
+                                    "Deshabilitado por Comisión %"
+                                }
+                            )
+                        },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("create_user_seller_fixed_salary_input")
+                    )
+                    Text(
+                        text = if (isFixedActive) "Jornada por Sorteo (C$) — 30% / 30% / 40% *:" else "Jornada por Sorteo (Bloqueado por Comisión %):",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (isFixedActive) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(
+                            value = s1Txt,
+                            onValueChange = {
+                                val next = sanitizeDecimalInput(it)
+                                s1Txt = next
+                                syncSellerFixedSalaryFromShifts(next, s2Txt, s3Txt)
+                            },
+                            enabled = isFixedActive,
+                            label = { Text("S1 (30%)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.weight(1f).testTag("create_user_s1_input"),
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = s2Txt,
+                            onValueChange = {
+                                val next = sanitizeDecimalInput(it)
+                                s2Txt = next
+                                syncSellerFixedSalaryFromShifts(s1Txt, next, s3Txt)
+                            },
+                            enabled = isFixedActive,
+                            label = { Text("S2 (30%)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.weight(1f).testTag("create_user_s2_input"),
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = s3Txt,
+                            onValueChange = {
+                                val next = sanitizeDecimalInput(it)
+                                s3Txt = next
+                                syncSellerFixedSalaryFromShifts(s1Txt, s2Txt, next)
+                            },
+                            enabled = isFixedActive,
+                            label = { Text("S3 (40%)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.weight(1f).testTag("create_user_s3_input"),
+                            singleLine = true
+                        )
+                    }
+                } else if (!isAdminActor) {
+                    // Para Administrador (y demás roles no-vendedor): campo de Salario Mensual Fijo (sin jornada por sorteos)
+                    OutlinedTextField(
+                        value = monthlySalaryTxt,
+                        onValueChange = { monthlySalaryTxt = it.filter { c -> c.isDigit() || c == '.' } },
+                        enabled = isFixedActive,
+                        label = { Text("Salario Mensual Fijo (C$) *") },
+                        supportingText = {
+                            Text(
+                                if (isFixedActive) {
+                                    "Obligatorio (> C$ 0) • Monto mensual asignado al ${selectedRole.labelEs}"
+                                } else {
+                                    "Deshabilitado por Comisión %"
+                                }
+                            )
+                        },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("create_user_monthly_salary_input")
+                    )
                 }
 
                 if (selectedRole == UserRole.ADMINISTRATOR && actor.roleEnum.isExecutive) {
                     HorizontalDivider()
-                    Text("7. Nombre de Rifa Oficial Asignado (Obligatorio) *:", style = MaterialTheme.typography.labelLarge)
+                    Text("8. Nombre de Rifa Oficial Asignado (Obligatorio) *:", style = MaterialTheme.typography.labelLarge)
                     if (raffleNames.isEmpty()) {
                         Surface(color = RiskRedContainer, shape = RoundedCornerShape(8.dp)) {
                             Text(
@@ -2885,9 +4174,30 @@ private fun CreateUserDialog(
                         OutlinedTextField(value = extName, onValueChange = { extName = it }, label = { Text("Nombre Empresa Cliente SaaS") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(value = quotaTxt, onValueChange = { quotaTxt = it.filter { c -> c.isDigit() } }, label = { Text("Cuota Puestos 1:1") }, modifier = Modifier.weight(1f), singleLine = true)
-                        OutlinedTextField(value = expPctTxt, onValueChange = { expPctTxt = it.filter { c -> c.isDigit() || c == '.' } }, label = { Text("% Gastos Op.") }, modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(
+                            value = quotaTxt,
+                            onValueChange = { quotaTxt = it.filter { c -> c.isDigit() } },
+                            label = { Text("Cuota Vendedores (1:1)") },
+                            supportingText = { Text("Ej. 5 puestos") },
+                            modifier = Modifier.weight(1f).testTag("create_user_admin_booth_quota_input"),
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = rotatorsQuotaTxt,
+                            onValueChange = { rotatorsQuotaTxt = it.filter { c -> c.isDigit() } },
+                            label = { Text("Usuarios Rotadores") },
+                            supportingText = { Text("Ej. 1 rotador") },
+                            modifier = Modifier.weight(1f).testTag("create_user_admin_rotators_quota_input"),
+                            singleLine = true
+                        )
                     }
+                    OutlinedTextField(
+                        value = expPctTxt,
+                        onValueChange = { expPctTxt = it.filter { c -> c.isDigit() || c == '.' } },
+                        label = { Text("% Gastos Operativos Deducibles") },
+                        modifier = Modifier.fillMaxWidth().testTag("create_user_admin_expense_pct_input"),
+                        singleLine = true
+                    )
                 }
 
                 // Offline mode is strictly exclusive to Sellers & Rotators/Substitutes
@@ -2906,20 +4216,42 @@ private fun CreateUserDialog(
                             )
                         }
                     } else if (actor.roleEnum.isExecutive && availableAdmins.isNotEmpty()) {
-                        Text("Administrador Responsable (hereda Rifa e Interno/Externo):", style = MaterialTheme.typography.labelMedium)
+                        Text("Administrador Responsable (verificación previa de espacio):", style = MaterialTheme.typography.labelMedium)
                         availableAdmins.forEach { adm ->
+                            val usedForRole = usedSlotsForAdmin(adm, selectedRole)
+                            val maxForRole = maxSlotsForAdmin(adm, selectedRole)
+                            val atMax = isAdminAtMax(adm, selectedRole)
+                            val freeForRole = (maxForRole - usedForRole).coerceAtLeast(0)
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier.fillMaxWidth().clickable { assignedAdminId = adm.id }
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !atMax) { assignedAdminId = adm.id }
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                    RadioButton(selected = assignedAdminId == adm.id, onClick = { assignedAdminId = adm.id })
+                                    RadioButton(
+                                        selected = assignedAdminId == adm.id && !atMax,
+                                        enabled = !atMax,
+                                        onClick = { if (!atMax) assignedAdminId = adm.id }
+                                    )
                                     Column {
-                                        Text("${adm.fullName} (ID: ${adm.id.take(8).uppercase()})", style = MaterialTheme.typography.bodySmall)
-                                        if (adm.assignedRaffleName.isNotBlank()) {
-                                            Text("Rifa: ${adm.assignedRaffleName}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                                        }
+                                        Text(
+                                            "${adm.fullName} ($usedForRole/$maxForRole)",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (atMax) RiskRed else MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = if (atMax) {
+                                                "SIN ESPACIO DISPONIBLE (DENEGADO)"
+                                            } else if (adm.assignedRaffleName.isNotBlank()) {
+                                                "$freeForRole espacio(s) disp. • Rifa: ${adm.assignedRaffleName}"
+                                            } else {
+                                                "$freeForRole espacio(s) disponible(s)"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (atMax) RiskRed else RiskGreen
+                                        )
                                     }
                                 }
                                 ClassificationBadge(isExternal = adm.isExternalRental)
@@ -2950,24 +4282,59 @@ private fun CreateUserDialog(
             Button(
                 enabled = isFormValid,
                 onClick = {
-                    val s1 = if (isFixedActive) (s1Txt.toDoubleOrNull() ?: 0.0) else 0.0
-                    val s2 = if (isFixedActive) (s2Txt.toDoubleOrNull() ?: 0.0) else 0.0
-                    val s3 = if (isFixedActive) (s3Txt.toDoubleOrNull() ?: 0.0) else 0.0
+                    val s1 = if (isFixedActive && usesPerDrawShifts) (s1Txt.toDoubleOrNull() ?: 0.0) else 0.0
+                    val s2 = if (isFixedActive && usesPerDrawShifts) (s2Txt.toDoubleOrNull() ?: 0.0) else 0.0
+                    val s3 = if (isFixedActive && usesPerDrawShifts) (s3Txt.toDoubleOrNull() ?: 0.0) else 0.0
+                    val monthlySalaryVal = if (isFixedActive && !isBiweeklyActive && !usesPerDrawShifts) (monthlySalaryTxt.toDoubleOrNull() ?: 0.0) else 0.0
+                    val biweeklySalaryVal = if (isBiweeklyActive) (biweeklySalaryTxt.toDoubleOrNull() ?: 0.0) else 0.0
                     val bonusVal = if (isFixedActive) (bonusTxt.toDoubleOrNull() ?: 0.0) else 0.0
                     val commVal = if (isPctActive) (commPctTxt.toDoubleOrNull() ?: 0.0) else 0.0
                     val effectiveOffline = isOffline && selectedRole.isStandardSeller
                     val effectiveAdminId = if (actor.roleEnum == UserRole.ADMINISTRATOR) actor.id else assignedAdminId
                     val effectiveRaffleId = if (selectedRole == UserRole.ADMINISTRATOR) selectedRaffleId else ""
+                    val effectiveDaily = when {
+                        isBiweeklyActive -> ((biweeklySalaryVal / 15.0) * 100.0).roundToLong() / 100.0
+                        usesPerDrawShifts -> s1 + s2 + s3
+                        else -> monthlySalaryVal / 30.0
+                    }
+                    val effectiveRotatorsQuota = if (selectedRole == UserRole.ADMINISTRATOR) (rotatorsQuotaTxt.toIntOrNull() ?: 1) else 0
                     onSubmit(
-                        username, fullName.trim(), idNumber.trim(), password, selectedRole,
-                        isExternal, extName, quotaTxt.toIntOrNull() ?: 5, expPctTxt.toDoubleOrNull() ?: 3.0,
-                        effectiveOffline, compType, commVal,
-                        s1 + s2 + s3, s1, s2, s3, bonusVal, facialBio,
-                        effectiveAdminId, effectiveRaffleId
+                        CreateUserFormSubmission(
+                            username = username,
+                            fullName = fullName.trim(),
+                            idNumber = idNumber.trim(),
+                            whatsappContact = sanitizeWhatsappContactInput(whatsappContact),
+                            password = password,
+                            role = selectedRole,
+                            isExternal = isExternal,
+                            extName = extName,
+                            quota = quotaTxt.toIntOrNull() ?: 5,
+                            rotatorsQuota = effectiveRotatorsQuota,
+                            expPct = expPctTxt.toDoubleOrNull() ?: 3.0,
+                            isOffline = effectiveOffline,
+                            comp = if (isAdminActor) CompensationType.PERCENTAGE else compType,
+                            fixedSalaryPeriod = if (isFixedActive) fixedSalaryPeriod else FixedSalaryPeriod.STANDARD,
+                            commPct = commVal,
+                            monthlyFixedSalary = monthlySalaryVal,
+                            biweeklyFixedSalary = biweeklySalaryVal,
+                            dailyWage = effectiveDaily,
+                            s1 = s1,
+                            s2 = s2,
+                            s3 = s3,
+                            bonus = bonusVal,
+                            bio = facialBio,
+                            assignedAdminId = effectiveAdminId,
+                            assignedRaffleId = effectiveRaffleId
+                        )
                     )
                 },
+                colors = createActionButtonColors(),
                 modifier = Modifier.testTag("create_user_confirm_btn")
-            ) { Text("Crear Cuenta") }
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(if (!isAdminAssignmentValid) "Sin Espacio Disponible" else "Crear Cuenta")
+            }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } }
     )
@@ -2985,7 +4352,8 @@ private fun CreateBoothDialog(
     onSubmit: (
         raffleId: String, name: String, location: String, receiptIconKey: String, customLogoUri: String,
         sellerId: String, limit: Double, drawIds: List<String>, drawSalesLimits: Map<String, Double>,
-        capMode: CapMode, regime: SalesRegime, printOn: Boolean
+        capMode: CapMode, regime: SalesRegime, printOn: Boolean, qrPrintOn: Boolean, raffleNamePrintOn: Boolean,
+        monthlyRentAmount: Double, monthlyElectricityAmount: Double
     ) -> Unit
 ) {
     val context = LocalContext.current
@@ -3014,6 +4382,14 @@ private fun CreateBoothDialog(
         mutableStateOf(preferred)
     }
     var limitTxt by remember(existingBooth) { mutableStateOf((existingBooth?.salesLimit ?: 500.0).toInt().toString()) }
+    var monthlyRentTxt by remember(existingBooth) {
+        val v = existingBooth?.monthlyRentAmount ?: 0.0
+        mutableStateOf(if (v > 0.005) if (v % 1.0 == 0.0) v.toInt().toString() else "%.2f".format(Locale.US, v) else "")
+    }
+    var monthlyElectricityTxt by remember(existingBooth) {
+        val v = existingBooth?.monthlyElectricityAmount ?: 0.0
+        mutableStateOf(if (v > 0.005) if (v % 1.0 == 0.0) v.toInt().toString() else "%.2f".format(Locale.US, v) else "")
+    }
     var selectedDrawIds by remember(existingBooth, validDrawIds) {
         val existingValid = existingBooth?.permittedDrawIds
             ?.filter { it in validDrawIds }
@@ -3035,6 +4411,8 @@ private fun CreateBoothDialog(
     var capMode by remember(existingBooth) { mutableStateOf(existingBooth?.capModeEnum ?: CapMode.DYNAMIC) }
     var regime by remember(existingBooth) { mutableStateOf(existingBooth?.salesRegimeEnum ?: SalesRegime.CONDITIONAL) }
     var printOn by remember(existingBooth) { mutableStateOf(existingBooth?.physicalPrintEnabled ?: true) }
+    var qrPrintOn by remember(existingBooth) { mutableStateOf(existingBooth?.qrPrintEnabled ?: true) }
+    var raffleNamePrintOn by remember(existingBooth) { mutableStateOf(existingBooth?.raffleNamePrintEnabled ?: true) }
 
     val dynamicEvaluations = remember(existingBooth?.id, draws, finishedDrawRecords) {
         val targetBoothId = existingBooth?.id.orEmpty()
@@ -3063,6 +4441,8 @@ private fun CreateBoothDialog(
 
     val activeSelectedDrawIds = selectedDrawIds.filter { it in validDrawIds }.toSet()
     val parsedLimit = limitTxt.toDoubleOrNull() ?: 0.0
+    val parsedMonthlyRent = monthlyRentTxt.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+    val parsedMonthlyElectricity = monthlyElectricityTxt.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
     val parsedSelectedDrawCaps = activeSelectedDrawIds.associateWith { id ->
         if (capMode == CapMode.DYNAMIC) {
             dynamicEvaluations[id]?.adjustedDynamicCap ?: DynamicBoothCapCalculator.MIN_DYNAMIC_CAP
@@ -3120,6 +4500,59 @@ private fun CreateBoothDialog(
                     }
                 }
 
+                // Option for Administrator to decide whether to print the booth's Raffle Name on tickets
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (raffleNamePrintOn) MaterialTheme.colorScheme.primary.copy(alpha = 0.09f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (raffleNamePrintOn) MaterialTheme.colorScheme.primary.copy(alpha = 0.42f) else MaterialTheme.colorScheme.outlineVariant
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ConfirmationNumber,
+                                contentDescription = "Imprimir nombre de la rifa en boletos",
+                                tint = if (raffleNamePrintOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column {
+                                Text(
+                                    text = "Imprimir Nombre de la Rifa en Boletos",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = if (raffleNamePrintOn) {
+                                        "Sí — Se imprimirá el nombre de la rifa del puesto en cada boleto"
+                                    } else {
+                                        "No — Se omitirá el nombre de la rifa al imprimir los boletos"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (raffleNamePrintOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = raffleNamePrintOn,
+                            onCheckedChange = { raffleNamePrintOn = it },
+                            modifier = Modifier.testTag("booth_raffle_name_print_switch")
+                        )
+                    }
+                }
+
                 // Separate Field 2: Booth Name (Official Accounting Identifier)
                 OutlinedTextField(
                     value = name,
@@ -3145,6 +4578,49 @@ private fun CreateBoothDialog(
                     },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("booth_limit_input")
+                )
+
+                // Monthly local expenses: Rent (Alquiler) & Electricity (Energía Eléctrica)
+                Text("Gastos Locales Mensuales del Puesto (C$/mes):", style = MaterialTheme.typography.labelLarge)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = monthlyRentTxt,
+                        onValueChange = { raw ->
+                            val clean = raw.filter { c -> c.isDigit() || c == '.' }
+                            if (clean.count { c -> c == '.' } <= 1) monthlyRentTxt = clean
+                        },
+                        label = { Text("Alquiler (C$)") },
+                        placeholder = { Text("0.00") },
+                        prefix = { Text("C$ ") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("booth_monthly_rent_input")
+                    )
+                    OutlinedTextField(
+                        value = monthlyElectricityTxt,
+                        onValueChange = { raw ->
+                            val clean = raw.filter { c -> c.isDigit() || c == '.' }
+                            if (clean.count { c -> c == '.' } <= 1) monthlyElectricityTxt = clean
+                        },
+                        label = { Text("Energía (C$)") },
+                        placeholder = { Text("0.00") },
+                        prefix = { Text("C$ ") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("booth_monthly_electricity_input")
+                    )
+                }
+                Text(
+                    text = "Máximo 1 pago de Alquiler y 1 pago de Energía por puesto en cada mes calendario (01–30/31), ya sea registrado por el Administrador o el Vendedor.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
                 // Custom Booth Logo Image Upload (Zero-Permission Photo Picker -> Persisted Permanently in Room DB)
@@ -3239,15 +4715,15 @@ private fun CreateBoothDialog(
                     }
                 }
 
-                Text("5. Vendedor / Rotador Disponible (Agregados por Usted) *:", style = MaterialTheme.typography.labelLarge)
+                Text("5. Vendedor Titular Disponible (Agregados por Usted) *:", style = MaterialTheme.typography.labelLarge)
                 Text(
-                    text = "Solo se muestran Vendedores y Rotadores agregados por usted sin puesto asignado (1 puesto por usuario; los rotadores registran historial automático para RRHH).",
+                    text = "Solo se asignan Vendedores titulares de forma permanente (1 puesto por vendedor). Para asignar un Rotador temporalmente a un sorteo o fecha, use el botón 'Rotador' en la tarjeta del puesto.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 if (sellers.isEmpty()) {
                     Text(
-                        "No hay Vendedores o Rotadores agregados por usted sin puesto asignado. Cree uno nuevo o libere un puesto.",
+                        "No hay Vendedores titulares agregados por usted sin puesto asignado. Cree un Vendedor nuevo o libere un puesto.",
                         color = RiskRed,
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -3289,7 +4765,7 @@ private fun CreateBoothDialog(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "Regla de Tope Dinámico Automático: cada día el sistema valida todos los puestos con tope dinámico, calcula el promedio de los últimos 3 sorteos del mismo nombre (mínimo C$ 5,000) y actualiza automáticamente el tope de premio máximo de cada sorteo local asignado al puesto.",
+                            text = "Regla de Tope Dinámico Automático (cada día al generar los sorteos según promedio de últimas 3 ventas por sorteo): <1,000 → 5,000 | 1,000–1,500 → 6,500 | 1,500–2,000 → 8,500 | 2,000–2,500 → 9,000 | 2,500–3,000 → 10,500 | 3,000–4,000 → 12,000 | 4,000–5,000 → 15,000 | 5,000–7,000 → 18,000 | ≥7,000 → 50,000.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
                             modifier = Modifier.padding(10.dp)
@@ -3300,7 +4776,7 @@ private fun CreateBoothDialog(
                 Text("6. Sorteos Disponibles y Tope de Premio Local por Sorteo *:", style = MaterialTheme.typography.labelLarge)
                 Text(
                     text = if (capMode == CapMode.DYNAMIC) {
-                        "En Tope Dinámico, el tope local por sorteo se calcula automáticamente al guardar según los últimos 3 sorteos del mismo nombre (mín. C$ 5,000)."
+                        "En Tope Dinámico, el tope de premio máximo por sorteo se asigna automáticamente por tramo según el promedio de las últimas 3 ventas y se actualiza cada día al generar los sorteos."
                     } else {
                         "Defina el tope de premio local total (C$) para cada sorteo habilitado en este puesto (tope de premio equivalente, no de venta total)."
                     },
@@ -3420,9 +4896,108 @@ private fun CreateBoothDialog(
                     }
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                    Text("Impresión Física de Boletos", style = MaterialTheme.typography.bodyMedium)
-                    Switch(checked = printOn, onCheckedChange = { printOn = it })
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (printOn) RiskGreenContainer.copy(alpha = 0.45f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (printOn) RiskGreen.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Print,
+                                contentDescription = null,
+                                tint = if (printOn) RiskGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column {
+                                Text(
+                                    text = "Impresión Física de Boletos",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = if (printOn) {
+                                        "Activo — Impresión térmica habilitada"
+                                    } else {
+                                        "Inactivo — Solo recibo digital, QR y WhatsApp"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (printOn) RiskGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = printOn,
+                            onCheckedChange = { printOn = it },
+                            modifier = Modifier.testTag("booth_physical_print_switch")
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (qrPrintOn) ImperialTeal.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (qrPrintOn) ImperialTeal.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.QrCode2,
+                                contentDescription = "Impresión de código QR",
+                                tint = if (qrPrintOn) ImperialTeal else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column {
+                                Text(
+                                    text = "Impresión de Código QR en Boletos",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = if (qrPrintOn) {
+                                        "Activo — Imprime QR en tamaño fijo 3×3 cm (no modificable por ningún usuario)"
+                                    } else {
+                                        "Desactivado — Imprime sin QR (conserva tamaño fijo 3×3 cm no modificable)"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (qrPrintOn) ImperialTeal else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = qrPrintOn,
+                            onCheckedChange = { qrPrintOn = it },
+                            modifier = Modifier.testTag("booth_qr_print_switch")
+                        )
+                    }
                 }
 
                 if (validationHint != null) {
@@ -3458,11 +5033,22 @@ private fun CreateBoothDialog(
                         parsedSelectedDrawCaps,
                         capMode,
                         regime,
-                        printOn
+                        printOn,
+                        qrPrintOn,
+                        raffleNamePrintOn,
+                        parsedMonthlyRent,
+                        parsedMonthlyElectricity
                     )
                 },
+                colors = if (existingBooth == null) createActionButtonColors() else ButtonDefaults.buttonColors(),
                 modifier = Modifier.testTag("save_booth_confirm_btn")
-            ) { Text(if (existingBooth == null) "Crear Puesto" else "Guardar Puesto") }
+            ) {
+                if (existingBooth == null) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                }
+                Text(if (existingBooth == null) "Crear Puesto" else "Guardar Puesto")
+            }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } }
     )

@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddShoppingCart
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material3.*
@@ -22,6 +23,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.ui.theme.ActionCreateGreen
 import com.example.ui.theme.CountdownVibrantOrange
 import com.example.ui.theme.ImperialTeal
 import com.example.ui.theme.InfoBlue
@@ -41,7 +43,17 @@ enum class PosKeypadField {
  * formatting remains deterministic and unit-testable.
  */
 object PosKeypadInputReducer {
-    fun appendToNumber(current: String, token: String): String {
+    fun appendToNumber(
+        current: String,
+        token: String,
+        rangeModeEnabled: Boolean = true
+    ): String {
+        if (!rangeModeEnabled) {
+            if (token.isEmpty() || !token.all { it.isDigit() }) return current
+            val digitsOnly = current.filter { it.isDigit() }
+            if (digitsOnly.length >= 2) return digitsOnly.take(2)
+            return (digitsOnly + token).take(2)
+        }
         if (current.length >= 24) return current
         return when (token) {
             "-", "," -> {
@@ -51,6 +63,21 @@ object PosKeypadInputReducer {
             "00" -> current + "00"
             else -> if (token.all { it.isDigit() }) current + token else current
         }
+    }
+
+    fun sanitizeNumberForMode(current: String, rangeModeEnabled: Boolean): String {
+        return if (rangeModeEnabled) current else current.filter { it.isDigit() }.take(2)
+    }
+
+    fun shouldAutoSelectAmountAfterNumberEntry(
+        previous: String,
+        updated: String,
+        rangeModeEnabled: Boolean
+    ): Boolean {
+        return !rangeModeEnabled &&
+            updated != previous &&
+            updated.length == 2 &&
+            updated.all { it.isDigit() }
     }
 
     fun appendToAmount(current: String, token: String): String {
@@ -85,6 +112,7 @@ fun PosNumericKeypad(
     currencySymbol: String,
     activeField: PosKeypadField,
     enabled: Boolean,
+    rangeModeEnabled: Boolean = false,
     presetAmounts: List<String> = listOf("5", "10", "20", "50", "100"),
     onSelectField: (PosKeypadField) -> Unit,
     onNumberChange: (String) -> Unit,
@@ -100,7 +128,21 @@ fun PosNumericKeypad(
         if (!enabled) return
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         if (activeField == PosKeypadField.NUMBER) {
-            onNumberChange(PosKeypadInputReducer.appendToNumber(numberInput, token))
+            val nextNumber = PosKeypadInputReducer.appendToNumber(
+                current = numberInput,
+                token = token,
+                rangeModeEnabled = rangeModeEnabled
+            )
+            onNumberChange(nextNumber)
+            if (
+                PosKeypadInputReducer.shouldAutoSelectAmountAfterNumberEntry(
+                    previous = numberInput,
+                    updated = nextNumber,
+                    rangeModeEnabled = rangeModeEnabled
+                )
+            ) {
+                onSelectField(PosKeypadField.AMOUNT)
+            }
         } else {
             onAmountChange(PosKeypadInputReducer.appendToAmount(amountInput, token))
         }
@@ -132,14 +174,14 @@ fun PosNumericKeypad(
             .testTag("pos_numeric_keypad"),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // 1. Active Target Display Strip (Nº / Rango & Monto C$ fields above quick-sale preset buttons)
+        // 1. Active Target Display Strip (Número / Rango & Monto C$ fields above quick-sale preset buttons)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             KeypadTargetBox(
-                label = "Nº / Rango",
-                value = numberInput.ifBlank { "00-99" },
+                label = if (rangeModeEnabled) "Rango 00-99" else "Número (2 díg.)",
+                value = numberInput.ifBlank { if (rangeModeEnabled) "00-99" else "00" },
                 isPlaceholder = numberInput.isBlank(),
                 isActive = activeField == PosKeypadField.NUMBER,
                 accentColor = ImperialTeal,
@@ -216,11 +258,11 @@ fun PosNumericKeypad(
             }
         }
 
-        // Row 1: 7 | 8 | 9 | Backspace
+        // Row 1: 1 | 2 | 3 | Backspace
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            KeypadDigitKey("7", enabled, { handleToken("7") }, Modifier.weight(1f).testTag("pos_key_7"))
-            KeypadDigitKey("8", enabled, { handleToken("8") }, Modifier.weight(1f).testTag("pos_key_8"))
-            KeypadDigitKey("9", enabled, { handleToken("9") }, Modifier.weight(1f).testTag("pos_key_9"))
+            KeypadDigitKey("1", enabled, { handleToken("1") }, Modifier.weight(1f).testTag("pos_key_1"))
+            KeypadDigitKey("2", enabled, { handleToken("2") }, Modifier.weight(1f).testTag("pos_key_2"))
+            KeypadDigitKey("3", enabled, { handleToken("3") }, Modifier.weight(1f).testTag("pos_key_3"))
             KeypadActionKey(
                 enabled = enabled,
                 containerColor = MaterialTheme.colorScheme.secondaryContainer,
@@ -258,15 +300,16 @@ fun PosNumericKeypad(
             }
         }
 
-        // Row 3: 1 | 2 | 3 | Range "-" (for Number) or Decimal "." (for Amount)
+        // Row 3: 7 | 8 | 9 | Range "-" (for Number) or Decimal "." (for Amount)
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            KeypadDigitKey("1", enabled, { handleToken("1") }, Modifier.weight(1f).testTag("pos_key_1"))
-            KeypadDigitKey("2", enabled, { handleToken("2") }, Modifier.weight(1f).testTag("pos_key_2"))
-            KeypadDigitKey("3", enabled, { handleToken("3") }, Modifier.weight(1f).testTag("pos_key_3"))
+            KeypadDigitKey("7", enabled, { handleToken("7") }, Modifier.weight(1f).testTag("pos_key_7"))
+            KeypadDigitKey("8", enabled, { handleToken("8") }, Modifier.weight(1f).testTag("pos_key_8"))
+            KeypadDigitKey("9", enabled, { handleToken("9") }, Modifier.weight(1f).testTag("pos_key_9"))
             val specialSymbol = if (activeField == PosKeypadField.NUMBER) "-" else "."
             val specialSubtitle = if (activeField == PosKeypadField.NUMBER) "Rango" else "Dec."
+            val specialKeyEnabled = enabled && (activeField == PosKeypadField.AMOUNT || rangeModeEnabled)
             KeypadActionKey(
-                enabled = enabled,
+                enabled = specialKeyEnabled,
                 containerColor = MaterialTheme.colorScheme.surfaceVariant,
                 contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 onClick = { handleToken(specialSymbol) },
@@ -289,10 +332,10 @@ fun PosNumericKeypad(
             }
         }
 
-        // Row 4: 00 | 0 | Relocated Voz | Relocated Agregar (replaces removed comma & '+' keys)
+        // Row 4: 0 | 00 | Relocated Voz | Relocated Agregar (replaces removed comma & '+' keys)
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            KeypadDigitKey("00", enabled, { handleToken("00") }, Modifier.weight(0.85f).testTag("pos_key_00"))
             KeypadDigitKey("0", enabled, { handleToken("0") }, Modifier.weight(0.85f).testTag("pos_key_0"))
+            KeypadDigitKey("00", enabled, { handleToken("00") }, Modifier.weight(0.85f).testTag("pos_key_00"))
             KeypadActionKey(
                 enabled = enabled,
                 containerColor = VoiceSkyBlue,
@@ -322,7 +365,7 @@ fun PosNumericKeypad(
             }
             KeypadActionKey(
                 enabled = enabled,
-                containerColor = RiskGreen,
+                containerColor = ActionCreateGreen,
                 contentColor = Color.White,
                 onClick = {
                     if (!enabled) return@KeypadActionKey
@@ -337,7 +380,7 @@ fun PosNumericKeypad(
                     modifier = Modifier.padding(horizontal = 6.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.AddShoppingCart,
+                        imageVector = Icons.Default.Add,
                         contentDescription = "Agregar al boleto",
                         modifier = Modifier.size(18.dp)
                     )

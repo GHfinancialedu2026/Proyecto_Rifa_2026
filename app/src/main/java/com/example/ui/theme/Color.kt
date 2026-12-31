@@ -31,6 +31,7 @@ val SubtleBorderDark = Color(0xFF263B54)
 val RiskGreen = Color(0xFF0F9D68)
 val RiskGreenContainer = Color(0xFFDDF7EC)
 val RiskGreenDarkContainer = Color(0xFF0C3B2B)
+val ActionCreateGreen = Color(0xFF15803D)
 
 val RiskAmber = Color(0xFFD98A00)
 val RiskAmberContainer = Color(0xFFFFF3D1)
@@ -46,6 +47,27 @@ val CountdownVibrantOrange = Color(0xFFFF6D00)
 val CountdownVibrantAmber = Color(0xFFFF9100)
 val CountdownBackdropDark = Color(0xFF0E1D30)
 val VoiceSkyBlue = Color(0xFF0EA5E9)
+val BoothEditOrange = Color(0xFFEA580C)
+val BoothSuspendYellow = Color(0xFFFACC15)
+
+// System-Wide Notification & Alert Panel Header Tokens
+// Soft Rose (Rosa suave) for all alert notification panel headers (luminance ~0.53 -> crisp dark ink contrast)
+val AlertSoftRose = Color(0xFFF6ACC3)
+val AlertSoftRoseContainer = Color(0xFFFFF1F6)
+val AlertSoftRoseDarkContainer = Color(0xFF2D1620)
+val AlertSoftRoseAccentText = Color(0xFFA61E4D)
+
+// Distinct Curated Booth Accent Palette for Admin Caja Booth Selection Emphasis
+val BoothDistinctPalette = listOf(
+    Color(0xFF0F6B7A), // Imperial Teal
+    Color(0xFF1D4ED8), // Cobalt Blue
+    Color(0xFF6B3FA0), // Royal Plum
+    Color(0xFF0E6B47), // Forest Emerald
+    Color(0xFFB45309), // Warm Copper
+    Color(0xFF0284C7), // Ocean Azure
+    Color(0xFF9F1239), // Deep Berry
+    Color(0xFF3730A3)  // Executive Indigo
+)
 
 // Seller 00-99 Matrix Light & Dark Adaptive Palette
 val MatrixLightGraySheetBg = Color(0xFFF2F4F7)
@@ -111,3 +133,30 @@ val RotatorCopperLight = Color(0xFFFDBA74)
 val RotatorContainer = Color(0xFFFFEDD5)
 val RotatorDarkContainer = Color(0xFF5C1E0B)
 val RotatorAmber = Color(0xFFD97706)
+
+// Distinct Curated Scrollable Submenu Palette (High-contrast visual separation per option)
+val SubmenuTeal = Color(0xFF0F6B7A)
+val SubmenuIndigo = Color(0xFF3730A3)
+val SubmenuCobalt = Color(0xFF1D4ED8)
+val SubmenuAmber = Color(0xFFB45309)
+val SubmenuCopper = Color(0xFF9A3412)
+val SubmenuEmerald = Color(0xFF0E6B47)
+val SubmenuPlum = Color(0xFF6B3FA0)
+val SubmenuBerry = Color(0xFF9F1239)
+val SubmenuOcean = Color(0xFF0369A1)
+val SubmenuSlate = Color(0xFF334155)
+val SubmenuOlive = Color(0xFF3F6212)
+
+val SubmenuDistinctAccentPalette = listOf(
+    SubmenuTeal,
+    SubmenuIndigo,
+    SubmenuCobalt,
+    SubmenuAmber,
+    SubmenuCopper,
+    SubmenuEmerald,
+    SubmenuPlum,
+    SubmenuBerry,
+    SubmenuOcean,
+    SubmenuSlate,
+    SubmenuOlive
+)

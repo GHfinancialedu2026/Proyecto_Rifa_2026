@@ -10,6 +10,13 @@
     <string name="global_paused_banner">OPERACIONES GLOBALES PAUSADAS POR EL DUEÑO</string>
     <string name="offline_mode_badge">MODO 100% OFFLINE • DISPOSITIVO ÚNICO</string>
     <string name="pos_scan_qr_button">Escanear QR</string>
+    <string name="pos_multi_draw_future_button">Otros Sorteos</string>
+    <string name="pos_multi_draw_future_title">Otros Sorteos y Fechas Futuras</string>
+    <string name="pos_multi_draw_future_subtitle">Vende en otros sorteos activos o fechas posteriores y cobra el total</string>
+    <string name="pos_multi_draw_workflow_notice_title">Aviso importante</string>
+    <string name="pos_multi_draw_workflow_notice_body">Primero seleccione los turnos y la fecha, y luego agregue los números para que las facturas se creen correctamente y así se cargue el monto total a cobrar.</string>
+    <string name="pos_lock_amount_label">Fijar Monto</string>
+    <string name="pos_range_mode_label">Rango 00-99</string>
     <string name="pos_scan_qr_title">Escanear Código QR de Boleto</string>
     <string name="pos_replicate_popup_title">Replicar Venta de Boleto</string>
     <string name="pos_replicate_multi_draw_section">Vender en Varios Sorteos Activos Hoy</string>

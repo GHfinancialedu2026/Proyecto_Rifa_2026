@@ -22,16 +22,23 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToLong
+import android.os.SystemClock
 import com.example.data.local.DrawEntity
 import com.example.data.local.TicketSaleEntity
 import com.example.data.repository.DailyDrawRegistryBuilder
 import com.example.data.repository.RestrictedNumberValidator
 import com.example.ui.theme.*
+import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
@@ -282,6 +289,42 @@ object NumberMatrixAggregator {
         prizeAmount >= 1_000.0 -> "${"%.1f".format(Locale.US, prizeAmount / 1_000.0).removeSuffix(".0")}k"
         else -> prizeAmount.toInt().toString()
     }
+
+    /**
+     * Formats the total prize amount as its complete numeric value (no 'k' or 'M' abbreviations)
+     * for display inside 00-99 matrix cells.
+     */
+    fun formatFullPrize(prizeAmount: Double): String {
+        val rounded = prizeAmount.roundToLong().coerceAtLeast(0L)
+        return rounded.toString()
+    }
+
+    /**
+     * Dynamically scales prize text size based on digit count and real rendered cell dimensions
+     * so full numeric totals (e.g. 3200, 15000, 150000, 1500000) always fit inside one cell cleanly.
+     */
+    fun computeFullPrizeFontSizeSp(
+        charCount: Int,
+        cellWidthDp: Float,
+        cellHeightDp: Float
+    ): Float {
+        val safeChars = charCount.coerceAtLeast(1)
+        val usableWidth = (cellWidthDp - 2.0f).coerceAtLeast(20f)
+        val widthFitSp = usableWidth / (safeChars * 0.54f)
+        val heightCapSp = when {
+            cellHeightDp < 30f -> 7.6f
+            cellHeightDp < 35f -> 8.2f
+            else -> 9.0f
+        }
+        val charCapSp = when {
+            safeChars <= 3 -> heightCapSp
+            safeChars == 4 -> heightCapSp.coerceAtMost(8.4f)
+            safeChars == 5 -> heightCapSp.coerceAtMost(7.6f)
+            safeChars == 6 -> heightCapSp.coerceAtMost(6.8f)
+            else -> heightCapSp.coerceAtMost(6.0f)
+        }
+        return minOf(widthFitSp, charCapSp).coerceIn(5.0f, heightCapSp)
+    }
 }
 
 /**
@@ -299,9 +342,27 @@ fun NumberMatrixDateSearchBar(
     onDateSelected: (Long) -> Unit,
     testTagPrefix: String,
     macroBoothSummary: String? = null,
+    consultedAtMillis: Long = System.currentTimeMillis(),
+    compactConsultedTimeInline: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     var showDatePicker by remember { mutableStateOf(false) }
+
+    // Live 1-second consultation clock anchored to the authoritative time passed in
+    val anchorElapsedMs = remember(consultedAtMillis) { SystemClock.elapsedRealtime() }
+    var liveConsultedMillis by remember(consultedAtMillis) { mutableLongStateOf(consultedAtMillis) }
+    LaunchedEffect(consultedAtMillis) {
+        while (true) {
+            val delta = (SystemClock.elapsedRealtime() - anchorElapsedMs).coerceAtLeast(0L)
+            liveConsultedMillis = consultedAtMillis + delta
+            delay(1_000L)
+        }
+    }
+    val consultedTimeFormatted = remember(liveConsultedMillis / 1_000L, timeZone.id) {
+        SimpleDateFormat("hh:mm:ss a", Locale.US).apply {
+            this.timeZone = timeZone
+        }.format(Date(liveConsultedMillis))
+    }
 
     val selectedDayKey = remember(selectedDateMillis, timeZone.id) {
         DailyDrawRegistryBuilder.dayKeyOf(selectedDateMillis, timeZone)
@@ -333,9 +394,77 @@ fun NumberMatrixDateSearchBar(
             .testTag("${testTagPrefix}_date_search_bar")
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.padding(
+                horizontal = if (compactConsultedTimeInline) 10.dp else 12.dp,
+                vertical = if (compactConsultedTimeInline) 6.dp else 10.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(if (compactConsultedTimeInline) 5.dp else 8.dp)
         ) {
+            if (!compactConsultedTimeInline) {
+                // Standout Live Consultation Time Strip inside the Consultation Panel
+                Surface(
+                    color = MidnightNavy,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.5.dp, BurnishedGold),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("${testTagPrefix}_consulted_time_badge")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(CountdownVibrantOrange)
+                            )
+                            Icon(
+                                imageVector = Icons.Default.Schedule,
+                                contentDescription = "Hora de consulta de la matriz",
+                                tint = BurnishedGoldLight,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "HORA DE CONSULTA",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.ExtraBold,
+                                    letterSpacing = 0.6.sp
+                                ),
+                                color = BurnishedGoldLight,
+                                maxLines = 1
+                            )
+                        }
+                        Surface(
+                            color = CountdownVibrantOrange,
+                            shape = RoundedCornerShape(7.dp)
+                        ) {
+                            Text(
+                                text = consultedTimeFormatted,
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 13.5.sp
+                                ),
+                                color = Color.White,
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .padding(horizontal = 9.dp, vertical = 3.dp)
+                                    .testTag("${testTagPrefix}_consulted_time_value")
+                            )
+                        }
+                    }
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -343,21 +472,21 @@ fun NumberMatrixDateSearchBar(
             ) {
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                    verticalArrangement = Arrangement.spacedBy(if (compactConsultedTimeInline) 1.dp else 2.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.CalendarMonth,
                             contentDescription = "Fecha consultada en matriz",
                             tint = palette.soldCellBg,
-                            modifier = Modifier.size(15.dp)
+                            modifier = Modifier.size(if (compactConsultedTimeInline) 14.dp else 15.dp)
                         )
                         Text(
-                            text = if (isToday) "Fecha: $displayDate (Hoy)" else "Fecha búsqueda: $displayDate",
-                            style = MaterialTheme.typography.labelLarge.copy(
+                            text = if (isToday) "Fecha: $displayDate (Hoy)" else "Fecha: $displayDate",
+                            style = (if (compactConsultedTimeInline) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge).copy(
                                 fontFamily = JetBrainsMonoFontFamily,
                                 fontWeight = FontWeight.Bold
                             ),
@@ -370,16 +499,16 @@ fun NumberMatrixDateSearchBar(
                     if (selectedDraw != null) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Schedule,
                                 contentDescription = "Hora del sorteo",
                                 tint = palette.secondaryText,
-                                modifier = Modifier.size(13.dp)
+                                modifier = Modifier.size(12.dp)
                             )
                             Text(
-                                text = "Sorteo: ${selectedDraw.name} • Hora cierre: ${selectedDraw.cutoffTime}",
+                                text = "${selectedDraw.name} • Cierre: ${selectedDraw.cutoffTime}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = palette.secondaryText,
                                 maxLines = 1,
@@ -388,26 +517,35 @@ fun NumberMatrixDateSearchBar(
                         }
                     }
                 }
+                Spacer(Modifier.width(6.dp))
                 FilledTonalButton(
                     onClick = { showDatePicker = true },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    contentPadding = if (compactConsultedTimeInline) {
+                        PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    } else {
+                        PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    },
                     modifier = Modifier
-                        .heightIn(min = 40.dp)
+                        .heightIn(min = if (compactConsultedTimeInline) 34.dp else 40.dp)
                         .testTag("${testTagPrefix}_pick_date_btn")
                 ) {
                     Icon(
                         imageVector = Icons.Default.CalendarMonth,
                         contentDescription = "Buscar otra fecha",
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(15.dp)
                     )
                     Spacer(Modifier.width(4.dp))
-                    Text("Buscar fecha", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                    Text(
+                        text = if (compactConsultedTimeInline) "Fecha" else "Buscar fecha",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1
+                    )
                 }
             }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (compactConsultedTimeInline) 6.dp else 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 FilterChip(
@@ -426,7 +564,9 @@ fun NumberMatrixDateSearchBar(
                         borderColor = palette.unsoldBorder,
                         selectedBorderColor = palette.chipSelectedBg
                     ),
-                    modifier = Modifier.testTag("${testTagPrefix}_date_today_chip")
+                    modifier = Modifier
+                        .then(if (compactConsultedTimeInline) Modifier.height(30.dp) else Modifier)
+                        .testTag("${testTagPrefix}_date_today_chip")
                 )
                 FilterChip(
                     selected = isYesterday,
@@ -444,9 +584,76 @@ fun NumberMatrixDateSearchBar(
                         borderColor = palette.unsoldBorder,
                         selectedBorderColor = palette.chipSelectedBg
                     ),
-                    modifier = Modifier.testTag("${testTagPrefix}_date_yesterday_chip")
+                    modifier = Modifier
+                        .then(if (compactConsultedTimeInline) Modifier.height(30.dp) else Modifier)
+                        .testTag("${testTagPrefix}_date_yesterday_chip")
                 )
-                if (!macroBoothSummary.isNullOrBlank()) {
+                if (compactConsultedTimeInline) {
+                    // Standout Live Consultation Time Badge inline right beside "Ayer"
+                    Surface(
+                        color = MidnightNavy,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.25.dp, BurnishedGold),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(30.dp)
+                            .testTag("${testTagPrefix}_consulted_time_badge")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(CountdownVibrantOrange)
+                                )
+                                Icon(
+                                    imageVector = Icons.Default.Schedule,
+                                    contentDescription = "Hora de consulta de la matriz",
+                                    tint = BurnishedGoldLight,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "HORA",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 9.5.sp,
+                                        letterSpacing = 0.4.sp
+                                    ),
+                                    color = BurnishedGoldLight,
+                                    maxLines = 1
+                                )
+                            }
+                            Surface(
+                                color = CountdownVibrantOrange,
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = consultedTimeFormatted,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 11.sp
+                                    ),
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    modifier = Modifier
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        .testTag("${testTagPrefix}_consulted_time_value")
+                                )
+                            }
+                        }
+                    }
+                } else if (!macroBoothSummary.isNullOrBlank()) {
                     Surface(
                         color = palette.soldCellBg.copy(alpha = 0.14f),
                         shape = RoundedCornerShape(8.dp),
@@ -683,8 +890,118 @@ fun NumberMatrixKpiRow(
     distinctNumbersSold: Int,
     palette: MatrixAdaptivePalette,
     salesTitle: String = "Venta Total Sorteo",
+    compact: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    if (compact) {
+        val peakAccent = if (palette.isDarkTheme) BurnishedGoldLight else MidnightNavy
+        Row(
+            modifier = modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = palette.cardBg,
+                border = BorderStroke(1.2.dp, palette.soldCellBg),
+                modifier = Modifier.weight(1f)
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalArrangement = Arrangement.spacedBy(1.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Payments,
+                            contentDescription = salesTitle,
+                            tint = palette.soldCellBg,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = salesTitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.soldCellBg,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text(
+                        text = formatMoney(totalSold),
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 15.sp,
+                            lineHeight = 18.sp
+                        ),
+                        color = palette.primaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "$totalPlays jug. • $multiplierSubtitle",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 12.sp),
+                        color = palette.secondaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = palette.cardBg,
+                border = BorderStroke(1.2.dp, peakAccent),
+                modifier = Modifier.weight(1f)
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalArrangement = Arrangement.spacedBy(1.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.GridOn,
+                            contentDescription = "Mayor Premio Nº",
+                            tint = peakAccent,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "Mayor Premio Nº",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = peakAccent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text(
+                        text = formatMoney(maxCellPrize),
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 15.sp,
+                            lineHeight = 18.sp
+                        ),
+                        color = palette.primaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "$distinctNumbersSold / 100 números vendidos",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 12.sp),
+                        color = palette.secondaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+        return
+    }
     Row(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -717,6 +1034,7 @@ fun NumberMatrixModeAndLegendRow(
     legendItems: List<MatrixLegendItem>,
     filterAllTestTag: String,
     filterSoldTestTag: String,
+    compact: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     Row(
@@ -724,11 +1042,16 @@ fun NumberMatrixModeAndLegendRow(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 6.dp)) {
             FilterChip(
                 selected = !onlySoldNumbers,
                 onClick = { onToggleOnlySold(false) },
-                label = { Text("Matriz 00–99") },
+                label = {
+                    Text(
+                        text = if (compact) "00–99" else "Matriz 00–99",
+                        style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium
+                    )
+                },
                 colors = FilterChipDefaults.filterChipColors(
                     containerColor = palette.unsoldCellBg,
                     labelColor = palette.primaryText,
@@ -741,12 +1064,19 @@ fun NumberMatrixModeAndLegendRow(
                     borderColor = palette.unsoldBorder,
                     selectedBorderColor = palette.chipSelectedBg
                 ),
-                modifier = Modifier.testTag(filterAllTestTag)
+                modifier = Modifier
+                    .then(if (compact) Modifier.height(30.dp) else Modifier)
+                    .testTag(filterAllTestTag)
             )
             FilterChip(
                 selected = onlySoldNumbers,
                 onClick = { onToggleOnlySold(true) },
-                label = { Text("Vendidos ($distinctNumbersSold)") },
+                label = {
+                    Text(
+                        text = "Vendidos ($distinctNumbersSold)",
+                        style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium
+                    )
+                },
                 colors = FilterChipDefaults.filterChipColors(
                     containerColor = palette.unsoldCellBg,
                     labelColor = palette.primaryText,
@@ -759,12 +1089,14 @@ fun NumberMatrixModeAndLegendRow(
                     borderColor = palette.unsoldBorder,
                     selectedBorderColor = palette.soldCellBg
                 ),
-                modifier = Modifier.testTag(filterSoldTestTag)
+                modifier = Modifier
+                    .then(if (compact) Modifier.height(30.dp) else Modifier)
+                    .testTag(filterSoldTestTag)
             )
         }
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 7.dp)
         ) {
             legendItems.forEach { item ->
                 Row(
@@ -773,13 +1105,15 @@ fun NumberMatrixModeAndLegendRow(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(8.dp)
+                            .size(if (compact) 7.dp else 8.dp)
                             .clip(CircleShape)
                             .background(item.color)
                     )
                     Text(
                         text = item.label,
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = if (compact) 10.sp else 11.sp
+                        ),
                         color = if (item.isBold) palette.primaryText else palette.secondaryText,
                         fontWeight = if (item.isBold) FontWeight.SemiBold else FontWeight.Normal
                     )
@@ -813,6 +1147,10 @@ fun NumberMatrixGrid00To99(
             isInspected = isInspected
         )
     },
+    cellHeightDp: Float = 34f,
+    gridPaddingDp: Float = 3f,
+    rowSpacingDp: Float = 2f,
+    colSpacingDp: Float = 1.5f,
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
@@ -824,88 +1162,121 @@ fun NumberMatrixGrid00To99(
             .fillMaxWidth()
             .testTag(gridTestTag)
     ) {
-        Column(
-            modifier = Modifier.padding(6.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(gridPaddingDp.dp)
         ) {
-            for (rowIdx in 0 until 10) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    for (colIdx in 0 until 10) {
-                        val numKey = (rowIdx * 10 + colIdx).toString().padStart(2, '0')
-                        val summary = matrixMap[numKey]
-                        val soldPrizeAmt = summary?.totalEquivalentPrize ?: 0.0
-                        val isSold = soldPrizeAmt > 0.0
-                        val isRestricted = numKey in restrictedSet
-                        val isInspected = inspectedNumber == numKey
-                        val style = cellStyleProvider(numKey, summary, isRestricted, isInspected)
+            val cellWidthDp = ((maxWidth.value - colSpacingDp * 9f) / 10f).coerceAtLeast(24f)
+            val numberFontSizeSp = if (cellHeightDp < 32f) 9.5f else 10.2f
 
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(44.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(style.backgroundColor)
-                                .clickable {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onCellClick(numKey)
-                                }
-                                .testTag("$cellTestTagPrefix$numKey"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Surface(
-                                modifier = Modifier.fillMaxSize(),
-                                shape = RoundedCornerShape(6.dp),
-                                color = Color.Transparent,
-                                border = BorderStroke(
-                                    width = style.borderWidthDp.dp,
-                                    color = style.borderColor
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(rowSpacingDp.dp)
+            ) {
+                for (rowIdx in 0 until 10) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(colSpacingDp.dp)
+                    ) {
+                        for (colIdx in 0 until 10) {
+                            val numKey = (rowIdx * 10 + colIdx).toString().padStart(2, '0')
+                            val summary = matrixMap[numKey]
+                            val soldPrizeAmt = summary?.totalEquivalentPrize ?: 0.0
+                            val isSold = soldPrizeAmt > 0.0
+                            val isRestricted = numKey in restrictedSet
+                            val isInspected = inspectedNumber == numKey
+                            val style = cellStyleProvider(numKey, summary, isRestricted, isInspected)
+                            val prizeText = if (isSold) {
+                                NumberMatrixAggregator.formatFullPrize(soldPrizeAmt)
+                            } else "-"
+                            val prizeFontSizeSp = if (isSold) {
+                                NumberMatrixAggregator.computeFullPrizeFontSizeSp(
+                                    charCount = prizeText.length,
+                                    cellWidthDp = cellWidthDp,
+                                    cellHeightDp = cellHeightDp
                                 )
-                            ) {}
-                            if (isRestricted) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(2.dp)
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isSold) Color.White else RestrictedPurple),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    if (isSold) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(4.dp)
-                                                .clip(CircleShape)
-                                                .background(RestrictedPurple)
-                                        )
+                            } else 8.0f
+
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(cellHeightDp.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(style.backgroundColor)
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onCellClick(numKey)
+                                    }
+                                    .testTag("$cellTestTagPrefix$numKey"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Surface(
+                                    modifier = Modifier.fillMaxSize(),
+                                    shape = RoundedCornerShape(4.dp),
+                                    color = Color.Transparent,
+                                    border = BorderStroke(
+                                        width = style.borderWidthDp.dp,
+                                        color = style.borderColor
+                                    )
+                                ) {}
+                                if (isRestricted) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(1.5.dp)
+                                            .size(5.dp)
+                                            .clip(CircleShape)
+                                            .background(if (isSold) Color.White else RestrictedPurple),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (isSold) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(3.dp)
+                                                    .clip(CircleShape)
+                                                    .background(RestrictedPurple)
+                                            )
+                                        }
                                     }
                                 }
-                            }
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(
-                                    text = numKey,
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontWeight = if (isSold) FontWeight.ExtraBold else FontWeight.Medium,
-                                        fontSize = 11.sp
-                                    ),
-                                    color = style.numberTextColor
-                                )
-                                Text(
-                                    text = if (isSold) {
-                                        NumberMatrixAggregator.formatCompactPrize(soldPrizeAmt)
-                                    } else "-",
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontWeight = if (isSold) FontWeight.Bold else FontWeight.Normal,
-                                        fontSize = 8.sp
-                                    ),
-                                    color = style.amountTextColor,
-                                    maxLines = 1
-                                )
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 0.5.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center
+                                ) {
+                                    Text(
+                                        text = numKey,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontWeight = if (isSold) FontWeight.ExtraBold else FontWeight.Medium,
+                                            fontSize = numberFontSizeSp.sp,
+                                            lineHeight = (numberFontSizeSp + 1f).sp,
+                                            platformStyle = PlatformTextStyle(includeFontPadding = false)
+                                        ),
+                                        color = style.numberTextColor,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                    Text(
+                                        text = prizeText,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = FontFamily.SansSerif,
+                                            fontFeatureSettings = "tnum",
+                                            fontWeight = if (isSold) FontWeight.Bold else FontWeight.Normal,
+                                            fontSize = prizeFontSizeSp.sp,
+                                            lineHeight = (prizeFontSizeSp + 1f).sp,
+                                            letterSpacing = if (prizeText.length >= 5) (-0.3).sp else (-0.1).sp,
+                                            platformStyle = PlatformTextStyle(includeFontPadding = false)
+                                        ),
+                                        color = style.amountTextColor,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Visible
+                                    )
+                                }
                             }
                         }
                     }

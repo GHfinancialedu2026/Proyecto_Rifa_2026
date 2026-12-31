@@ -34,6 +34,7 @@ import com.example.security.SecurityConstants
 import com.example.ui.components.ClassificationBadge
 import com.example.ui.components.RoleChip
 import com.example.ui.components.SwipeToConfirmBar
+import com.example.ui.components.SystemTitledPanel
 import com.example.ui.theme.*
 import com.example.viewmodel.MainUiState
 import com.example.viewmodel.MainViewModel
@@ -120,7 +121,10 @@ fun InitialOwnerSetupScreen(
                 }
             }
 
-            // Master Bootstrap Key Info Banner
+            // Master Bootstrap Key Info Banner (hides the final segment; developer knows the full key)
+            val maskedBootstrapPrefix = remember {
+                SecurityConstants.MASTER_BOOTSTRAP_KEY.substringBeforeLast("-") + "-"
+            }
             Surface(
                 shape = MaterialTheme.shapes.medium,
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
@@ -138,13 +142,13 @@ fun InitialOwnerSetupScreen(
                             style = MaterialTheme.typography.labelLarge
                         )
                         Text(
-                            text = "Clave de despliegue configurada: ${SecurityConstants.MASTER_BOOTSTRAP_KEY}",
+                            text = "Clave de despliegue configurada: $maskedBootstrapPrefix",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     TextButton(
-                        onClick = { bootstrapKey = SecurityConstants.MASTER_BOOTSTRAP_KEY },
+                        onClick = { bootstrapKey = maskedBootstrapPrefix },
                         modifier = Modifier.testTag("autofill_bootstrap_key_btn")
                     ) {
                         Text("Usar")
@@ -312,7 +316,7 @@ fun LoginScreen(
     viewModel: MainViewModel
 ) {
     val context = LocalContext.current
-    var username by remember { mutableStateOf("Vendedor1") }
+    var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("123456") }
     var showPassword by remember { mutableStateOf(false) }
     var biometricError by remember { mutableStateOf<String?>(null) }
@@ -449,21 +453,33 @@ fun LoginScreen(
                 }
             }
 
-            ElevatedCard(shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(
-                        text = stringResource(R.string.login_title),
-                        style = MaterialTheme.typography.titleLarge
-                    )
+            SystemTitledPanel(
+                title = stringResource(R.string.login_title),
+                icon = Icons.Default.Lock,
+                headerColor = MaterialTheme.colorScheme.primary,
+                shape = MaterialTheme.shapes.large,
+                bodyPadding = PaddingValues(18.dp),
+                bodySpacing = 12.dp
+            ) {
 
                     OutlinedTextField(
                         value = username,
                         onValueChange = { username = it; viewModel.clearMessages(); biometricError = null },
                         label = { Text("Usuario") },
                         leadingIcon = { Icon(Icons.Default.Person, contentDescription = null) },
+                        trailingIcon = if (username.isNotEmpty()) {
+                            {
+                                IconButton(
+                                    onClick = { username = ""; viewModel.clearMessages(); biometricError = null },
+                                    modifier = Modifier.testTag("login_clear_username_button")
+                                ) {
+                                    Icon(
+                                        Icons.Default.Clear,
+                                        contentDescription = "Limpiar usuario"
+                                    )
+                                }
+                            }
+                        } else null,
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("login_username_input")
                     )
@@ -535,45 +551,41 @@ fun LoginScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                }
             }
 
             // Directory hint of registered usernames (never showing passwords!) for easy multi-role switching
             if (uiState.users.isNotEmpty()) {
-                OutlinedCard(shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "Cuentas Registradas (toque para autocompletar usuario)",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        uiState.users.take(8).forEach { u ->
-                            Surface(
-                                onClick = { username = u.username },
-                                shape = MaterialTheme.shapes.small,
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                                modifier = Modifier.fillMaxWidth()
+                SystemTitledPanel(
+                    title = "Cuentas Registradas",
+                    subtitle = "Toque para autocompletar usuario",
+                    icon = Icons.Default.People,
+                    headerColor = MaterialTheme.colorScheme.primary,
+                    bodyPadding = PaddingValues(14.dp),
+                    bodySpacing = 8.dp
+                ) {
+                    uiState.users.take(12).forEach { u ->
+                        Surface(
+                            onClick = { username = u.username },
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(u.fullName, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                                        Text(
-                                            "@${u.username}${if (u.isOfflineMode) " • Offline" else ""}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        ClassificationBadge(isExternal = u.isExternalRental)
-                                        RoleChip(role = u.roleEnum, isExternal = u.isExternalRental)
-                                    }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(u.fullName, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "@${u.username}${if (u.isOfflineMode) " • Offline" else ""}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    ClassificationBadge(isExternal = u.isExternalRental)
+                                    RoleChip(role = u.roleEnum, isExternal = u.isExternalRental)
                                 }
                             }
                         }

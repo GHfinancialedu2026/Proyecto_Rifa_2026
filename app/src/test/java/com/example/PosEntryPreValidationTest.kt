@@ -1,10 +1,16 @@
 package com.example
 
-import com.example.data.local.*
+import com.example.data.local.BoothEntity
+import com.example.data.local.CustomerEntity
+import com.example.data.local.DrawEntity
+import com.example.data.local.NumberRuleEntity
+import com.example.data.local.SalesRegime
+import com.example.data.local.TicketSaleEntity
 import com.example.data.repository.CartLineItem
 import com.example.data.repository.RestrictedNumberValidator
-import com.example.security.SecurityConstants
-import org.junit.Assert.*
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Calendar
 import java.util.TimeZone
@@ -13,22 +19,20 @@ class PosEntryPreValidationTest {
 
     private val tz = TimeZone.getTimeZone("America/Managua")
 
-    private fun openDrawTimestamp(): Long {
-        return Calendar.getInstance(tz).apply {
-            set(2026, Calendar.NOVEMBER, 28, 10, 0, 0)
-            set(Calendar.MILLISECOND, 0)
-        }.timeInMillis
-    }
+    private fun openServerMillis(): Long = Calendar.getInstance(tz).apply {
+        set(2026, Calendar.NOVEMBER, 28, 10, 0, 0)
+        set(Calendar.MILLISECOND, 0)
+    }.timeInMillis
 
     private fun sampleDraw(
-        maxTotalRiskCap: Double = 7_000.0, // max C$100 at 70x
-        payoutMultiplier: Double = 70.0,
-        maxRestrictedPerBuyer: Double = 30.0
+        maxTotalRiskCap: Double = 7000.0, // C$ 100 max sale per number at 70x
+        maxRestrictedPerBuyer: Double = 50.0,
+        payoutMultiplier: Double = 70.0
     ) = DrawEntity(
-        id = "draw_am",
-        tenantId = SecurityConstants.TENANT_INTERNAL,
-        name = "Mañana 11AM",
-        colorHex = 0xFF006D77,
+        id = "d_11am",
+        tenantId = "t1",
+        name = "Sorteo 11 AM",
+        colorHex = 0xFF0F766EL,
         cutoffTime = "11:00",
         payoutMultiplier = payoutMultiplier,
         maxTotalRiskCap = maxTotalRiskCap,
@@ -37,210 +41,264 @@ class PosEntryPreValidationTest {
 
     private fun sampleBooth(
         regime: SalesRegime = SalesRegime.CONDITIONAL,
-        salesLimit: Double = 50.0,
-        localDrawPrizeCap: Double = 4_900.0 // max C$70 at 70x
+        salesLimit: Double = 200.0,
+        localPrizeCap: Double = 14000.0 // C$ 200 max local sale at 70x
     ) = BoothEntity(
-        id = "booth_1",
-        boothCode = "PST-001",
-        tenantId = SecurityConstants.TENANT_INTERNAL,
-        adminId = "admin_1",
+        id = "b1",
+        tenantId = "t1",
         name = "Puesto Central",
         location = "Centro",
-        assignedSellerId = "seller_1",
+        adminId = "a1",
+        assignedSellerId = "s1",
         salesRegime = regime.name,
         salesLimit = salesLimit,
         baselineSalesLimit = salesLimit,
-        permittedDrawIdsCsv = "draw_am",
-        drawSalesLimitsCsv = "draw_am:$localDrawPrizeCap"
+        permittedDrawIdsCsv = "d_11am",
+        drawSalesLimitsCsv = "d_11am:$localPrizeCap"
     )
 
-    private fun existingSale(
+    private fun shiftTicket(
         number: String,
         amount: Double,
-        boothId: String = "booth_1",
+        boothId: String = "b1",
         customerId: String? = null
     ) = TicketSaleEntity(
-        id = "sale_${number}_${amount}_${boothId}",
-        ticketFolioUuid = "folio_existing",
-        tenantId = SecurityConstants.TENANT_INTERNAL,
-        drawId = "draw_am",
+        ticketFolioUuid = "folio-existing",
+        tenantId = "t1",
+        drawId = "d_11am",
         boothId = boothId,
-        sellerId = "seller_1",
+        boothCode = "P-01",
+        boothName = "Puesto Central",
+        sellerId = "s1",
         customerId = customerId,
         customerNameEnc = "",
         customerPhoneEnc = "",
         number = number,
         amount = amount,
-        paymentMethod = PaymentMethod.CASH.name,
+        paymentMethod = com.example.data.local.PaymentMethod.CASH.name,
         qrCodeHash = "PR1-EXIST",
-        createdAt = openDrawTimestamp() - 60_000L
+        physicalPrinted = true,
+        createdAt = openServerMillis()
     )
 
     @Test
-    fun rejectsEntryExceedingMaxShiftRiskCapBeforeAddingToCart() {
-        val now = openDrawTimestamp()
-        val draw = sampleDraw(maxTotalRiskCap = 7_000.0, payoutMultiplier = 70.0) // max C$100 across shift
-        val booth = sampleBooth(salesLimit = 200.0, localDrawPrizeCap = 20_000.0)
-        // Another booth already sold C$85 on #14 -> only C$15 left in shift cap
-        val existingTickets = listOf(existingSale(number = "14", amount = 85.0, boothId = "booth_other"))
+    fun blocksEntryWhenShiftMaxRiskCapWouldBeExceededAndReportsRemainingAvailable() {
+        val draw = sampleDraw(maxTotalRiskCap = 7000.0) // max C$ 100 total on number "15"
+        val booth = sampleBooth(regime = SalesRegime.FREE_CAPPED, salesLimit = 500.0, localPrizeCap = 70000.0)
+        val existing = listOf(shiftTicket(number = "15", amount = 80.0, boothId = "other_booth"))
 
+        // Adding C$ 30 on #15 -> 80 + 30 = 110 (7700 > 7000) -> REJECTED with available C$ 20.00
         val rejected = RestrictedNumberValidator.validateCandidateEntryForCart(
             currentCart = emptyList(),
-            candidate = CartLineItem("14", 20.0),
+            candidate = CartLineItem("15", 30.0),
             draw = draw,
             booth = booth,
             rulesMap = emptyMap(),
-            existingDrawShiftTickets = existingTickets,
-            serverNowMillis = now,
+            existingDrawShiftTickets = existing,
+            serverNowMillis = openServerMillis(),
             timeZone = tz
         )
-        assertFalse("Must reject #14 when shift cap is exceeded", rejected.isValid)
+        assertFalse(rejected.isValid)
         assertTrue(rejected.message.contains("tope máximo del turno"))
-        assertTrue(rejected.message.contains("15.00"))
+        assertTrue(rejected.message.contains("20.00"))
 
+        // Adding C$ 20 on #15 -> 80 + 20 = 100 (7000 == 7000) -> ACCEPTED
         val accepted = RestrictedNumberValidator.validateCandidateEntryForCart(
             currentCart = emptyList(),
-            candidate = CartLineItem("14", 15.0),
+            candidate = CartLineItem("15", 20.0),
             draw = draw,
             booth = booth,
             rulesMap = emptyMap(),
-            existingDrawShiftTickets = existingTickets,
-            serverNowMillis = now,
+            existingDrawShiftTickets = existing,
+            serverNowMillis = openServerMillis(),
             timeZone = tz
         )
-        assertTrue("Exact remaining C$15 must be allowed", accepted.isValid)
+        assertTrue(accepted.isValid)
     }
 
     @Test
-    fun rejectsEntryExceedingBoothLocalShiftCapAndSingleTicketLimit() {
-        val now = openDrawTimestamp()
-        val draw = sampleDraw(maxTotalRiskCap = 70_000.0, payoutMultiplier = 70.0)
-        val booth = sampleBooth(salesLimit = 50.0, localDrawPrizeCap = 4_900.0) // max C$70 local at 70x
-        val existingTickets = listOf(existingSale(number = "22", amount = 45.0, boothId = "booth_1"))
+    fun freeUnlimitedBoothStillEnforcesSystemShiftMaxRiskCap() {
+        val draw = sampleDraw(maxTotalRiskCap = 3500.0) // max C$ 50 at 70x
+        val booth = sampleBooth(regime = SalesRegime.FREE_UNLIMITED, salesLimit = 10.0, localPrizeCap = 700.0)
 
-        // Single-ticket limit check (> C$50 on a single ticket)
-        val overTicket = RestrictedNumberValidator.validateCandidateEntryForCart(
-            currentCart = listOf(CartLineItem("05", 30.0)),
-            candidate = CartLineItem("05", 25.0),
-            draw = draw,
-            booth = booth,
-            rulesMap = emptyMap(),
-            existingDrawShiftTickets = existingTickets,
-            serverNowMillis = now,
-            timeZone = tz
-        )
-        assertFalse(overTicket.isValid)
-        assertTrue(overTicket.message.contains("un solo boleto"))
-
-        // Local booth prize cap check (45 + 30 = 75 > 70 max local)
-        val overLocal = RestrictedNumberValidator.validateCandidateEntryForCart(
+        // C$ 40 passes despite booth salesLimit=10 because FREE_UNLIMITED ignores booth limits
+        val ok = RestrictedNumberValidator.validateCandidateEntryForCart(
             currentCart = emptyList(),
-            candidate = CartLineItem("22", 30.0),
+            candidate = CartLineItem("22", 40.0),
             draw = draw,
             booth = booth,
             rulesMap = emptyMap(),
-            existingDrawShiftTickets = existingTickets,
-            serverNowMillis = now,
+            existingDrawShiftTickets = emptyList(),
+            serverNowMillis = openServerMillis(),
             timeZone = tz
         )
-        assertFalse(overLocal.isValid)
-        assertTrue(overLocal.message.contains("tope máximo local"))
-        assertTrue(overLocal.message.contains("25.00"))
-    }
+        assertTrue(ok.isValid)
 
-    @Test
-    fun enforcesRestrictedNumberDirectivesBeforeAddingToCart() {
-        val now = openDrawTimestamp()
-        val draw = sampleDraw(maxTotalRiskCap = 70_000.0, payoutMultiplier = 70.0)
-        val booth = sampleBooth(regime = SalesRegime.CONDITIONAL, salesLimit = 100.0, localDrawPrizeCap = 70_000.0)
-        val rulesMap = mapOf(
-            "25" to NumberRuleEntity(
-                tenantId = SecurityConstants.TENANT_INTERNAL,
-                drawId = draw.id,
-                number = "25",
-                isRestricted = true
-            )
-        )
-
-        // 1. Standalone restricted blocked immediately (Permitted-First)
-        val standalone = RestrictedNumberValidator.validateCandidateEntryForCart(
+        // C$ 60 exceeds system shift maxTotalRiskCap (4200 > 3500) -> BLOCKED
+        val blocked = RestrictedNumberValidator.validateCandidateEntryForCart(
             currentCart = emptyList(),
-            candidate = CartLineItem("25", 10.0),
+            candidate = CartLineItem("22", 60.0),
             draw = draw,
             booth = booth,
-            rulesMap = rulesMap,
+            rulesMap = emptyMap(),
             existingDrawShiftTickets = emptyList(),
-            serverNowMillis = now,
+            serverNowMillis = openServerMillis(),
             timeZone = tz
         )
-        assertFalse(standalone.isValid)
-        assertTrue(standalone.message.contains("RESTRINGIDO"))
-
-        // 2. Restricted > C$10 with only 1 permitted number violates Rule (1) -> blocked before adding!
-        val violatesRule1 = RestrictedNumberValidator.validateCandidateEntryForCart(
-            currentCart = listOf(CartLineItem("07", 20.0)),
-            candidate = CartLineItem("25", 20.0),
-            draw = draw,
-            booth = booth,
-            rulesMap = rulesMap,
-            existingDrawShiftTickets = emptyList(),
-            serverNowMillis = now,
-            timeZone = tz
-        )
-        assertFalse("Must block restricted >10 without 2 qualifying permitted numbers", violatesRule1.isValid)
-        assertTrue(violatesRule1.message.contains("Regla (1)"))
-
-        // 3. Once 2 qualifying permitted numbers (>= 20) are in the cart, restricted #25 (C$20) IS accepted!
-        val meetsRule1 = RestrictedNumberValidator.validateCandidateEntryForCart(
-            currentCart = listOf(CartLineItem("07", 20.0), CartLineItem("08", 25.0)),
-            candidate = CartLineItem("25", 20.0),
-            draw = draw,
-            booth = booth,
-            rulesMap = rulesMap,
-            existingDrawShiftTickets = emptyList(),
-            serverNowMillis = now,
-            timeZone = tz
-        )
-        assertTrue("Must accept restricted #25 once Rule (1) is satisfied", meetsRule1.isValid)
+        assertFalse(blocked.isValid)
+        assertTrue(blocked.message.contains("tope máximo del turno"))
     }
 
     @Test
-    fun batchFilterAddsOnlyValidNumbersAndReportsRejectedReasons() {
-        val now = openDrawTimestamp()
-        val draw = sampleDraw(maxTotalRiskCap = 7_000.0, payoutMultiplier = 70.0) // max C$100 per number
-        val booth = sampleBooth(regime = SalesRegime.CONDITIONAL, salesLimit = 100.0, localDrawPrizeCap = 70_000.0)
+    fun blocksBoothLocalPrizeCapAndSingleTicketLimitAndCustomCap() {
+        val draw = sampleDraw(maxTotalRiskCap = 70000.0)
+        val booth = sampleBooth(regime = SalesRegime.FREE_CAPPED, salesLimit = 50.0, localPrizeCap = 4200.0) // C$ 60 local
         val rulesMap = mapOf(
-            "33" to NumberRuleEntity(
-                tenantId = SecurityConstants.TENANT_INTERNAL,
-                drawId = draw.id,
-                number = "33",
-                isRestricted = true
-            )
+            "09" to NumberRuleEntity(tenantId = "t1", drawId = "d_11am", number = "09", customCap = 25.0)
         )
-        // #14 is already at C$95 sold in the shift (only C$5 left)
-        val existingTickets = listOf(existingSale("14", 95.0, boothId = "booth_other"))
+
+        // 1. Single-ticket per-number limit exceeded (C$ 55 > C$ 50)
+        val ticketLimitRes = RestrictedNumberValidator.validateCandidateEntryForCart(
+            currentCart = emptyList(),
+            candidate = CartLineItem("05", 55.0),
+            draw = draw,
+            booth = booth,
+            rulesMap = rulesMap,
+            existingDrawShiftTickets = emptyList(),
+            serverNowMillis = openServerMillis(),
+            timeZone = tz
+        )
+        assertFalse(ticketLimitRes.isValid)
+        assertTrue(ticketLimitRes.message.contains("límite por número en un solo boleto"))
+
+        // 2. Booth local draw prize cap exceeded (existing C$ 40 + C$ 30 = C$ 70 -> 4900 > 4200)
+        val localCapRes = RestrictedNumberValidator.validateCandidateEntryForCart(
+            currentCart = emptyList(),
+            candidate = CartLineItem("05", 30.0),
+            draw = draw,
+            booth = booth,
+            rulesMap = rulesMap,
+            existingDrawShiftTickets = listOf(shiftTicket("05", 40.0, boothId = "b1")),
+            serverNowMillis = openServerMillis(),
+            timeZone = tz
+        )
+        assertFalse(localCapRes.isValid)
+        assertTrue(localCapRes.message.contains("tope máximo local del puesto"))
+
+        // 3. Custom manual cap exceeded (C$ 30 > C$ 25)
+        val customCapRes = RestrictedNumberValidator.validateCandidateEntryForCart(
+            currentCart = emptyList(),
+            candidate = CartLineItem("09", 30.0),
+            draw = draw,
+            booth = booth,
+            rulesMap = rulesMap,
+            existingDrawShiftTickets = emptyList(),
+            serverNowMillis = openServerMillis(),
+            timeZone = tz
+        )
+        assertFalse(customCapRes.isValid)
+        assertTrue(customCapRes.message.contains("tope manual"))
+    }
+
+    @Test
+    fun enforcesRestrictedNumberDirectivesBeforeAddingToInvoice() {
+        val draw = sampleDraw(maxTotalRiskCap = 70000.0, maxRestrictedPerBuyer = 30.0)
+        val booth = sampleBooth(regime = SalesRegime.CONDITIONAL, salesLimit = 500.0, localPrizeCap = 70000.0)
+        val rulesMap = mapOf(
+            "07" to NumberRuleEntity(tenantId = "t1", drawId = "d_11am", number = "07", isRestricted = true),
+            "11" to NumberRuleEntity(tenantId = "t1", drawId = "d_11am", number = "11", isRestricted = true)
+        )
+
+        // 1. Permitted-first rule: cannot add restricted #07 when cart has no permitted numbers yet
+        val firstRestricted = RestrictedNumberValidator.validateCandidateEntryForCart(
+            currentCart = emptyList(),
+            candidate = CartLineItem("07", 10.0),
+            draw = draw,
+            booth = booth,
+            rulesMap = rulesMap,
+            existingDrawShiftTickets = emptyList(),
+            serverNowMillis = openServerMillis(),
+            timeZone = tz
+        )
+        assertFalse(firstRestricted.isValid)
+        assertTrue(firstRestricted.message.contains("07"))
+
+        // 2. With permitted #20 (C$ 10) already in cart: restricted #07 at C$ 10 is allowed, but C$ 20 fails Rule 2
+        val permittedCart = listOf(CartLineItem("20", 10.0))
+        val restrictedOk = RestrictedNumberValidator.validateCandidateEntryForCart(
+            currentCart = permittedCart,
+            candidate = CartLineItem("07", 10.0),
+            draw = draw,
+            booth = booth,
+            rulesMap = rulesMap,
+            existingDrawShiftTickets = emptyList(),
+            serverNowMillis = openServerMillis(),
+            timeZone = tz
+        )
+        assertTrue(restrictedOk.isValid)
+
+        val restrictedOverAmt = RestrictedNumberValidator.validateCandidateEntryForCart(
+            currentCart = permittedCart,
+            candidate = CartLineItem("07", 20.0),
+            draw = draw,
+            booth = booth,
+            rulesMap = rulesMap,
+            existingDrawShiftTickets = emptyList(),
+            serverNowMillis = openServerMillis(),
+            timeZone = tz
+        )
+        assertFalse(restrictedOverAmt.isValid)
+
+        // 3. Per-buyer restricted limit exceeded for registered customer
+        val customer = CustomerEntity(
+            id = "c1",
+            tenantId = "t1",
+            sellerId = "s1",
+            uniqueCode = "CLI-0001",
+            nameEnc = "enc",
+            phoneEnc = "enc",
+            referralCode = "REF-1"
+        )
+        val buyerLimitRes = RestrictedNumberValidator.validateCandidateEntryForCart(
+            currentCart = listOf(CartLineItem("20", 50.0), CartLineItem("21", 50.0)),
+            candidate = CartLineItem("07", 20.0),
+            draw = draw,
+            booth = booth,
+            rulesMap = rulesMap,
+            existingDrawShiftTickets = listOf(shiftTicket("11", 20.0, customerId = "c1")),
+            selectedCustomer = customer,
+            serverNowMillis = openServerMillis(),
+            timeZone = tz
+        )
+        assertFalse(buyerLimitRes.isValid)
+        assertTrue(buyerLimitRes.message.contains("límite por comprador"))
+    }
+
+    @Test
+    fun batchFilteringAddsOnlyValidNumbersAndReportsExactRejections() {
+        val draw = sampleDraw(maxTotalRiskCap = 7000.0) // max C$ 100 per number
+        val booth = sampleBooth(regime = SalesRegime.FREE_CAPPED, salesLimit = 200.0, localPrizeCap = 70000.0)
+        val existing = listOf(shiftTicket("12", 95.0)) // only C$ 5 left on #12
 
         val batch = RestrictedNumberValidator.filterAndValidateEntriesForCart(
             currentCart = emptyList(),
             candidates = listOf(
-                CartLineItem("05", 10.0), // valid permitted
-                CartLineItem("14", 10.0), // exceeds shift max cap -> REJECTED
-                CartLineItem("33", 20.0)  // restricted > 10 with only 1 permitted -> REJECTED
+                CartLineItem("11", 10.0),
+                CartLineItem("12", 10.0), // exceeds shift cap -> must be rejected
+                CartLineItem("13", 10.0)
             ),
             draw = draw,
             booth = booth,
-            rulesMap = rulesMap,
-            existingDrawShiftTickets = existingTickets,
-            serverNowMillis = now,
+            rulesMap = emptyMap(),
+            existingDrawShiftTickets = existing,
+            serverNowMillis = openServerMillis(),
             timeZone = tz
         )
 
-        assertEquals(1, batch.addedItems.size)
-        assertEquals("05", batch.addedItems.single().number)
-        assertEquals(1, batch.updatedCart.size)
-        assertEquals(2, batch.rejectedItems.size)
-        assertEquals(setOf("14", "33"), batch.rejectedItems.map { it.number }.toSet())
-        assertTrue(batch.rejectionSummaryMessage.orEmpty().contains("14"))
-        assertTrue(batch.rejectionSummaryMessage.orEmpty().contains("33"))
+        assertEquals(listOf("11", "13"), batch.addedItems.map { it.number })
+        assertEquals(listOf("12"), batch.rejectedItems.map { it.number })
+        assertEquals(2, batch.updatedCart.size)
+        assertTrue(batch.hasRejections)
+        assertTrue(batch.rejectionSummaryMessage.orEmpty().contains("12"))
     }
 }

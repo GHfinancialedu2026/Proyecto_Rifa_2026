@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
@@ -15,17 +16,25 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import com.example.data.local.*
 import com.example.data.repository.FinishedDrawSnapshotBuilder
 import com.example.data.repository.RestrictedNumberValidator
 import com.example.ui.components.SectionHeader
-import com.example.ui.components.StatMetricCard
+import com.example.ui.components.SystemTitledPanel
 import com.example.ui.components.formatMoney
+import com.example.ui.components.panelHeaderContentColor
 import com.example.ui.theme.*
 import com.example.viewmodel.MainUiState
 import java.text.SimpleDateFormat
@@ -62,6 +71,7 @@ data class SellerFinishedDrawRecord(
     val shiftDayKey: String,
     val shiftDateMillis: Long,
     val displayDate: String,
+    val shortDisplayDate: String = displayDate,
     val totalSales: Double,
     val playCount: Int,
     val winningNumber: String?,
@@ -91,6 +101,11 @@ object SellerFinishedDrawsEngine {
 
     private fun displayDateOf(epochMillis: Long, timeZone: TimeZone = TimeZone.getDefault()): String {
         val fmt = SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()).apply { this.timeZone = timeZone }
+        return fmt.format(Date(epochMillis))
+    }
+
+    private fun shortDisplayDateOf(epochMillis: Long, timeZone: TimeZone = TimeZone.getDefault()): String {
+        val fmt = SimpleDateFormat("dd/MM/yy", Locale.getDefault()).apply { this.timeZone = timeZone }
         return fmt.format(Date(epochMillis))
     }
 
@@ -218,6 +233,7 @@ object SellerFinishedDrawsEngine {
                     shiftDayKey = shiftDayKey,
                     shiftDateMillis = latestTs,
                     displayDate = displayDateOf(latestTs, timeZone),
+                    shortDisplayDate = shortDisplayDateOf(latestTs, timeZone),
                     totalSales = totalSales,
                     playCount = shiftTickets.size,
                     winningNumber = normalizedWinner,
@@ -248,6 +264,7 @@ object SellerFinishedDrawsEngine {
             shiftDayKey = entity.shiftDayKey,
             shiftDateMillis = entity.shiftDateMillis,
             displayDate = displayDateOf(entity.shiftDateMillis, timeZone),
+            shortDisplayDate = shortDisplayDateOf(entity.shiftDateMillis, timeZone),
             totalSales = entity.totalSold,
             playCount = entity.playCount,
             winningNumber = entity.winningNumber,
@@ -387,7 +404,9 @@ private fun SellerFinishedDrawsContent(
     var showStartDatePicker by remember { mutableStateOf(false) }
     var showEndDatePicker by remember { mutableStateOf(false) }
     var selectedDrawTypeId by remember { mutableStateOf("") }
+    var selectedDetailRecord by remember { mutableStateOf<SellerFinishedDrawRecord?>(null) }
 
+    val usersById = remember(uiState.users) { uiState.users.associateBy { it.id } }
     val dateFormatter = remember { SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()) }
 
     val allFinishedRecords = remember(
@@ -502,130 +521,27 @@ private fun SellerFinishedDrawsContent(
             return
         }
 
-        // KPI Summary Row
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            StatMetricCard(
-                title = "Venta Sorteos",
-                value = formatMoney(filteredTotalSales),
-                subtitle = "${filteredRecords.size} sorteo(s) finalizado(s)",
-                icon = Icons.Default.Payments,
-                accentColor = ImperialTeal,
-                modifier = Modifier.weight(1f)
-            )
-            StatMetricCard(
-                title = "Premios Sorteos",
-                value = formatMoney(filteredTotalPrizes),
-                subtitle = if (pendingCollectionCount > 0) {
-                    "$pendingCollectionCount pendiente(s) de cobro"
-                } else {
-                    "Todo cobrado por Admin"
-                },
-                icon = Icons.Default.EmojiEvents,
-                accentColor = if (pendingCollectionCount > 0) RiskAmber else RiskGreen,
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        if (onPrintReport != null && filteredRecords.isNotEmpty()) {
-            val activePrinterCfg = uiState.systemPrefs.printerConfig
-            FilledTonalButton(
-                onClick = {
-                    val raffleName = myBooth?.raffleName?.takeIf { it.isNotBlank() }
-                        ?: uiState.currentUser?.assignedRaffleName?.takeIf { it.isNotBlank() }
-                        ?: uiState.systemPrefs.customBrandName.ifBlank { "Rifa" }
-                    val boothLabel = myBooth?.name ?: "Puesto Asignado"
-                    val sellerLabel = uiState.currentUser?.fullName ?: "Vendedor"
-                    val lines = buildList {
-                        add("Rifa: $raffleName")
-                        add("Puesto: $boothLabel")
-                        add("Vendedor: $sellerLabel")
-                        add("Filtro: ${selectedDatePreset.labelEs}")
-                        add("--------------------------------")
-                        add("Sorteos: ${filteredRecords.size}")
-                        add("Venta Total: ${formatMoney(filteredTotalSales)}")
-                        add("Premios Total: ${formatMoney(filteredTotalPrizes)}")
-                        add("Pendientes Cobro: $pendingCollectionCount")
-                        add("--------------------------------")
-                        filteredRecords.take(25).forEach { rec ->
-                            val winStr = rec.winningNumber ?: "--"
-                            add("${rec.displayDate} ${rec.drawName} (G:$winStr)")
-                            add("  Vta:${formatMoney(rec.totalSales)} Prm:${formatMoney(rec.shiftPrize)} [${rec.collectionStatus.badgeLabel}]")
-                        }
-                        if (filteredRecords.size > 25) {
-                            add("... y ${filteredRecords.size - 25} sorteo(s) mas")
-                        }
-                    }
-                    onPrintReport(
-                        "REPORTE SORTEOS FINALIZADOS",
-                        "$boothLabel • ${selectedDatePreset.labelEs}",
-                        lines,
-                        "Impreso con configuracion ${activePrinterCfg.paperRollSize.widthMm}mm"
-                    )
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .testTag("seller_finished_draws_print_report_btn")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Print,
-                    contentDescription = "Imprimir reporte de sorteos finalizados",
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "Imprimir Reporte (${activePrinterCfg.paperRollSize.widthMm}mm)",
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-        }
-
         // Search & Filters Card (Date Interval + Draw Type)
-        ElevatedCard(
-            shape = MaterialTheme.shapes.medium,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        SystemTitledPanel(
+            title = "Filtros de Búsqueda",
+            icon = Icons.Default.FilterList,
+            headerColor = MaterialTheme.colorScheme.primary,
+            bodySpacing = 10.dp,
+            headerTrailing = if (hasActiveFilters) {
+                { onHdr ->
+                    TextButton(
+                        onClick = {
+                            selectedDatePreset = SellerDrawDatePreset.ALL
+                            selectedDrawTypeId = ""
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.testTag("seller_draws_clear_filters_btn")
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.FilterList,
-                            contentDescription = null,
-                            tint = ImperialTeal,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = "Filtros de Búsqueda",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    if (hasActiveFilters) {
-                        TextButton(
-                            onClick = {
-                                selectedDatePreset = SellerDrawDatePreset.ALL
-                                selectedDrawTypeId = ""
-                            },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.testTag("seller_draws_clear_filters_btn")
-                        ) {
-                            Text("Limpiar")
-                        }
+                        Text("Limpiar", color = onHdr, fontWeight = FontWeight.Bold)
                     }
                 }
+            } else null
+        ) {
 
                 // Date Interval Presets
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -738,7 +654,6 @@ private fun SellerFinishedDrawsContent(
                         }
                     }
                 }
-            }
         }
 
         // Results Section
@@ -778,9 +693,234 @@ private fun SellerFinishedDrawsContent(
                 }
             }
         } else {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                filteredRecords.forEach { record ->
-                    SellerFinishedDrawCard(record = record)
+            val tableHeaderColor = MaterialTheme.colorScheme.primary
+            val tableOnHeader = panelHeaderContentColor(tableHeaderColor)
+            Card(
+                shape = MaterialTheme.shapes.medium,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.8.dp, tableHeaderColor),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("seller_finished_draws_results_list")
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // Column Header Bar: Fecha | Sorteo | Num | Venta | Premio | Vendedor
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(tableHeaderColor)
+                            .padding(horizontal = 8.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Fecha",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = tableOnHeader,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1.1f)
+                        )
+                        Text(
+                            text = "Sorteo",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = tableOnHeader,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1.4f)
+                        )
+                        Text(
+                            text = "Num",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = tableOnHeader,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            modifier = Modifier.weight(0.75f)
+                        )
+                        Text(
+                            text = "Venta",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = tableOnHeader,
+                            textAlign = TextAlign.End,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1.25f)
+                        )
+                        Text(
+                            text = "Premio",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = tableOnHeader,
+                            textAlign = TextAlign.End,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1.25f)
+                        )
+                        Text(
+                            text = "Vendedor",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = tableOnHeader,
+                            textAlign = TextAlign.End,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1.35f)
+                        )
+                    }
+
+                    filteredRecords.forEachIndexed { idx, record ->
+                        val resolvedSellerName = record.sellerName.ifBlank {
+                            usersById[record.sellerId]?.fullName
+                                ?: uiState.currentUser?.fullName
+                                ?: "Vendedor"
+                        }
+                        val isSoldByRotator = record.sellerRole == UserRole.ROTATOR.name ||
+                            usersById[record.sellerId]?.roleEnum == UserRole.ROTATOR
+                        SellerFinishedDrawListRow(
+                            record = record,
+                            sellerDisplayName = resolvedSellerName,
+                            isSoldByRotator = isSoldByRotator,
+                            isAlternate = idx % 2 == 1,
+                            onClick = { selectedDetailRecord = record }
+                        )
+                        if (idx < filteredRecords.lastIndex) {
+                            HorizontalDivider(
+                                color = if (isSoldByRotator) {
+                                    RotatorAmber.copy(alpha = 0.45f)
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                                }
+                            )
+                        }
+                    }
+
+                    // Totals Footer Strip
+                    HorizontalDivider(color = tableHeaderColor.copy(alpha = 0.55f), thickness = 1.2.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Total (${filteredRecords.size})",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            modifier = Modifier.weight(3.25f)
+                        )
+                        Text(
+                            text = formatMoney(filteredTotalSales),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 11.sp
+                            ),
+                            color = ImperialTeal,
+                            textAlign = TextAlign.End,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1.25f)
+                        )
+                        Text(
+                            text = formatMoney(filteredTotalPrizes),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 11.sp
+                            ),
+                            color = if (filteredTotalPrizes > 0.0) RiskRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.End,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1.25f)
+                        )
+                        Text(
+                            text = "Toque fila",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.End,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1.35f)
+                        )
+                    }
+                }
+            }
+
+            if (onPrintReport != null) {
+                val activePrinterCfg = uiState.systemPrefs.printerConfig
+                FilledTonalButton(
+                    onClick = {
+                        val raffleName = myBooth?.raffleName?.takeIf { it.isNotBlank() }
+                            ?: uiState.currentUser?.assignedRaffleName?.takeIf { it.isNotBlank() }
+                            ?: uiState.systemPrefs.customBrandName.ifBlank { "Rifa" }
+                        val boothLabel = myBooth?.name ?: "Puesto Asignado"
+                        val sellerLabel = uiState.currentUser?.fullName ?: "Vendedor"
+                        val lines = buildList {
+                            add("Rifa: $raffleName")
+                            add("Puesto: $boothLabel")
+                            add("Vendedor: $sellerLabel")
+                            add("Filtro: ${selectedDatePreset.labelEs}")
+                            add("--------------------------------")
+                            add("Sorteos: ${filteredRecords.size}")
+                            add("Venta Total: ${formatMoney(filteredTotalSales)}")
+                            add("Premios Total: ${formatMoney(filteredTotalPrizes)}")
+                            add("Pendientes Cobro: $pendingCollectionCount")
+                            add("--------------------------------")
+                            filteredRecords.take(25).forEach { rec ->
+                                val winStr = rec.winningNumber ?: "--"
+                                val vendStr = rec.sellerName.ifBlank { usersById[rec.sellerId]?.fullName ?: sellerLabel }
+                                add("${rec.shortDisplayDate} ${rec.drawName} Num:$winStr")
+                                add("  Vta:${formatMoney(rec.totalSales)} Prm:${formatMoney(rec.shiftPrize)} Vend:$vendStr")
+                            }
+                            if (filteredRecords.size > 25) {
+                                add("... y ${filteredRecords.size - 25} sorteo(s) mas")
+                            }
+                        }
+                        onPrintReport(
+                            "REPORTE SORTEOS FINALIZADOS",
+                            "$boothLabel • ${selectedDatePreset.labelEs}",
+                            lines,
+                            "Impreso con configuracion ${activePrinterCfg.paperRollSize.widthMm}mm"
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("seller_finished_draws_print_report_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Print,
+                        contentDescription = "Imprimir reporte de sorteos finalizados",
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Imprimir Reporte (${activePrinterCfg.paperRollSize.widthMm}mm)",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+    }
+
+    // Detail Dialog when Seller taps any row in the list
+    selectedDetailRecord?.let { detail ->
+        Dialog(onDismissRequest = { selectedDetailRecord = null }) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SellerFinishedDrawCard(record = detail)
+                Button(
+                    onClick = { selectedDetailRecord = null },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("seller_finished_draw_detail_close_btn")
+                ) {
+                    Text("Cerrar", fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -855,13 +995,176 @@ private fun SellerFinishedDrawsContent(
 }
 
 @Composable
+private fun SellerFinishedDrawListRow(
+    record: SellerFinishedDrawRecord,
+    sellerDisplayName: String,
+    isSoldByRotator: Boolean,
+    isAlternate: Boolean,
+    onClick: () -> Unit
+) {
+    val isDarkSurface = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val rotatorRowBg = if (isDarkSurface) RotatorDarkContainer.copy(alpha = 0.72f) else RotatorContainer
+    val rotatorAccent = if (isDarkSurface) RotatorCopperLight else RotatorCopper
+    val rowBg = when {
+        isSoldByRotator -> rotatorRowBg
+        isAlternate -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f)
+        else -> MaterialTheme.colorScheme.surface
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .background(rowBg)
+            .drawBehind {
+                if (isSoldByRotator) {
+                    drawRect(
+                        color = rotatorAccent,
+                        topLeft = Offset.Zero,
+                        size = Size(width = 4.dp.toPx(), height = size.height)
+                    )
+                }
+            }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 9.dp)
+            .testTag("seller_finished_draw_row_${record.drawId}_${record.shiftDayKey}"),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // Fecha
+        Text(
+            text = record.shortDisplayDate,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = JetBrainsMonoFontFamily,
+                fontSize = 10.5.sp
+            ),
+            color = if (isSoldByRotator) rotatorAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+            fontWeight = if (isSoldByRotator) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            modifier = Modifier.weight(1.1f)
+        )
+        // Sorteo
+        Row(
+            modifier = Modifier.weight(1.4f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(Color(record.drawColorHex))
+            )
+            Text(
+                text = record.drawName,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        // Num (Número ganador)
+        Box(
+            modifier = Modifier.weight(0.75f),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                color = if (record.winningNumber != null) Color(record.drawColorHex) else MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(6.dp)
+            ) {
+                Text(
+                    text = record.winningNumber ?: "--",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 11.sp
+                    ),
+                    color = if (record.winningNumber != null) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                )
+            }
+        }
+        // Venta
+        Text(
+            text = formatMoney(record.totalSales),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = JetBrainsMonoFontFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 10.5.sp
+            ),
+            color = MaterialTheme.colorScheme.onSurface,
+            textAlign = TextAlign.End,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1.25f)
+        )
+        // Premio
+        Text(
+            text = formatMoney(record.shiftPrize),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = JetBrainsMonoFontFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 10.5.sp
+            ),
+            color = if (record.shiftPrize > 0.0) RiskRed else MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.End,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1.25f)
+        )
+        // Vendedor
+        Column(
+            modifier = Modifier
+                .weight(1.35f)
+                .padding(start = 4.dp),
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = sellerDisplayName,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                fontWeight = if (isSoldByRotator) FontWeight.Bold else FontWeight.SemiBold,
+                color = if (isSoldByRotator) rotatorAccent else MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.End,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (isSoldByRotator) {
+                Surface(
+                    color = rotatorAccent,
+                    shape = RoundedCornerShape(4.dp)
+                ) {
+                    Text(
+                        text = "ROTADOR",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.5.sp),
+                        fontWeight = FontWeight.ExtraBold,
+                        color = if (isDarkSurface) DeepInkText else Color.White,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SellerFinishedDrawCard(record: SellerFinishedDrawRecord) {
     val isCollected = record.collectionStatus == AdminCollectionStatus.COLLECTED
     val statusColor = if (isCollected) RiskGreen else RiskAmber
     val statusContainer = if (isCollected) RiskGreenContainer else RiskAmberContainer
+    val isSoldByRotator = record.sellerRole == UserRole.ROTATOR.name
+    val isDarkSurface = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val rotatorCardBg = if (isDarkSurface) RotatorDarkContainer.copy(alpha = 0.65f) else RotatorContainer.copy(alpha = 0.55f)
+    val rotatorAccent = if (isDarkSurface) RotatorCopperLight else RotatorCopper
 
     ElevatedCard(
         shape = MaterialTheme.shapes.medium,
+        colors = if (isSoldByRotator) {
+            CardDefaults.elevatedCardColors(containerColor = rotatorCardBg)
+        } else {
+            CardDefaults.elevatedCardColors()
+        },
         modifier = Modifier
             .fillMaxWidth()
             .testTag("seller_finished_draw_card_${record.drawId}_${record.shiftDayKey}")

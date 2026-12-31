@@ -1,10 +1,13 @@
 package com.example
 
 import com.example.data.local.CurrencyCode
+import com.example.data.local.DrawEntity
 import com.example.data.local.NumberRuleEntity
+import com.example.data.local.PaymentMethod
 import com.example.data.local.TicketSaleEntity
 import com.example.data.repository.CartLineItem
 import com.example.data.repository.RestrictedNumberValidator
+import com.example.security.SecurityConstants
 import com.example.ui.components.PosKeypadInputReducer
 import com.example.ui.screens.DoubleSwipeUpTracker
 import com.example.ui.screens.SellerMatrixAggregator
@@ -113,28 +116,265 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun doubleSwipeUpTrackerTriggersOnlyOnTwoSwipesWithinWindow() {
-        val tracker = DoubleSwipeUpTracker(windowMs = 1800L, debounceMs = 100L)
+    fun posNumericKeypadTwoDigitAndRangeModeRules() {
+        // Range disabled (default): strictly 2 digits max, no separators, auto-selects Amount on 2nd digit
+        var num = ""
+        num = PosKeypadInputReducer.appendToNumber(num, "-", rangeModeEnabled = false)
+        assertEquals("", num)
+
+        val step1 = PosKeypadInputReducer.appendToNumber(num, "2", rangeModeEnabled = false)
+        assertEquals("2", step1)
+        assertFalse(PosKeypadInputReducer.shouldAutoSelectAmountAfterNumberEntry(num, step1, rangeModeEnabled = false))
+
+        val stepDash = PosKeypadInputReducer.appendToNumber(step1, "-", rangeModeEnabled = false)
+        assertEquals("2", stepDash)
+
+        val step2 = PosKeypadInputReducer.appendToNumber(step1, "7", rangeModeEnabled = false)
+        assertEquals("27", step2)
+        assertTrue(PosKeypadInputReducer.shouldAutoSelectAmountAfterNumberEntry(step1, step2, rangeModeEnabled = false))
+
+        // Extra digits beyond 2 are ignored when range mode is disabled
+        val step3 = PosKeypadInputReducer.appendToNumber(step2, "9", rangeModeEnabled = false)
+        assertEquals("27", step3)
+        assertFalse(PosKeypadInputReducer.shouldAutoSelectAmountAfterNumberEntry(step2, step3, rangeModeEnabled = false))
+
+        // Pressing "00" on empty fills 2 digits and auto-advances to Amount
+        val doubleZero = PosKeypadInputReducer.appendToNumber("", "00", rangeModeEnabled = false)
+        assertEquals("00", doubleZero)
+        assertTrue(PosKeypadInputReducer.shouldAutoSelectAmountAfterNumberEntry("", doubleZero, rangeModeEnabled = false))
+
+        // Range enabled: allows "00-99" without prematurely switching to Amount after 2 digits
+        val rangeStart = PosKeypadInputReducer.appendToNumber("", "00", rangeModeEnabled = true)
+        assertEquals("00", rangeStart)
+        assertFalse(PosKeypadInputReducer.shouldAutoSelectAmountAfterNumberEntry("", rangeStart, rangeModeEnabled = true))
+        val rangeMid = PosKeypadInputReducer.appendToNumber(rangeStart, "-", rangeModeEnabled = true)
+        val rangeFull = PosKeypadInputReducer.appendToNumber(
+            PosKeypadInputReducer.appendToNumber(rangeMid, "9", rangeModeEnabled = true),
+            "9",
+            rangeModeEnabled = true
+        )
+        assertEquals("00-99", rangeFull)
+        assertEquals(100, RestrictedNumberValidator.parseQuickEntryNumbers(rangeFull).size)
+
+        // Disabling range mode sanitizes any partial range down to 2 digits
+        assertEquals("10", PosKeypadInputReducer.sanitizeNumberForMode("10-15", rangeModeEnabled = false))
+    }
+
+    @Test
+    fun fiveDayRiskAutoRestrictEngineSelectsTopThreePerInternalDraw() {
+        val tz = java.util.TimeZone.getTimeZone("America/Managua")
+        val dayCal = java.util.Calendar.getInstance(tz).apply {
+            set(2026, java.util.Calendar.DECEMBER, 10, 8, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val todayMs = dayCal.timeInMillis
+
+        val morningDraw = DrawEntity(
+            id = "draw_morning",
+            tenantId = SecurityConstants.TENANT_INTERNAL,
+            name = "Mañana",
+            cutoffTime = "11:00",
+            colorHex = 0xFF1565C0L,
+            payoutMultiplier = 80.0
+        )
+        val afternoonDraw = DrawEntity(
+            id = "draw_afternoon",
+            tenantId = SecurityConstants.TENANT_INTERNAL,
+            name = "Tarde",
+            cutoffTime = "15:00",
+            colorHex = 0xFF2E7D32L,
+            payoutMultiplier = 80.0
+        )
+        val externalDraw = DrawEntity(
+            id = "draw_ext",
+            tenantId = "TENANT_EXTERNAL_01",
+            name = "Externo",
+            cutoffTime = "11:00",
+            colorHex = 0xFF6A1B9AL,
+            payoutMultiplier = 80.0
+        )
+
+        fun tsDaysAgo(daysAgo: Int, hour: Int): Long {
+            return java.util.Calendar.getInstance(tz).apply {
+                timeInMillis = todayMs
+                add(java.util.Calendar.DAY_OF_YEAR, -daysAgo)
+                set(java.util.Calendar.HOUR_OF_DAY, hour)
+                set(java.util.Calendar.MINUTE, 0)
+                set(java.util.Calendar.SECOND, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+        }
+
+        fun sale(
+            drawId: String,
+            boothId: String,
+            number: String,
+            amount: Double,
+            createdAt: Long,
+            tenantId: String = SecurityConstants.TENANT_INTERNAL,
+            isVoided: Boolean = false,
+            qrCodeHash: String = "QR-OK"
+        ) = TicketSaleEntity(
+            tenantId = tenantId,
+            drawId = drawId,
+            boothId = boothId,
+            sellerId = "seller_1",
+            customerNameEnc = "",
+            customerPhoneEnc = "",
+            number = number,
+            amount = amount,
+            paymentMethod = PaymentMethod.CASH.name,
+            qrCodeHash = qrCodeHash,
+            physicalPrinted = true,
+            isVoided = isVoided,
+            createdAt = createdAt
+        )
+
+        val tickets = mutableListOf<TicketSaleEntity>()
+        // Morning draw across 2 internal booths over all 5 prior days (daysAgo = 1..5):
+        // - "10": booth1 C$10 + booth2 C$10 = C$20/day -> prize 1,600/day -> avg 1,600 (Rank #2)
+        // - "25": booth1 C$30/day -> prize 2,400/day -> avg 2,400 (Rank #1)
+        // - "07": booth1 C$15/day -> prize 1,200/day -> avg 1,200 (Rank #3)
+        // - "42": booth1 C$5/day  -> prize 400/day   -> avg 400   (Rank #4 - NOT in Top 3)
+        for (d in 1..5) {
+            val tMorning = tsDaysAgo(d, 10)
+            tickets += sale("draw_morning", "b1", "10", 10.0, tMorning)
+            tickets += sale("draw_morning", "b2", "10", 10.0, tMorning)
+            tickets += sale("draw_morning", "b1", "25", 30.0, tMorning)
+            tickets += sale("draw_morning", "b1", "07", 15.0, tMorning)
+            tickets += sale("draw_morning", "b1", "42", 5.0, tMorning)
+        }
+        // "99": HUGE prize (C$500/day = 40,000 prize) but ONLY in 4 of the 5 matrices -> MUST NOT qualify
+        for (d in 1..4) {
+            tickets += sale("draw_morning", "b1", "99", 500.0, tsDaysAgo(d, 10))
+        }
+        // Voided ticket on day 5 for "99" must be ignored
+        tickets += sale("draw_morning", "b1", "99", 500.0, tsDaysAgo(5, 10), isVoided = true)
+        // Unfinalized POS draft on day 5 for "99" must be ignored
+        tickets += sale("draw_morning", "b1", "99", 500.0, tsDaysAgo(5, 10), qrCodeHash = "${TicketSaleEntity.POS_DRAFT_QR_PREFIX}123")
+        // Ticket 6 days ago (outside 5-day window) for "99" must be ignored
+        tickets += sale("draw_morning", "b1", "99", 500.0, tsDaysAgo(6, 10))
+        // External tenant ticket must be ignored
+        for (d in 1..5) {
+            tickets += sale("draw_ext", "b_ext", "88", 100.0, tsDaysAgo(d, 10), tenantId = "TENANT_EXTERNAL_01")
+        }
+        // Afternoon draw: only "55" appears in all 5 matrices -> only "55" restricted in Afternoon
+        for (d in 1..5) {
+            tickets += sale("draw_afternoon", "b1", "55", 12.0, tsDaysAgo(d, 14))
+        }
+
+        val evaluations = com.example.data.repository.FiveDayRiskAutoRestrictEngine.evaluateInternalDraws(
+            draws = listOf(morningDraw, afternoonDraw, externalDraw),
+            tickets = tickets,
+            serverNowMillis = todayMs,
+            timeZone = tz
+        )
+
+        // Only the 2 internal draws are evaluated
+        assertEquals(2, evaluations.size)
+        val morningEval = evaluations.first { it.drawId == "draw_morning" }
+        assertEquals(5, morningEval.dailyMatrices.size)
+        // Strictly Top 2 highest 5-day average-prize numbers ("07" is #3 and must NOT be auto-restricted)
+        assertEquals(listOf("25", "10"), morningEval.topTwoAutoRestricted.map { it.number })
+        assertEquals(2400.0, morningEval.topTwoAutoRestricted[0].averagePrize5Days, 0.001)
+        assertEquals(1600.0, morningEval.topTwoAutoRestricted[1].averagePrize5Days, 0.001)
+        assertFalse(morningEval.qualifyingStats.any { it.number == "99" })
+
+        val afternoonEval = evaluations.first { it.drawId == "draw_afternoon" }
+        assertEquals(listOf("55"), afternoonEval.topTwoAutoRestricted.map { it.number })
+        assertEquals(960.0, afternoonEval.topTwoAutoRestricted[0].averagePrize5Days, 0.001)
+
+        // Scenario A: Yesterday's 2 system numbers ("07", "42") replaced by today's Top 2 ("25", "10");
+        // Owner's manual restricted number ("88") is strictly preserved!
+        val existingRulesA = listOf(
+            NumberRuleEntity("draw_morning", SecurityConstants.TENANT_INTERNAL, "07", true, null, NumberRuleEntity.SOURCE_SYSTEM),
+            NumberRuleEntity("draw_morning", SecurityConstants.TENANT_INTERNAL, "42", true, null, NumberRuleEntity.SOURCE_SYSTEM),
+            NumberRuleEntity("draw_morning", SecurityConstants.TENANT_INTERNAL, "88", true, 250.0, NumberRuleEntity.SOURCE_OWNER)
+        )
+        val recA = com.example.data.repository.FiveDayRiskAutoRestrictEngine.reconcileDailyRulesForDraw(
+            evaluation = morningEval,
+            existingDrawRules = existingRulesA,
+            previousAutoNumbers = setOf("07", "42")
+        )
+        assertEquals(listOf("07", "42"), recA.revertedToNormalNumbers)
+        assertEquals(listOf("25", "10"), recA.activeSystemAutoNumbers)
+        assertEquals(listOf("88"), recA.preservedOwnerNumbers)
+        val upsertsByNumA = recA.rulesToUpsert.associateBy { it.number }
+        assertFalse(upsertsByNumA["07"]!!.isRestricted)
+        assertEquals(NumberRuleEntity.SOURCE_NONE, upsertsByNumA["07"]!!.restrictionSource)
+        assertFalse(upsertsByNumA["42"]!!.isRestricted)
+        assertEquals(NumberRuleEntity.SOURCE_NONE, upsertsByNumA["42"]!!.restrictionSource)
+        assertTrue(upsertsByNumA["25"]!!.isSystemAutoRestricted)
+        assertEquals("Sistema", upsertsByNumA["25"]!!.restrictionOriginLabelEs)
+        assertTrue(upsertsByNumA["10"]!!.isSystemAutoRestricted)
+        assertFalse("88" in upsertsByNumA) // Owner rule untouched
+
+        // Scenario B: Owner already restricted #1 ("25"); system must preserve Owner origin on "25",
+        // revert yesterday's system numbers ("07", "42"), and restrict "10" as SYSTEM (never > 2 system)
+        val existingRulesB = listOf(
+            NumberRuleEntity("draw_morning", SecurityConstants.TENANT_INTERNAL, "25", true, null, NumberRuleEntity.SOURCE_OWNER),
+            NumberRuleEntity("draw_morning", SecurityConstants.TENANT_INTERNAL, "07", true, null, NumberRuleEntity.SOURCE_SYSTEM),
+            NumberRuleEntity("draw_morning", SecurityConstants.TENANT_INTERNAL, "42", true, null, NumberRuleEntity.SOURCE_SYSTEM)
+        )
+        val recB = com.example.data.repository.FiveDayRiskAutoRestrictEngine.reconcileDailyRulesForDraw(
+            evaluation = morningEval,
+            existingDrawRules = existingRulesB,
+            previousAutoNumbers = setOf("07", "42")
+        )
+        assertEquals(listOf("07", "42"), recB.revertedToNormalNumbers)
+        assertEquals(listOf("10"), recB.activeSystemAutoNumbers)
+        assertEquals(listOf("25"), recB.preservedOwnerNumbers)
+        assertFalse(recB.rulesToUpsert.any { it.number == "25" }) // Owner's "25" stays OWNER
+
+        // Pair serialization round-trip
+        val pairs = setOf("draw_morning" to "25", "draw_morning" to "10", "draw_afternoon" to "55")
+        val encoded = com.example.data.repository.FiveDayRiskAutoRestrictEngine.encodeAutoRestrictedPairs(pairs)
+        assertEquals(pairs, com.example.data.repository.FiveDayRiskAutoRestrictEngine.decodeAutoRestrictedPairs(encoded))
+    }
+
+    @Test
+    fun doubleSwipeUpTrackerTriggersOnlyOnThreeRapidSwipesWithinWindow() {
+        val tracker = DoubleSwipeUpTracker(
+            requiredSwipes = 3,
+            windowMs = 650L,
+            totalSequenceWindowMs = 1200L,
+            debounceMs = 70L
+        )
 
         val first = tracker.registerSwipeUp(1000L)
         assertEquals(1, first.swipeCount)
         assertFalse(first.triggered)
 
-        // Too soon (debounced duplicate event within 100ms)
-        val debounced = tracker.registerSwipeUp(1050L)
+        // Too soon (debounced duplicate event within 70ms)
+        val debounced = tracker.registerSwipeUp(1040L)
         assertEquals(1, debounced.swipeCount)
         assertFalse(debounced.triggered)
 
-        // Second valid swipe within window -> triggers & resets
-        val second = tracker.registerSwipeUp(1600L)
-        assertTrue(second.triggered)
-        assertEquals(0, second.swipeCount)
+        // Second rapid swipe does NOT trigger (must require 3 rapid swipes)
+        val second = tracker.registerSwipeUp(1400L)
+        assertEquals(2, second.swipeCount)
+        assertFalse(second.triggered)
 
-        // Expired window resets back to 1 instead of triggering
+        // Third rapid swipe within both step window and total window -> triggers & resets
+        val third = tracker.registerSwipeUp(1850L)
+        assertTrue(third.triggered)
+        assertEquals(0, third.swipeCount)
+
+        // Expired inter-swipe gap (> 650ms) resets back to 1 instead of accumulating
         tracker.registerSwipeUp(5000L)
-        val expiredNext = tracker.registerSwipeUp(7500L)
-        assertFalse(expiredNext.triggered)
-        assertEquals(1, expiredNext.swipeCount)
+        val expiredStep = tracker.registerSwipeUp(5800L)
+        assertFalse(expiredStep.triggered)
+        assertEquals(1, expiredStep.swipeCount)
+
+        // Exceeding totalSequenceWindowMs (> 1200ms from 1st to 3rd) prevents triggering
+        tracker.reset()
+        tracker.registerSwipeUp(10000L)
+        val mid = tracker.registerSwipeUp(10620L)
+        assertEquals(2, mid.swipeCount)
+        assertFalse(mid.triggered)
+        val tooSlowTotal = tracker.registerSwipeUp(11240L)
+        assertFalse(tooSlowTotal.triggered)
+        assertEquals(2, tooSlowTotal.swipeCount)
     }
 
     @Test
@@ -318,10 +558,19 @@ class ExampleUnitTest {
         assertEquals(4600.0, consolidated["07"]!!.totalEquivalentPrize, 0.001)
         assertEquals(700.0, consolidated["42"]!!.totalEquivalentPrize, 0.001)
 
-        // Compact prize formatting
+        // Compact prize formatting (legacy helper)
         assertEquals("800", com.example.ui.components.NumberMatrixAggregator.formatCompactPrize(800.0))
         assertEquals("3.2k", com.example.ui.components.NumberMatrixAggregator.formatCompactPrize(3200.0))
         assertEquals("1.5M", com.example.ui.components.NumberMatrixAggregator.formatCompactPrize(1_500_000.0))
+
+        // Full numeric prize formatting for Matrix cells (no 'k' or 'M' abbreviation)
+        assertEquals("800", com.example.ui.components.NumberMatrixAggregator.formatFullPrize(800.0))
+        assertEquals("3200", com.example.ui.components.NumberMatrixAggregator.formatFullPrize(3200.0))
+        assertEquals("15000", com.example.ui.components.NumberMatrixAggregator.formatFullPrize(15_000.0))
+        assertEquals("1500000", com.example.ui.components.NumberMatrixAggregator.formatFullPrize(1_500_000.0))
+        val sp4 = com.example.ui.components.NumberMatrixAggregator.computeFullPrizeFontSizeSp(4, 32f, 34f)
+        val sp6 = com.example.ui.components.NumberMatrixAggregator.computeFullPrizeFontSizeSp(6, 32f, 34f)
+        assertTrue(sp4 > sp6 && sp6 >= 5.0f)
     }
 
     @Test
@@ -2363,7 +2612,7 @@ class ExampleUnitTest {
             collectionStatus = "COLLECTED"
         )
 
-        // 1. Zero finished draws -> floor 5000.0
+        // 1. Zero finished draws (avg = 0 < 1,000) -> tier 5,000.0
         val emptyEval = com.example.data.repository.DynamicBoothCapCalculator.evaluateDrawForBooth(
             boothId = "booth_1",
             draw = drawMorning,
@@ -2373,7 +2622,7 @@ class ExampleUnitTest {
         assertEquals(0.0, emptyEval.sumOfLastDraws, 0.01)
         assertEquals(5000.0, emptyEval.adjustedDynamicCap, 0.01)
 
-        // 2. Average below 5000 (3000 + 3000 + 3000 -> avg 3000) -> adjusted to 5000.0
+        // 2. Average = 3,000 (3000 + 3000 + 3000 -> avg 3000, tier [3,000..4,000)) -> adjusted to 12,000.0
         val lowRecords = listOf(
             finishedRec("r1", "booth_1", "d_am", "Sorteo Mañana", "2026-11-20", 1000L, 3000.0),
             finishedRec("r2", "booth_1", "d_am", "Sorteo Mañana", "2026-11-21", 2000L, 3000.0),
@@ -2387,10 +2636,10 @@ class ExampleUnitTest {
         assertEquals(3, lowEval.sampleCount)
         assertEquals(9000.0, lowEval.sumOfLastDraws, 0.01)
         assertEquals(3000.0, lowEval.averageAmount, 0.01)
-        assertEquals(5000.0, lowEval.adjustedDynamicCap, 0.01)
+        assertEquals(12000.0, lowEval.adjustedDynamicCap, 0.01)
 
         // 3. 4 draws of same name (2000, 6000, 9000, 12000), plus same-day seller+rotator split on day 4,
-        //    plus unrelated draw name and unrelated booth -> takes last 3 = (6000 + 9000 + 12000) / 3 = 9000.0
+        //    plus unrelated draw name and unrelated booth -> takes last 3 = (6000 + 9000 + 12000) / 3 = 9000.0 (> 7,000 -> 50,000.0)
         val richRecords = listOf(
             finishedRec("old", "booth_1", "d_am", "Sorteo Mañana", "2026-11-20", 1000L, 2000.0),
             finishedRec("d2", "booth_1", "d_am", "Sorteo Mañana", "2026-11-21", 2000L, 6000.0),
@@ -2411,9 +2660,9 @@ class ExampleUnitTest {
         assertEquals(3, highEval.sampleCount)
         assertEquals(27000.0, highEval.sumOfLastDraws, 0.01)
         assertEquals(9000.0, highEval.averageAmount, 0.01)
-        assertEquals(9000.0, highEval.adjustedDynamicCap, 0.01)
+        assertEquals(50000.0, highEval.adjustedDynamicCap, 0.01)
 
-        // 4. applyDynamicCapsIfChanged updates CapMode.DYNAMIC booth and ignores CapMode.FIXED booth
+        // 4. applyDynamicCapsIfChanged updates CapMode.DYNAMIC booth and ignores CapMode.STATIC booth
         val dynamicBooth = com.example.data.local.BoothEntity(
             id = "booth_1",
             tenantId = "t1",
@@ -2438,7 +2687,7 @@ class ExampleUnitTest {
             clearTemporaryFlag = true
         )
         assertTrue(updatedDynamic != null)
-        assertEquals(9000.0, updatedDynamic!!.localSalesCapForDraw("d_am"), 0.01)
+        assertEquals(50000.0, updatedDynamic!!.localSalesCapForDraw("d_am"), 0.01)
         assertEquals(50000.0, updatedDynamic.localSalesCapForDraw("d_pm"), 0.01)
         assertFalse(updatedDynamic.isLimitTemporary)
 
@@ -2451,6 +2700,46 @@ class ExampleUnitTest {
             clearTemporaryFlag = true
         )
         assertEquals(null, updatedStatic)
+    }
+
+    @Test
+    fun tieredDynamicPrizeCapCoversAllNineBracketsAndBoundaries() {
+        val resolve = com.example.data.repository.DynamicBoothCapCalculator::resolveTieredDynamicPrizeCap
+        // Tier 1: < 1,000 -> 5,000
+        assertEquals(5000.0, resolve(0.0), 0.01)
+        assertEquals(5000.0, resolve(450.0), 0.01)
+        assertEquals(5000.0, resolve(999.99), 0.01)
+        // Tier 2: 1,000 .. < 1,500 -> 6,500
+        assertEquals(6500.0, resolve(1000.0), 0.01)
+        assertEquals(6500.0, resolve(1250.0), 0.01)
+        assertEquals(6500.0, resolve(1499.99), 0.01)
+        // Tier 3: 1,500 .. < 2,000 -> 8,500
+        assertEquals(8500.0, resolve(1500.0), 0.01)
+        assertEquals(8500.0, resolve(1750.0), 0.01)
+        assertEquals(8500.0, resolve(1999.99), 0.01)
+        // Tier 4: 2,000 .. < 2,500 -> 9,000
+        assertEquals(9000.0, resolve(2000.0), 0.01)
+        assertEquals(9000.0, resolve(2250.0), 0.01)
+        assertEquals(9000.0, resolve(2499.99), 0.01)
+        // Tier 5: 2,500 .. < 3,000 -> 10,500
+        assertEquals(10500.0, resolve(2500.0), 0.01)
+        assertEquals(10500.0, resolve(2750.0), 0.01)
+        assertEquals(10500.0, resolve(2999.99), 0.01)
+        // Tier 6: 3,000 .. < 4,000 -> 12,000
+        assertEquals(12000.0, resolve(3000.0), 0.01)
+        assertEquals(12000.0, resolve(3500.0), 0.01)
+        assertEquals(12000.0, resolve(3999.99), 0.01)
+        // Tier 7: 4,000 .. < 5,000 -> 15,000
+        assertEquals(15000.0, resolve(4000.0), 0.01)
+        assertEquals(15000.0, resolve(4500.0), 0.01)
+        assertEquals(15000.0, resolve(4999.99), 0.01)
+        // Tier 8: 5,000 .. < 7,000 -> 18,000
+        assertEquals(18000.0, resolve(5000.0), 0.01)
+        assertEquals(18000.0, resolve(6200.0), 0.01)
+        assertEquals(18000.0, resolve(6999.99), 0.01)
+        // Tier 9: >= 7,000 -> 50,000
+        assertEquals(50000.0, resolve(7000.0), 0.01)
+        assertEquals(50000.0, resolve(12000.0), 0.01)
     }
 
     @Test
@@ -2497,6 +2786,7 @@ class ExampleUnitTest {
             id = "b3", capMode = com.example.data.local.CapMode.STATIC.name
         )
 
+        // b1 avg = 2,400 -> tier [2,000..2,500) -> 10,000.0
         val recT1 = listOf(
             com.example.data.local.FinishedDrawRecordEntity(
                 id = "f1", tenantId = "t1", drawId = "d1", drawName = "Sorteo Mediodía",
@@ -2507,6 +2797,7 @@ class ExampleUnitTest {
                 totalSold = 2400.0, playCount = 5
             )
         )
+        // b2 avg = (6,000 + 12,000) / 2 = 9,000 -> tier >= 7,000 -> 50,000.0
         val recT2 = listOf(
             com.example.data.local.FinishedDrawRecordEntity(
                 id = "f2", tenantId = "t2", drawId = "d2", drawName = "Sorteo Tarde",
@@ -2529,7 +2820,7 @@ class ExampleUnitTest {
         val drawsMap = mapOf("t1" to listOf(drawT1), "t2" to listOf(drawT2))
         val recordsMap = mapOf("t1" to recT1, "t2" to recT2)
 
-        // Same-day check (forceOverrideTemporary = false): skips temporary b1, updates b2 to 9000, ignores static b3
+        // Same-day check (forceOverrideTemporary = false): skips temporary b1, updates b2 to 50,000, ignores static b3
         val sameDayChanges = com.example.data.repository.DynamicBoothCapCalculator.evaluateDailyRolloverForAllBooths(
             booths = listOf(dynBoothTemp, dynBoothT2, staticBooth),
             drawsByTenant = drawsMap,
@@ -2538,9 +2829,9 @@ class ExampleUnitTest {
         )
         assertEquals(1, sameDayChanges.size)
         assertEquals("b2", sameDayChanges.first().second.id)
-        assertEquals(9000.0, sameDayChanges.first().second.localSalesCapForDraw("d2"), 0.01)
+        assertEquals(50000.0, sameDayChanges.first().second.localSalesCapForDraw("d2"), 0.01)
 
-        // New-day automatic rollover (forceOverrideTemporary = true): updates BOTH b1 (floor 5000 & clears temp) and b2 (9000), ignores static b3
+        // New-day automatic rollover (forceOverrideTemporary = true): updates BOTH b1 (9,000 & clears temp) and b2 (50,000), ignores static b3
         val newDayChanges = com.example.data.repository.DynamicBoothCapCalculator.evaluateDailyRolloverForAllBooths(
             booths = listOf(dynBoothTemp, dynBoothT2, staticBooth),
             drawsByTenant = drawsMap,
@@ -2550,9 +2841,9 @@ class ExampleUnitTest {
         assertEquals(2, newDayChanges.size)
         val b1Updated = newDayChanges.first { it.second.id == "b1" }.second
         val b2Updated = newDayChanges.first { it.second.id == "b2" }.second
-        assertEquals(5000.0, b1Updated.localSalesCapForDraw("d1"), 0.01)
+        assertEquals(9000.0, b1Updated.localSalesCapForDraw("d1"), 0.01)
         assertFalse(b1Updated.isLimitTemporary)
-        assertEquals(9000.0, b2Updated.localSalesCapForDraw("d2"), 0.01)
+        assertEquals(50000.0, b2Updated.localSalesCapForDraw("d2"), 0.01)
     }
 
     @Test
@@ -2728,7 +3019,7 @@ class ExampleUnitTest {
         val unlimitedOk = com.example.data.repository.TicketReplicationEvaluator.evaluateCandidateDraw(
             draw = drawAfternoonActive,
             booth = boothUnlimited,
-            items = listOf(CartLineItem("22", 100.0)), // 100 * 80 = 8000 <= 20000
+            items = listOf(CartLineItem("22", 100.0), CartLineItem("23", 40.0)), // 100 * 80 = 8000 <= 20000
             rulesForDraw = emptyList(),
             existingActiveTicketsForDraw = emptyList(),
             todayRegistryEntry = null,
@@ -2939,6 +3230,147 @@ class ExampleUnitTest {
         assertTrue(finishedRes.isDrawFinished)
         assertTrue(finishedRes.soldTickets.none { it.canDelete })
     }
+
+    @Test
+    fun directMultiDrawAndFutureDateSalesCalculatesCombinedGrandTotalAndValidatesRules() {
+        val tz = java.util.TimeZone.getTimeZone("America/Managua")
+        val nowMillis = java.util.Calendar.getInstance(tz).apply {
+            set(2026, java.util.Calendar.DECEMBER, 4, 14, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val tomorrowMillis = java.util.Calendar.getInstance(tz).apply {
+            set(2026, java.util.Calendar.DECEMBER, 5, 0, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val nextWeekMillis = java.util.Calendar.getInstance(tz).apply {
+            set(2026, java.util.Calendar.DECEMBER, 10, 0, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val yesterdayMillis = java.util.Calendar.getInstance(tz).apply {
+            set(2026, java.util.Calendar.DECEMBER, 3, 0, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+
+        val drawNoon = com.example.data.local.DrawEntity(
+            id = "d_12", tenantId = "t1", name = "Sorteo Mediodía", cutoffTime = "12:00", colorHex = 0xFF0F6B7A
+        )
+        val drawNight = com.example.data.local.DrawEntity(
+            id = "d_21", tenantId = "t1", name = "Sorteo Noche", cutoffTime = "21:00", colorHex = 0xFF6B3FA0
+        )
+        val booth = com.example.data.local.BoothEntity(
+            id = "b1", tenantId = "t1", adminId = "a1", raffleId = "r1", raffleName = "Rifa Principal",
+            name = "Puesto Central", location = "Centro", assignedSellerId = "s1",
+            salesLimit = 500.0, baselineSalesLimit = 500.0,
+            permittedDrawIdsCsv = "d_12,d_21",
+            drawSalesLimitsCsv = "d_12:50000.0,d_21:50000.0",
+            capMode = com.example.data.local.CapMode.STATIC.name,
+            salesRegime = com.example.data.local.SalesRegime.FREE_CAPPED.name
+        )
+
+        // 3 independent invoices: Today Night (C$ 45) + Tomorrow Noon (C$ 30) + Next Week Night (C$ 100) = C$ 175
+        val requests = listOf(
+            com.example.data.repository.MultiDrawDirectInvoiceRequest(
+                draw = drawNight,
+                targetDateKey = "2026-12-04",
+                targetDateMillis = nowMillis,
+                items = listOf(
+                    com.example.data.repository.CartLineItem("15", 25.0),
+                    com.example.data.repository.CartLineItem("28", 20.0)
+                )
+            ),
+            com.example.data.repository.MultiDrawDirectInvoiceRequest(
+                draw = drawNoon,
+                targetDateKey = "2026-12-05",
+                targetDateMillis = tomorrowMillis,
+                items = listOf(com.example.data.repository.CartLineItem("07", 30.0))
+            ),
+            com.example.data.repository.MultiDrawDirectInvoiceRequest(
+                draw = drawNight,
+                targetDateKey = "2026-12-10",
+                targetDateMillis = nextWeekMillis,
+                items = listOf(
+                    com.example.data.repository.CartLineItem("42", 60.0),
+                    com.example.data.repository.CartLineItem("88", 40.0)
+                )
+            )
+        )
+
+        val summary = com.example.data.repository.TicketReplicationEvaluator.evaluateDirectMultiInvoices(
+            requests = requests,
+            booth = booth,
+            allTenantNumberRules = emptyList(),
+            allTenantTickets = emptyList(),
+            dailyRegistryEntries = emptyList(),
+            serverNowMillis = nowMillis,
+            globalOperationsPaused = false,
+            customer = null,
+            timeZone = tz
+        )
+
+        assertTrue(summary.allValid)
+        assertEquals(3, summary.totalInvoicesCount)
+        assertEquals(3, summary.validInvoicesCount)
+        assertEquals(0, summary.invalidInvoicesCount)
+        assertEquals(5, summary.totalLinesCount)
+        assertEquals(175.0, summary.grandTotalToCharge, 0.01)
+        // Chronologically sorted: 2026-12-04 -> 2026-12-05 -> 2026-12-10
+        assertEquals(listOf("2026-12-04", "2026-12-05", "2026-12-10"), summary.evaluatedInvoices.map { it.drawDateKey })
+
+        // Past date and already-closed draw today must be rejected cleanly
+        val invalidSummary = com.example.data.repository.TicketReplicationEvaluator.evaluateDirectMultiInvoices(
+            requests = listOf(
+                com.example.data.repository.MultiDrawDirectInvoiceRequest(
+                    draw = drawNoon, // 12:00 already closed at 14:00 today
+                    targetDateKey = "2026-12-04",
+                    targetDateMillis = nowMillis,
+                    items = listOf(com.example.data.repository.CartLineItem("10", 10.0))
+                ),
+                com.example.data.repository.MultiDrawDirectInvoiceRequest(
+                    draw = drawNight,
+                    targetDateKey = "2026-12-03",
+                    targetDateMillis = yesterdayMillis,
+                    items = listOf(com.example.data.repository.CartLineItem("11", 10.0))
+                )
+            ),
+            booth = booth,
+            allTenantNumberRules = emptyList(),
+            allTenantTickets = emptyList(),
+            dailyRegistryEntries = emptyList(),
+            serverNowMillis = nowMillis,
+            globalOperationsPaused = false,
+            customer = null,
+            timeZone = tz
+        )
+        assertFalse(invalidSummary.allValid)
+        assertEquals(0, invalidSummary.validInvoicesCount)
+        assertEquals(2, invalidSummary.invalidInvoicesCount)
+    }
+
+    @Test
+    fun sellerFixedSalaryDistributes30_30_40AcrossThreeDraws() {
+        val dist40 = com.example.ui.screens.distributeSellerFixedSalaryByDraw(40.0)
+        assertEquals(12.0, dist40.shift1, 0.001)
+        assertEquals(12.0, dist40.shift2, 0.001)
+        assertEquals(16.0, dist40.shift3, 0.001)
+
+        val dist500 = com.example.ui.screens.distributeSellerFixedSalaryByDraw(500.0)
+        assertEquals(150.0, dist500.shift1, 0.001)
+        assertEquals(150.0, dist500.shift2, 0.001)
+        assertEquals(200.0, dist500.shift3, 0.001)
+
+        // Exact sum preserved even on non-divisible decimal salaries
+        val distOdd = com.example.ui.screens.distributeSellerFixedSalaryByDraw(333.33)
+        assertEquals(100.0, distOdd.shift1, 0.001)
+        assertEquals(100.0, distOdd.shift2, 0.001)
+        assertEquals(133.33, distOdd.shift3, 0.001)
+        assertEquals(333.33, distOdd.shift1 + distOdd.shift2 + distOdd.shift3, 0.001)
+
+        val distZero = com.example.ui.screens.distributeSellerFixedSalaryByDraw(0.0)
+        assertEquals(0.0, distZero.shift1, 0.001)
+        assertEquals(0.0, distZero.shift2, 0.001)
+        assertEquals(0.0, distZero.shift3, 0.001)
+    }
 }
+
 
 

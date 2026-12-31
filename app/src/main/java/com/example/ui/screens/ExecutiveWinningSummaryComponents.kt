@@ -135,7 +135,7 @@ fun ExecutiveWinningSummaryOverviewCard(
                 )
                 ExecutiveSummaryMetricTile(
                     label = "Suma Premio Total",
-                    value = "C$ ${"%.2f".format(totalPrizeSum)}",
+                    value = com.example.data.repository.formatNetCordobas(totalPrizeSum),
                     sublabel = "Sistema Interno",
                     accentColor = BurnishedGold,
                     modifier = Modifier
@@ -242,7 +242,7 @@ fun ExecutiveWinningSummaryOverviewCard(
                                 }
                                 Column(horizontalAlignment = Alignment.End) {
                                     Text(
-                                        text = "C$ ${"%.2f".format(summary.totalPrizeAmount)}",
+                                        text = com.example.data.repository.formatNetCordobas(summary.totalPrizeAmount),
                                         style = MaterialTheme.typography.labelMedium.copy(
                                             fontFamily = JetBrainsMonoFontFamily,
                                             fontWeight = FontWeight.ExtraBold
@@ -375,7 +375,7 @@ fun ExecutiveWinnerCardSummaryStrip(
                 )
                 MiniKpiBadge(
                     label = "Premio Total",
-                    value = "C$ ${"%.2f".format(summary.totalPrizeAmount)}",
+                    value = com.example.data.repository.formatNetCordobas(summary.totalPrizeAmount),
                     color = BurnishedGold,
                     modifier = Modifier.weight(1.35f)
                 )
@@ -500,7 +500,7 @@ fun ExecutiveWinningSalesDetailDialog(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "• Suma de premio total: C$ ${"%.2f".format(summary.totalPrizeAmount)}",
+                            text = "• Suma de premio total: ${com.example.data.repository.formatNetCordobas(summary.totalPrizeAmount)}",
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Bold,
                             color = BurnishedGold
@@ -593,11 +593,11 @@ fun ExecutiveWinningSalesDetailDialog(
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Text(
-                                            text = "Jugada #${sale.winningNumber}: C$ ${"%.2f".format(sale.betAmount)}",
+                                            text = "Jugada #${sale.winningNumber}: ${com.example.data.repository.formatNetCordobas(sale.betAmount)}",
                                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily)
                                         )
                                         Text(
-                                            text = "Premio: C$ ${"%.2f".format(sale.prizeAmount)}",
+                                            text = "Premio: ${com.example.data.repository.formatNetCordobas(sale.prizeAmount)}",
                                             style = MaterialTheme.typography.labelSmall.copy(
                                                 fontFamily = JetBrainsMonoFontFamily,
                                                 fontWeight = FontWeight.ExtraBold
